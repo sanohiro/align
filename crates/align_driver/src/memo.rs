@@ -25,7 +25,7 @@
 //! compiler/LLVM/target change cannot happen without a new process. All four maps are guarded by one
 //! mutex and are safe to use from the parallel per-unit codegen workers.
 
-use std::collections::HashMap;
+use align_hash::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 

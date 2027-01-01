@@ -1,0 +1,157 @@
+fn ready(ok: bool) -> Result<i64, Error> {
+  if ok { return Ok(5) }
+  return Err(Error.Invalid)
+}
+fn early(n: i64) -> i64 {
+  arena {
+    b := heap.new(n)
+    if n > 3 { return b.get() * 2 }
+  }
+  return n
+}
+fn fallible(ok: bool) -> Result<i64, Error> {
+  arena {
+    b := heap.new(7)
+    value := ready(ok)?
+    return Ok(value + b.get())
+  }
+}
+fn deep(n: i64) -> i64 {
+  arena {
+    b := heap.new(n)
+    if n == 0 { return 0 }
+    below := deep(n - 1)
+    return below + b.get()
+  }
+}
+fn fill(n: i64) -> i64 {
+  mut sum := 0
+  arena {
+    mut i := 0
+    loop {
+      if i >= n { break }
+      b := heap.new(i)
+      sum = sum + b.get()
+      i = i + 1
+    }
+  }
+  return sum
+}
+fn looped(n: i64) -> i64 {
+  mut sum := 0
+  mut i := 0
+  loop {
+    if i >= n { break }
+    arena {
+      a := heap.new(i)
+      arena {
+        b := heap.new(a.get() + 1)
+        sum = sum + b.get()
+      }
+      sum = sum + a.get()
+    }
+    i = i + 1
+  }
+  return sum
+}
+fn copied(out: region, text: str) -> i64 = text.clone_in(out).len()
+fn named(n: i64) -> i64 {
+  mut sum := 0
+  arena out {
+    mut i := 0
+    loop {
+      if i >= n { break }
+      sum = sum + copied(out, "seventeen bytes..")
+      i = i + 1
+    }
+  }
+  return sum
+}
+fn many() -> i64 {
+  mut sum := 0
+  arena { b := heap.new(1)
+    sum = sum + b.get() }
+  arena { b := heap.new(2)
+    sum = sum + b.get() }
+  arena { b := heap.new(3)
+    sum = sum + b.get() }
+  arena { b := heap.new(4)
+    sum = sum + b.get() }
+  arena { b := heap.new(5)
+    sum = sum + b.get() }
+  arena { b := heap.new(6)
+    sum = sum + b.get() }
+  arena { b := heap.new(7)
+    sum = sum + b.get() }
+  arena { b := heap.new(8)
+    sum = sum + b.get() }
+  arena { b := heap.new(9)
+    sum = sum + b.get() }
+  arena { b := heap.new(10)
+    sum = sum + b.get() }
+  return sum
+}
+fn kept(n: i64) -> i64 {
+  arena out {
+    mine := (template "level {n} of the recursion").clone_in(out)
+    if n == 0 { return mine.len() }
+    below := kept(n - 1)
+    if mine != template "level {n} of the recursion" { return -1000000 }
+    return below + mine.len()
+  }
+}
+fn nested_kept(n: i64) -> i64 {
+  mut bad := 0
+  mut i := 0
+  loop {
+    if i >= n { break }
+    arena a {
+      outer := (template "outer {i}").clone_in(a)
+      arena b {
+        inner := (template "inner block {i}").clone_in(b)
+        if inner != template "inner block {i}" { bad = bad + 1 }
+      }
+      if outer != template "outer {i}" { bad = bad + 1 }
+    }
+    i = i + 1
+  }
+  return bad
+}
+fn grown(n: i64) -> i64 {
+  mut bad := 0
+  arena out {
+    first := (template "the first of {n}").clone_in(out)
+    mut i := 0
+    loop {
+      if i >= n { break }
+      copy := (template "copy number {i}").clone_in(out)
+      if copy != template "copy number {i}" { bad = bad + 1 }
+      i = i + 1
+    }
+    if first != template "the first of {n}" { bad = bad + 1 }
+  }
+  return bad
+}
+fn main() -> i32 {
+  print(early(2))
+  print(early(5))
+  match fallible(true) { Ok(v) => { print(v) }, Err(_) => { print(-1) } }
+  match fallible(false) { Ok(v) => { print(v) }, Err(_) => { print(-1) } }
+  print(deep(3000))
+  print(fill(1))
+  print(fill(20))
+  print(fill(23))
+  print(fill(24))
+  print(fill(100000))
+  print(looped(5))
+  print(looped(20))
+  print(named(10))
+  print(named(11))
+  print(named(4000))
+  print(many())
+  print(kept(300))
+  print(nested_kept(50))
+  print(grown(3))
+  print(grown(5000))
+  return 0
+}

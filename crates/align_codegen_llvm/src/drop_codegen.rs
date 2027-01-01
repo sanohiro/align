@@ -152,7 +152,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             },
         }
 
-        let mut drop_plans = HashMap::new();
+        let mut drop_plans = HashMap::default();
         let _ = cached_plan_needs_drop(
             &mut drop_plans,
             ty,
@@ -335,27 +335,25 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             .map_err(|error| self.err(error))?
                             .into_int_value();
                         let cont = self.ctx.append_basic_block(function, "drop.enum.cont");
-                        let branches = owned
-                            .into_iter()
-                            .map(|(tag, fields)| {
-                                (
-                                    tag,
-                                    fields,
-                                    self.ctx.append_basic_block(function, "drop.enum.v"),
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        let cases = branches
-                            .iter()
-                            .map(|(tag, _, block)| {
-                                (self.ctx.i32_type().const_int(*tag, false), *block)
-                            })
-                            .collect::<Vec<_>>();
+                        // Variants which own the same types at the same places share one block.
+                        let mut branches: Vec<(Vec<(PhysicalPayload<'c>, Ty)>, BasicBlock<'c>)> = Vec::new();
+                        let mut cases = Vec::with_capacity(owned.len());
+                        for (tag, fields) in owned {
+                            let block = match branches.iter().find(|(shared, _)| *shared == fields) {
+                                Some((_, block)) => *block,
+                                None => {
+                                    let block = self.ctx.append_basic_block(function, "drop.enum.v");
+                                    branches.push((fields, block));
+                                    block
+                                }
+                            };
+                            cases.push((self.ctx.i32_type().const_int(tag, false), block));
+                        }
                         self.builder
                             .build_switch(tag, cont, &cases)
                             .map_err(|error| self.err(error))?;
                         work.push(Work::Position(cont));
-                        for (_, fields, block) in branches.into_iter().rev() {
+                        for (fields, block) in branches.into_iter().rev() {
                             work.push(Work::BranchUnion {
                                 block,
                                 base,

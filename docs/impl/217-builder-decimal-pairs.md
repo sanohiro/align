@@ -1,5 +1,8 @@
 # Paired decimal emission for integer builders
 
+**Current writer:** plans [410](410-decimals-in-place.md), [418](418-decimal-words.md) and
+[428](428-integer-digit-count.md) write the digits where they stay. `decimal_magnitude` is gone.
+
 The existing signed builder writer preserves a dedicated -999..999 path and
 otherwise emits one decimal digit per division. The unsigned writer delegates
 values through i64::MAX to that path and duplicates the scalar loop above it.

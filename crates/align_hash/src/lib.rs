@@ -250,6 +250,59 @@ impl WyHashStream {
     }
 }
 
+/// Hash state for the tables which the compiler keeps in memory. Each integer or eight bytes costs
+/// one multiplication. Equal keys hash alike in every process, and nothing written to disk depends
+/// on the value. The keys come from the program being compiled, so an unkeyed hash is enough.
+#[derive(Clone, Default)]
+pub struct TableHasher(u64);
+
+impl TableHasher {
+    #[inline]
+    fn word(&mut self, word: u64) {
+        self.0 = wymix(self.0 ^ word ^ WY_SECRET[0], WY_SECRET[1]);
+    }
+}
+
+impl std::hash::Hasher for TableHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.0 = wyhash(bytes, self.0);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.word(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, value: u16) {
+        self.word(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.word(u64::from(value));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.word(value);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.word(value as u64);
+    }
+}
+
+pub type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<TableHasher>>;
+pub type HashSet<T> = std::collections::HashSet<T, std::hash::BuildHasherDefault<TableHasher>>;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +316,27 @@ mod tests {
         assert_eq!(wyhash(b"abc", 2), 0x32dd_92e4_b291_5153);
         assert_eq!(wyhash(b"message digest", 3), 0x8619_1240_89a3_a16b);
         assert_eq!(wyhash(b"abcdefghijklmnopqrstuvwxyz", 4), 0x7a43_afb6_1d7f_5f40);
+    }
+
+    /// The standard table takes its bucket from the low bits and its tag from the top seven.
+    #[test]
+    fn table_hash_spreads_small_keys_and_separates_fields() {
+        use std::hash::BuildHasher;
+        let build = std::hash::BuildHasherDefault::<TableHasher>::default();
+        let spread = |hashes: Vec<u64>| {
+            let buckets: std::collections::HashSet<_> = hashes.iter().map(|hash| hash % 4096).collect();
+            let tags: std::collections::HashSet<_> = hashes.iter().map(|hash| hash >> 57).collect();
+            // A random function fills 63 % of the buckets.
+            assert!(buckets.len() > 2400, "{} buckets", buckets.len());
+            assert_eq!(tags.len(), 128);
+        };
+        spread((0..4096u32).map(|key| build.hash_one(key)).collect());
+        spread((0..4096u64).map(|key| build.hash_one(key << 40)).collect());
+        spread((0..4096usize).map(|key| build.hash_one((key / 64, key % 64))).collect());
+        spread((0..4096usize).map(|key| build.hash_one(vec![0; key])).collect());
+        spread((0..4096u32).map(|key| build.hash_one(format!("name{key}"))).collect());
+        assert_ne!(build.hash_one((1u32, 2u32)), build.hash_one((2u32, 1u32)));
+        assert_ne!(build.hash_one(("ab", "c")), build.hash_one(("a", "bc")));
     }
 
     /// The value the JSON PHF byte-match is pinned to on both the codegen and runtime sides. If this

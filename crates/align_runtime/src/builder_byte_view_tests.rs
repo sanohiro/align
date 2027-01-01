@@ -39,7 +39,7 @@ fn builder_bytes_initialized_prefix_without_allocation() {
             let region = Region(if arena { align_rt_arena_begin() } else { core::ptr::null_mut() });
             let mut header = Header([0; 64]);
             let owner = Owner(if stack {
-                unsafe { align_rt_builder_init_stack(header.0.as_mut_ptr(), region.0, 1) }
+                unsafe { align_rt_builder_init_stack(header.0.as_mut_ptr(), region.0, 1, 0) }
             } else { align_rt_builder_new(region.0, 1) }, stack);
             observe(&owner, b"");
             unsafe {

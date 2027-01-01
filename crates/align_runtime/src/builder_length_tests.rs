@@ -70,7 +70,7 @@ fn builder_lengths_observe_initialized_prefix() {
         for capacity in [0, 1, 64] {
             let mut storage = Header([0; 64]);
             let owner = TextOwner(if stack {
-                unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), capacity) }
+                unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), capacity, 0) }
             } else { align_rt_builder_new(core::ptr::null_mut(), capacity) }, stack);
             observe_text(&owner, 0);
             unsafe { align_rt_builder_write(owner.0, "あ\0".as_ptr(), 4) };

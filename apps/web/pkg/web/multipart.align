@@ -444,6 +444,20 @@ fn crlf_delim_from(b: slice<u8>, bd: str, from: i64) -> i64 {
   n := b.len()
   mut i := from
   loop {
+    // Find the next CR eight bytes at a time. A byte is CR when its XOR with CR is zero, and
+    // subtracting one from every byte sets a high bit that was clear only from the lowest zero on.
+    loop {
+      if n - i < 8 { break }
+      x := b.u64_le(i) ^ 0x0d0d0d0d0d0d0d0d
+      marks := (x - 0x0101010101010101) & (x ^ 0xffffffffffffffff) & 0x8080808080808080
+      if marks != 0 {
+        // The lowest mark is bit 8k + 7; the product moves byte k of the table to the top.
+        lowest := (marks & (0 - marks)) >> 7
+        i = i + ((lowest * 0x0001020304050607) >> 56) as i64
+        break
+      }
+      i = i + 8
+    }
     if i + 1 >= n { break -1 }
     if b[i] as i64 == CR && b[i + 1] as i64 == LF && is_delim_at(b, i + 2, bd) { break i }
     i = i + 1

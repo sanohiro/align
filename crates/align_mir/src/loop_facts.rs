@@ -866,8 +866,9 @@ fn trap_call_count(function: &Function) -> usize {
 struct Cfg {
     blocks: usize,
     preds: Vec<Vec<BlockId>>,
-    /// `dom[b]` is the set of blocks that dominate `b`, as a dense bit row.
-    dom: Vec<Vec<bool>>,
+    /// Row `b` is the set of blocks that dominate `b`, one bit for each, `words` long.
+    dom: Vec<u64>,
+    words: usize,
 }
 
 impl Cfg {
@@ -898,42 +899,39 @@ impl Cfg {
         }
         // Iterative dominators over a dense bit matrix. Blocks unreachable from the entry keep the
         // full set, which is conservative for every question asked below.
-        let mut dom = vec![vec![true; blocks]; blocks];
-        dom[entry] = vec![false; blocks];
-        dom[entry][entry] = true;
+        let words = blocks.div_ceil(64);
+        let bit = |block: usize| (block / 64, 1u64 << (block % 64));
+        let mut dom = vec![u64::MAX; words * blocks];
+        let (word, mask) = bit(entry);
+        dom[entry * words..][..words].fill(0);
+        dom[entry * words + word] = mask;
+        let mut next = vec![0; words];
         let mut changed = true;
         while changed {
             changed = false;
-            for index in 0..blocks {
+            for (index, preds) in preds.iter().enumerate() {
                 if index == entry {
                     continue;
                 }
-                let mut next: Option<Vec<bool>> = None;
-                for pred in &preds[index] {
-                    let row = &dom[*pred as usize];
-                    next = Some(match next {
-                        None => row.clone(),
-                        Some(mut acc) => {
-                            for (slot, value) in acc.iter_mut().enumerate() {
-                                *value &= row[slot];
-                            }
-                            acc
-                        }
-                    });
+                next.fill(if preds.is_empty() { 0 } else { u64::MAX });
+                for pred in preds {
+                    let row = &dom[*pred as usize * words..][..words];
+                    next.iter_mut().zip(row).for_each(|(next, row)| *next &= row);
                 }
-                let mut next = next.unwrap_or_else(|| vec![false; blocks]);
-                next[index] = true;
-                if next != dom[index] {
-                    dom[index] = next;
+                let (word, mask) = bit(index);
+                next[word] |= mask;
+                let row = &mut dom[index * words..][..words];
+                if row != next {
+                    row.copy_from_slice(&next);
                     changed = true;
                 }
             }
         }
-        Some(Self { blocks, preds, dom })
+        Some(Self { blocks, preds, dom, words })
     }
 
     fn dominates(&self, before: BlockId, after: BlockId) -> bool {
-        self.dom[after as usize][before as usize]
+        self.dom[after as usize * self.words + before as usize / 64] >> (before % 64) & 1 != 0
     }
 
     /// Blocks reachable from `from` without entering any block in `barrier`.
@@ -3073,26 +3071,29 @@ pub(crate) fn version_loops(
     let mut decisions: Vec<LoopDecision> = Vec::new();
     let mut counted: Vec<CountedLoopFact> = Vec::new();
 
-    while let Some(cfg) = Cfg::build(function) {
-        let Some(loops) = discover_loops(function, &cfg) else {
-            break;
-        };
+    let facts = |function: &Function| {
+        let cfg = Cfg::build(function)?;
+        let loops = discover_loops(function, &cfg)?;
+        Some((cfg, loops))
+    };
+    let mut current = facts(function);
+    while let Some((cfg, loops)) = &current {
         let Some(shape) = loops
-            .into_iter()
+            .iter()
             .find(|shape| !decided.contains(&shape.header) && !cloned.contains(&shape.header))
         else {
             break;
         };
         decided.insert(shape.header);
-        let Some(analysis) = Analysis::new(function, &cfg) else {
+        let Some(analysis) = Analysis::new(function, cfg) else {
             decisions.push(LoopDecision::KeptChecks(KeptReason::LoopShape));
             continue;
         };
         match admit(
             function,
-            &cfg,
+            cfg,
             &analysis,
-            &shape,
+            shape,
             &cloned,
             eliminated_byte_guards,
         ) {
@@ -3113,6 +3114,8 @@ pub(crate) fn version_loops(
                         decisions.push(LoopDecision::KeptChecks(KeptReason::ArithmeticUnproved))
                     }
                 }
+                // Only this changes the function.
+                current = facts(function);
             }
         }
     }
@@ -3372,6 +3375,35 @@ mod tests {
             assert_eq!(function.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| matches!(statement, Stmt::Let(_, Rvalue::Load(destination)) if *destination as usize == slot)).count(), 1);
         }
         Ok(())
+    }
+
+    /// Each loop is decided from the function which the one before it has changed. If that has too many
+    /// blocks, the second loop is not decided at all.
+    #[test]
+    fn a_loop_is_decided_from_the_function_as_it_is() {
+        let original = unchecked_source(
+            "fn run(xs: slice<i64>, ys: slice<i64>) -> i64 {\n  mut sum := 0\n  mut i := 0\n  loop {\n    if i >= xs.len() { break }\n    sum = sum + xs[i]\n    i = i + 1\n  }\n  mut k := 0\n  loop {\n    if k >= ys.len() { break }\n    sum = sum * 3 + ys[k]\n    k = k + 1\n  }\n  return sum\n}",
+        );
+        let mut small = original.clone();
+        let (decisions, _) = version_loops(&mut small, &[]);
+        assert!(
+            matches!(decisions[..], [LoopDecision::Versioned { .. }, LoopDecision::Versioned { .. }]),
+            "{decisions:?}"
+        );
+        let mut full = original;
+        for id in full.blocks.len()..MAX_ANALYSED_BLOCKS {
+            full.blocks.push(Block {
+                id: id as BlockId,
+                stmts: Vec::new(),
+                stmt_lines: Vec::new(),
+                term: Term::Unreachable,
+            });
+        }
+        let (decisions, _) = version_loops(&mut full, &[]);
+        assert!(
+            matches!(decisions[..], [LoopDecision::KeptChecks(KeptReason::RederivationFailed)]),
+            "{decisions:?}"
+        );
     }
 
     #[test]
@@ -3678,6 +3710,58 @@ mod tests {
             exportable: false,
             available_externally: false,
         }
+    }
+
+    /// One block dominates another if nothing reaches the other without it, from the entry or from a
+    /// block to which nothing leads. Every number of blocks around the bounds of one and two words.
+    #[test]
+    fn dominators_are_the_blocks_which_no_path_avoids() {
+        let mut state = 1u32;
+        let mut pick = |count: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % count
+        };
+        let mut found = [0; 2];
+        for count in [1, 2, 3, 8, 62, 63, 64, 65, 66, 127, 128, 129, 130] {
+            for _ in 0..12 {
+                let mut function = scratch();
+                function.entry = pick(count.min(3));
+                function.blocks = (0..count)
+                    .map(|id| Block {
+                        id,
+                        stmts: Vec::new(),
+                        stmt_lines: Vec::new(),
+                        term: match pick(8) {
+                            0 => Term::Unreachable,
+                            1 => Term::Goto(pick(count)),
+                            2..5 => Term::Goto((id + 1) % count),
+                            _ => {
+                                let next = (id + 1 + pick(3)) % count;
+                                Term::Branch(Operand::Const(Const::Bool(true)), (id + 1) % count, next)
+                            }
+                        },
+                    })
+                    .collect();
+                let cfg = Cfg::build(&function).unwrap_or_else(|| panic!("well-shaped CFG"));
+                let roots: Vec<_> = (0..count)
+                    .filter(|id| *id == function.entry || cfg.preds[*id as usize].is_empty())
+                    .collect();
+                for before in 0..count {
+                    let without = BTreeSet::from([before]);
+                    let reached: BTreeSet<_> = roots
+                        .iter()
+                        .flat_map(|root| cfg.reachable_from(&function, *root, &without))
+                        .collect();
+                    for after in 0..count {
+                        // The row of the entry is itself, also in a loop.
+                        let expected = !reached.contains(&after) && (after != function.entry || before == after);
+                        assert_eq!(cfg.dominates(before, after), expected, "{before} {after} of {count}");
+                        found[usize::from(expected)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(found.iter().all(|count| *count > 20_000), "{found:?}");
     }
 
     #[test]

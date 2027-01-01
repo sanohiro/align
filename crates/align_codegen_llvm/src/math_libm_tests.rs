@@ -55,7 +55,7 @@ fn verify(artifacts: Option<&std::path::Path>) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
         module.verify().map_err(|e| e.to_string())?;
-        let mut calls = HashMap::new();
+        let mut calls = HashMap::default();
         for &(symbol, operation, bits) in &math_libm::ROWS {
             let function = module
                 .get_function(symbol)

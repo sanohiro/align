@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use align_hash::{HashMap, HashSet};
+use std::collections::VecDeque;
 
 use align_ast::ParamMode;
 use align_sema::{AggregateArrayElem, Scalar, Ty, hir};
@@ -122,9 +123,9 @@ fn source_shape_equal_observed<V: SourceShapeView + ?Sized, O: SourceShapeObserv
         pass: 0,
         cache_enabled: true,
         pending: VecDeque::from([(left, right)]),
-        seen: HashSet::new(),
-        left_to_right: HashMap::new(),
-        right_to_left: HashMap::new(),
+        seen: HashSet::default(),
+        left_to_right: HashMap::default(),
+        right_to_left: HashMap::default(),
     };
     let valid = comparator.run();
     let seen = comparator.seen.clone();
@@ -722,7 +723,7 @@ pub(super) mod tests {
     use super::*;
     use crate::validate_hir_tests::baseline_program;
     use align_sema::{FloatTy, IntTy, Layout};
-    use std::collections::HashSet;
+    use align_hash::HashSet;
 
     #[derive(Default)]
     struct Metrics {
@@ -781,7 +782,7 @@ pub(super) mod tests {
         program
     }
     fn equal(view: &(impl SourceShapeView + ?Sized), left: Node, right: Node) -> bool {
-        source_shape_equal(view, left, right, &mut HashSet::new())
+        source_shape_equal(view, left, right, &mut HashSet::default())
     }
     fn ty_equal(left: Ty, right: Ty) -> bool {
         let mut program = twin_program();
@@ -921,7 +922,7 @@ pub(super) mod tests {
         unequal[1].fields[0].ty = Ty::Bool;
         let unequal = FixtureView(unequal);
         assert!(!equal(&unequal, Node::Struct(0), Node::Struct(1)));
-        let mut known = HashSet::new();
+        let mut known = HashSet::default();
         assert!(source_shape_equal(
             &program,
             Node::Struct(0),
@@ -959,8 +960,8 @@ pub(super) mod tests {
             ("HashSet<", 4),
             ("HashMap<", 2),
             ("VecDeque<", 1),
-            ("HashSet::new", 1),
-            ("HashMap::new", 2),
+            ("HashSet::default", 1),
+            ("HashMap::default", 2),
             ("VecDeque::from", 1),
         ] {
             assert_eq!(production.matches(needle).count(), count, "{needle}");
@@ -989,7 +990,7 @@ pub(super) mod tests {
     #[test]
     fn canonical_source_shape_complexity() {
         let program = twin_program();
-        let mut known = HashSet::new();
+        let mut known = HashSet::default();
         let mut metrics = Metrics::default();
         let pairs = [
             (Node::Struct(0), Node::Struct(1)),

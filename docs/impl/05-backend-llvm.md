@@ -54,8 +54,9 @@ arguments ill-formed; #670 did exactly that for nested tagged values and it went
 #730 made `--rt-lto`, whose merged-module verifier was the pipeline's only one, the default.
 
 [Plan 71](71-aggregate-layout-transport-drop-state-plan.md) replaced flattened tagged bodies with one explicit tag
-and max-variant union storage. [Plan288](288-wide-tagged-storage.md) groups
-large, suitably aligned storage into vectors of eight individual byte lanes,
+and max-variant union storage. [Plan 288](288-wide-tagged-storage.md) and
+[Plan 376](376-small-tagged-values.md) store it in integer lanes when every payload is short and without padding,
+and otherwise in vectors of eight individual byte lanes where aligned,
 including at exported boundaries. The storage has the maximum payload size and
 alignment; construction writes only the active payload, and projection and Drop
 switch on the tag before accessing it. Inactive bytes and padding are
@@ -63,6 +64,9 @@ unspecified and unobservable. Unit and other zero-sized, Drop-free payloads
 have explicit omitted mappings and synthesize their valueless/empty result
 without storage. There is no niche representation. Plan 71 owns the representation,
 transport and cleanup contract and its regression matrix.
+
+A record of more than 64 bytes that is only loaded and stored moves as one
+block copy ([Plan 377](377-large-record-copies.md)).
 
 ### Target-selected indirect results
 
@@ -81,6 +85,9 @@ original SSA aggregate; a sole adjacent whole-local store becomes a full-size
 memcpy. Ordinary LLVM alias analysis and MemCpyOpt can then forward the final
 local's address into the call. Observable old-destination reads retain the
 separate temporary. Source ownership and effect inference are unchanged.
+A remaining load and store pair may still become a block copy
+([Plan 377](377-large-record-copies.md), and
+[Plan 378](378-large-result-exits.md) for results built before a Drop).
 [Plan 67](67-caller-result-placement-plan.md) owns classification, lifetime,
 native ABI equivalence and the acceptance matrix.
 
@@ -276,9 +283,9 @@ offset walk to the last column + its `len*size`, aligned to the widest field), t
 scatters each AoS element's fields into their columns (`StoreColumn`), yielding the `{ptr,len}` view.
 The allocation uses a checked mirror of the offset walk: negative counts, product/addition wrap,
 and byte totals above the signed `i64` allocator ABI abort before allocation.
-`s: soa<T> := json.decode(d)?` takes a separate direct-fill rail: the runtime first counts rows,
-arena-allocates the final column layout, then parses values directly into their columns. There is no
-AoS intermediate and no transpose. Primitive and zero-copy `str` columns are supported; owned and
+`s: soa<T> := json.decode(d)?` takes a separate direct-fill rail: the runtime reads the rows once
+into staging columns which grow with them, then copies each column into the exact final layout in
+the arena ([plan 412](412-json-rows-in-one-pass.md)). There is no AoS intermediate and no transpose. Primitive and zero-copy `str` columns are supported; owned and
 nested columns remain deferred. `.to_soa()` itself still uses the transpose loop described above.
 
 JSON field dispatch is O(1): codegen bakes a **compile-time perfect-hash table** from the (known)

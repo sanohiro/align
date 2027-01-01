@@ -72,8 +72,9 @@ pub(super) fn build_native_indirect_call<'ctx>(
     Ok(call)
 }
 
-/// All supplied handles are live members of the same module. Call only after
-/// ordinary lowering has stopped using its FunctionValue/argument handles.
+/// All supplied handles are live members of the same verified module. Call only after
+/// ordinary lowering has stopped using its FunctionValue/argument handles. A module
+/// which is refused may be rewritten in part. Its caller drops it.
 pub(super) fn normalize(
     module: &Module<'_>,
     target: &TargetMachine,
@@ -85,7 +86,7 @@ pub(super) fn normalize(
         .collect();
     let mut error = std::ptr::null_mut();
     // SAFETY: LLVM owns these call-scoped handles in its one matched library.
-    // The shim keeps no handle, never publishes a partial module, and allocates
+    // The shim keeps no handle, leaves a refused module to its owner, and allocates
     // only an optional LLVM error message for us to free below.
     let status = unsafe {
         align_normalize_return_transport(
@@ -231,7 +232,7 @@ attributes #0 = { "align.program.cleanup" }
                 && raw.contains("align 1 captures(none) %cleanup.destination"),
             "{raw}"
         );
-        assert!(raw.contains("zext i1 %return.cleanup to i8"), "{raw}");
+        assert!(raw.contains("%return.cleanup.byte = zext i1 %live to i8"), "{raw}");
         assert!(raw.contains("store i8"), "{raw}");
         assert!(
             raw.contains("call void @make(ptr sret(%Big) align 8 captures(none) %dst"),
@@ -301,8 +302,10 @@ attributes #0 = { "align.program.cleanup" }
             .and_then(|body| body.split("\n}").next())
             .ok_or_else(|| raw.clone())?;
         assert!(incomplete.contains("alloca %Big"), "{incomplete}");
-        assert!(incomplete.contains("load %Big"), "{incomplete}");
-        assert!(incomplete.contains("store %Big %return.value"), "{incomplete}");
+        assert!(
+            incomplete.contains("llvm.memcpy.p0.p0.i64(ptr align 8 %result.destination, ptr align 8 %slot, i64 224"),
+            "{incomplete}"
+        );
         assert!(module.verify().is_ok());
         Ok(())
     }
@@ -384,6 +387,29 @@ attributes #0 = { "align.program.cleanup" }
             .map(|index| raw.find(&format!("define i64 @f{index}(")).ok_or("missing function"))
             .collect::<Result<Vec<_>, _>>()?;
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{raw}");
+        Ok(())
+    }
+
+    /// The target's answers are shared between modules, but each module names its own types.
+    #[test]
+    fn equal_type_names_in_two_modules_keep_their_own_transport() -> Result<(), String> {
+        let tm = target()?;
+        for (fields, indirect) in [("i64", false), ("[27 x i64]", true), ("i64", false), ("[27 x i64]", true)] {
+            let ctx = Context::create();
+            let source = format!(
+                "%T = type {{ {fields} }}\n\
+                 define %T @same(%T %value) #0 {{\nentry:\n  ret %T %value\n}}\n\
+                 attributes #0 = {{ \"align.program.parameters\" }}\n"
+            );
+            let module = parse(&ctx, &source)?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned = module.get_functions().collect::<Vec<_>>();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let raw = module.print_to_string().to_string();
+            assert_eq!(raw.contains("byval(%T)"), indirect, "{raw}");
+            assert_eq!(raw.contains("sret(%T)"), indirect, "{raw}");
+        }
         Ok(())
     }
 
@@ -718,25 +744,90 @@ attributes #0 = { "align.program.parameters" }
         Ok(())
     }
 
+    /// A step refuses when others have already changed the module, which then has one use left.
+    #[test]
+    fn a_module_refused_after_a_change_can_be_dropped() -> Result<(), String> {
+        let ctx = Context::create();
+        let tm = target()?;
+        for (source, message) in [
+            (
+                r#"
+%Big = type { [27 x i64] }
+declare { %Big, i1 } @make() #0
+define %Big @probe() {
+entry:
+  %dst = alloca %Big, align 8
+  %pair = call { %Big, i1 } @make()
+  %value = extractvalue { %Big, i1 } %pair, 0
+  store %Big %value, ptr %dst, align 8
+  br label %next
+next:
+  %later = phi %Big [ %value, %entry ]
+  ret %Big %later
+}
+attributes #0 = { "align.program.cleanup" }
+"#,
+                "materialized cleanup value has a nonlocal SSA user",
+            ),
+            (
+                r#"
+%Big = type { [27 x i64] }
+declare %Big @make()
+declare i64 @consume(%Big %value) #0
+define i64 @probe(%Big %value) #0 {
+entry:
+  %dst = alloca %Big, align 8
+  %made = call %Big @make()
+  store %Big %made, ptr %dst, align 8
+  %result = musttail call i64 @consume(%Big %value)
+  ret i64 %result
+}
+attributes #0 = { "align.program.parameters" }
+"#,
+                "unsupported target-indirect parameter call edge",
+            ),
+        ] {
+            let module = parse(&ctx, source)?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let before = module.print_to_string().to_string();
+            let owned: Vec<_> = module.get_functions().collect();
+            let error = normalize(&module, &tm, &owned).expect_err(message).to_string();
+            assert!(error.contains(message), "{error}");
+            assert_ne!(module.print_to_string().to_string(), before);
+            drop(module);
+        }
+        Ok(())
+    }
+
     #[test]
     fn target_mismatch_and_nonlocal_materialization_do_not_guess() -> Result<(), String> {
         let ctx = Context::create();
         let tm = target()?;
-        let module = parse(&ctx, "declare { [27 x i64] } @make()\n")?;
-        let before = module.print_to_string().to_string();
-        let error = normalize(&module, &tm, &[module.get_function("make").ok_or("make")?])
-            .expect_err("missing target context");
-        assert!(
-            error
-                .to_string()
-                .contains("module and target return context disagree")
-        );
-        assert_eq!(module.print_to_string().to_string(), before);
-        for store in [
-            "store %Big %r, ptr %destination, align 8",
-            "store volatile %Big %r, ptr %local, align 8",
-            "call void @effect()\n store %Big %r, ptr %local, align 8",
-            "%field = getelementptr { i64, %Big }, ptr %outer, i32 0, i32 1\n store %Big %r, ptr %field, align 8",
+        for (layout, triple) in [(false, false), (true, false), (false, true)] {
+            let module = parse(&ctx, "declare { [27 x i64] } @make()\n")?;
+            if layout {
+                module.set_data_layout(&tm.get_target_data().get_data_layout());
+            }
+            if triple {
+                module.set_triple(&tm.get_triple());
+            }
+            let before = module.print_to_string().to_string();
+            let error = normalize(&module, &tm, &[module.get_function("make").ok_or("make")?])
+                .expect_err("missing target context");
+            assert!(
+                error
+                    .to_string()
+                    .contains("module and target return context disagree")
+            );
+            assert_eq!(module.print_to_string().to_string(), before);
+        }
+        // The result always completes its own storage first. A block copy may then move it.
+        for (store, copied) in [
+            ("store %Big %r, ptr %destination, align 8", true),
+            ("store volatile %Big %r, ptr %local, align 8", false),
+            ("call void @effect()\n store %Big %r, ptr %local, align 8", true),
+            ("%field = getelementptr { i64, %Big }, ptr %outer, i32 0, i32 1\n store %Big %r, ptr %field, align 8", true),
         ] {
             let ctx = Context::create();
             let source = format!(
@@ -744,12 +835,14 @@ attributes #0 = { "align.program.parameters" }
 %Big = type {{ [27 x i64] }}
 declare %Big @make()
 declare void @effect()
+declare void @look(ptr, ptr)
 define void @probe(ptr %destination) {{
 entry:
  %local = alloca %Big, align 8
  %outer = alloca {{ i64, %Big }}, align 8
  %r = call %Big @make()
  {store}
+ call void @look(ptr %local, ptr %outer)
  ret void
 }}
 "#
@@ -761,13 +854,11 @@ entry:
                 .map_err(|error| error.to_string())?;
             let text = module.print_to_string().to_string();
             assert!(
-                text.contains("load %Big, ptr %call.result.storage"),
-                "{text}"
-            );
-            assert!(
-                !text.contains("llvm.memcpy"),
+                text.contains("call void @make(ptr sret(%Big) align 8 captures(none) %call.result.storage)"),
                 "not a sole adjacent local materialization: {text}"
             );
+            assert_eq!(text.contains("load %Big, ptr %call.result.storage"), !copied, "{text}");
+            assert_eq!(text.contains("ptr align 8 %call.result.storage, i64 216"), copied, "{text}");
         }
         Ok(())
     }
@@ -835,6 +926,475 @@ entry:
         assert!(raw.contains("call.tag = load i8"), "{raw}");
         assert!(!raw.contains("llvm.lifetime.end.p0(i64 256"), "{raw}");
         assert!(module.verify().is_ok());
+        Ok(())
+    }
+
+    const BIG: &str = "%Big = type { [9 x i64] }";
+
+    #[test]
+    fn large_clears_become_block_clears() -> Result<(), String> {
+        // (stored value, what stands there afterwards)
+        let cases = [
+            ("store [32 x i64] zeroinitializer, ptr %to, align 8", "store [32 x i64] zeroinitializer"),
+            ("store { [32 x i64], i8 } zeroinitializer, ptr %to, align 8", "call void @llvm.memset.p0.i64(ptr align 8 %to, i8 0, i64 264, i1 false)"),
+            ("store [257 x i8] zeroinitializer, ptr %to, align 1", "call void @llvm.memset.p0.i64(ptr align 1 %to, i8 0, i64 257, i1 false)"),
+            ("store volatile [40 x i64] zeroinitializer, ptr %to, align 8", "store volatile [40 x i64] zeroinitializer"),
+            ("store <40 x i64> zeroinitializer, ptr %to, align 8", "store <40 x i64> zeroinitializer"),
+            ("store [2 x [40 x i64]] [[40 x i64] zeroinitializer, [40 x i64] poison], ptr %to, align 8", "store [2 x [40 x i64]] ["),
+            ("store [40 x i64] poison, ptr %to, align 8", "store [40 x i64] poison"),
+            ("store { [40 x i64], i8 } { [40 x i64] zeroinitializer, i8 1 }, ptr %to, align 8", "store { [40 x i64], i8 } {"),
+        ];
+        let tm = target()?;
+        for (stored, expected) in cases {
+            let ctx = Context::create();
+            let module = parse(&ctx, &format!("define void @probe(ptr %to) {{\n  {stored}\n  ret void\n}}\n"))?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned: Vec<_> = module.get_functions().collect();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let text = module.print_to_string().to_string();
+            assert!(text.contains(expected), "{stored}: {text}");
+            assert_eq!(text.matches("%to").count(), 2, "{stored}: {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_aggregate_copies_become_block_copies_only_when_the_source_is_unchanged()
+    -> Result<(), String> {
+        // (name, type, body, expected copies in order). Most bodies move one value from %from to %to.
+        let cases = [
+            ("overlap", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %to, align 8", &["memmove"][..]),
+            ("from_slot", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  store %Big %v, ptr %to, align 8", &["memcpy"][..]),
+            ("to_slot", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %slot, align 8
+  call void @fill(ptr %slot)", &["memcpy"][..]),
+            ("part_of_slot", "%Big", "call void @fill(ptr %wide)
+  %part = getelementptr i8, ptr %wide, i64 8
+  %v = load %Big, ptr %part, align 8
+  store %Big %v, ptr %wide, align 8
+  call void @fill(ptr %wide)", &["memmove"][..]),
+            ("source_ends", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &["memcpy"][..]),
+            ("other_slot_restarts", "%Big", "%v = load %Big, ptr %from, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)", &["memmove"][..]),
+            ("source_restarts", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &[]),
+            ("source_starts", "%Big", "%v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &[]),
+            ("source_ends_twice", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &[]),
+            ("unknown_source", "%Big", "%p = load ptr, ptr %from, align 8
+  %v = load %Big, ptr %p, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &["memmove"]),
+            ("array_slot", "%Big", "%many = alloca %Big, i32 2, align 8
+  call void @fill(ptr %many)
+  %part = getelementptr i8, ptr %many, i64 8
+  %v = load %Big, ptr %part, align 8
+  store %Big %v, ptr %many, align 8
+  call void @fill(ptr %many)", &["memmove"][..]),
+            ("escaped_source_ends", "%Big", "call void @keep(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &[]),
+            ("private_across_effects", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @look(ptr %slot)
+  store i8 1, ptr %from, align 1
+  call void @other()
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", &["memcpy"][..]),
+            ("escaped_across_effects", "%Big", "call void @keep(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  store %Big %v, ptr %to, align 8", &[]),
+            ("stored_address", "%Big", "store ptr %slot, ptr %from, align 8
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  store %Big %v, ptr %to, align 8", &[]),
+            ("other_address_use", "%Big", "call void @fill(ptr %slot)
+  %c = icmp eq ptr %from, %to
+  %either = select i1 %c, ptr %slot, ptr %wide
+  %v = load %Big, ptr %slot, align 8
+  store i64 7, ptr %either, align 8
+  store %Big %v, ptr %to, align 8", &[]),
+            ("other_address_use_before_the_end", "%Big", "call void @fill(ptr %slot)
+  %c = icmp eq ptr %from, %to
+  %either = select i1 %c, ptr %slot, ptr %wide
+  %v = load %Big, ptr %slot, align 8
+  store i64 7, ptr %either, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &[]),
+            ("field_escapes", "%Big", "%part = getelementptr i8, ptr %slot, i64 8
+  call void @keep(ptr %part)
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  store %Big %v, ptr %to, align 8", &[]),
+            ("source_ends_before_another_block", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", &["memcpy"]),
+            ("private_field_changes", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  %part = getelementptr i8, ptr %slot, i64 8
+  store i64 7, ptr %part, align 8
+  store %Big %v, ptr %to, align 8", &[]),
+            ("private_changes_on_one_path", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %change, label %next
+change:
+  call void @fill(ptr %slot)
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", &[]),
+            ("private_changes_before_the_next_load", "%Big", "br label %again
+again:
+  %v = load %Big, ptr %slot, align 8
+  call void @other()
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %change, label %done
+change:
+  call void @fill(ptr %slot)
+  br label %again
+done:", &["memcpy"][..]),
+            ("private_changes_before_the_next_store", "%Big", "%v = load %Big, ptr %slot, align 8
+  br label %again
+again:
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %again, label %done
+done:", &[]),
+            ("cleanup_pair", "%Big", "call void @fill(ptr %slot)
+  %w = load %Big, ptr %slot, align 8
+  %p0 = insertvalue { %Big, i1 } poison, %Big %w, 0
+  %p1 = insertvalue { %Big, i1 } %p0, i1 true, 1
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  %v = extractvalue { %Big, i1 } %p1, 0
+  store i8 1, ptr %from, align 1
+  store %Big %v, ptr %to, align 8", &["memcpy"][..]),
+            ("source_changes", "%Big", "%v = load %Big, ptr %from, align 8
+  store i64 7, ptr %from, align 8
+  store %Big %v, ptr %to, align 8", &[]),
+            ("call_between", "%Big", "%v = load %Big, ptr %from, align 8
+  call void @fill(ptr %from)
+  store %Big %v, ptr %to, align 8", &[]),
+            ("two_uses", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %to, align 8
+  store %Big %v, ptr %slot, align 8
+  call void @fill(ptr %slot)", &[]),
+            ("volatile_load", "%Big", "%v = load volatile %Big, ptr %from, align 8
+  store %Big %v, ptr %to, align 8", &[]),
+            ("volatile_store", "%Big", "%v = load %Big, ptr %from, align 8
+  store volatile %Big %v, ptr %to, align 8", &[]),
+            ("other_block", "%Big", "%v = load %Big, ptr %from, align 8
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", &["memmove"]),
+            ("escaped_other_slot_ends", "%Big", "call void @keep(ptr %slot)
+  %p = load ptr, ptr %from, align 8
+  %v = load %Big, ptr %p, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  store %Big %v, ptr %to, align 8", &[]),
+            ("region_ends", "%Big", "%r = call ptr @region()
+  call void @fill(ptr %r)
+  %v = load %Big, ptr %r, align 8
+  call void @other()
+  store %Big %v, ptr %to, align 8", &[]),
+            ("region_ends_later", "%Big", "%r = call ptr @region()
+  call void @fill(ptr %r)
+  %v = load %Big, ptr %r, align 8
+  store %Big %v, ptr %to, align 8
+  call void @other()", &["memmove"]),
+            ("written_in_another_block", "%Big", "%v = load %Big, ptr %from, align 8
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %change, label %next
+change:
+  store i64 7, ptr %from, align 8
+  br label %next
+next:
+  store %Big %v, ptr %to, align 8", &[]),
+            ("two_stores", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %slot, align 8
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)", &["memcpy", "memmove"]),
+            ("second_store_after_a_write", "%Big", "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %slot, align 8
+  store i64 7, ptr %from, align 8
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)", &[]),
+            ("arguments", "%Big", "%p = getelementptr i8, ptr %from, i64 80
+  %v = load %Big, ptr %from, align 8
+  %w = load %Big, ptr %p, align 8
+  %other = alloca %Big, align 8
+  call void @llvm.lifetime.start.p0(ptr %slot)
+  store %Big %v, ptr %slot, align 8
+  call void @llvm.lifetime.start.p0(ptr %other)
+  store %Big %w, ptr %other, align 8
+  call void @fill(ptr %slot)
+  call void @fill(ptr %other)", &["memcpy", "memcpy"]),
+            ("result_of_two_arms", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %slot)
+  %tag = extractvalue %Big %v, 0, 1
+  %c = icmp eq i64 %tag, 0
+  br i1 %c, label %left, label %right
+left:
+  store %Big %v, ptr %to, align 8
+  ret void
+right:
+  store %Big %v, ptr %from, align 8", &["memcpy", "memcpy"]),
+            ("moved_out", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  store %Big zeroinitializer, ptr %slot, align 8
+  store i8 0, ptr %from, align 1
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)", &["memcpy"]),
+            ("large_moved_out", "[33 x i64]", "%large = alloca [33 x i64], align 8
+  call void @fill(ptr %large)
+  %v = load [33 x i64], ptr %large, align 8
+  store [33 x i64] zeroinitializer, ptr %large, align 8
+  store i8 0, ptr %from, align 1
+  store [33 x i64] %v, ptr %to, align 8
+  call void @fill(ptr %large)", &["memcpy", "memset"]),
+            ("moved_out_and_read", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  store %Big zeroinitializer, ptr %slot, align 8
+  call void @look(ptr %slot)
+  store %Big %v, ptr %to, align 8
+  call void @fill(ptr %slot)", &[]),
+            ("moved_out_and_refilled", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  call void @fill(ptr %slot)
+  store %Big zeroinitializer, ptr %slot, align 8
+  store %Big %v, ptr %to, align 8", &[]),
+            ("moved_into_itself", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  store %Big zeroinitializer, ptr %slot, align 8
+  store %Big %v, ptr %slot, align 8
+  call void @fill(ptr %slot)", &[]),
+            ("moved_out_in_part", "%Big", "call void @fill(ptr %slot)
+  %v = load %Big, ptr %slot, align 8
+  store [8 x i64] zeroinitializer, ptr %slot, align 8
+  store %Big %v, ptr %to, align 8", &[]),
+            ("frozen_union", "%Union", "%v = load %Union, ptr %from, align 8
+  %t = extractvalue %Union %v, 0
+  %tf = freeze i8 %t
+  %p0 = insertvalue %Union poison, i8 %tf, 0
+  %b = extractvalue %Union %v, 1
+  %bf = freeze { [0 x i64], [9 x <8 x i8>] } %b
+  %p1 = insertvalue %Union %p0, { [0 x i64], [9 x <8 x i8>] } %bf, 1
+  store %Union %p1, ptr %to, align 8", &["memmove"]),
+            ("frozen_lanes", "%Lanes", "%w = load %Lanes, ptr %from, align 8
+  %t = extractvalue %Lanes %w, 0
+  %tf = freeze i8 %t
+  %p0 = insertvalue %Lanes poison, i8 %tf, 0
+  %b = extractvalue %Lanes %w, 1
+  %bf = freeze { [0 x i64], [9 x i64] } %b
+  %v = insertvalue %Lanes %p0, { [0 x i64], [9 x i64] } %bf, 1
+  store %Lanes %v, ptr %to, align 8", &[]),
+            ("short", "[8 x i64]", "%v = load [8 x i64], ptr %from, align 8
+  store [8 x i64] %v, ptr %to, align 8", &[]),
+        ];
+        let tm = target()?;
+        for (name, ty, body, expected) in cases {
+            let ctx = Context::create();
+            let module = parse(
+                &ctx,
+                &format!(
+                    "{BIG}
+%Union = type {{ i8, {{ [0 x i64], [9 x <8 x i8>] }} }}
+%Lanes = type {{ i8, {{ [0 x i64], [9 x i64] }} }}
+declare void @fill(ptr captures(none))
+declare void @keep(ptr)
+declare void @look(ptr readonly captures(none))
+declare void @other()
+declare noalias ptr @region()
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+define void @probe(ptr %from, ptr %to) {{
+  %slot = alloca %Big, align 8
+  %wide = alloca [2 x %Big], align 8
+  {body}
+  ret void
+}}
+"
+                ),
+            )?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned: Vec<_> = module.get_functions().collect();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let text = module.print_to_string().to_string();
+            let copies: Vec<_> = text
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("call void @llvm.mem")?.split_once('.'))
+                .map(|(kind, _)| format!("mem{kind}"))
+                .collect();
+            assert_eq!(copies, expected, "{name}: {text}");
+            assert_eq!(text.contains(&format!("store {ty} %v")) || text.contains(&format!("store volatile {ty} %v")), expected.is_empty(), "{name}: {text}");
+            if name == "result_of_two_arms" {
+                assert_eq!(text.matches("call void @llvm.lifetime.end").count(), 2, "{text}");
+                assert!(!text.contains("load %Big"), "{text}");
+            }
+            if name == "moved_out" {
+                assert!(text.find("@llvm.memcpy") < text.find("store %Big zeroinitializer"), "{text}");
+            }
+            if matches!(name, "source_ends" | "cleanup_pair" | "source_ends_before_another_block" | "result_of_two_arms") {
+                assert!(text.find("@llvm.memcpy") < text.find("call void @llvm.lifetime.end"), "{text}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slots_between_two_copies_disappear_only_when_nothing_can_tell() -> Result<(), String> {
+        const FULL: &str = "%v = load %Big, ptr %slot, align 8
+  store %Big %v, ptr %to, align 8";
+        const KEEP: &str = "%v = load %Big, ptr %from, align 8
+  store %Big %v, ptr %slot, align 8
+  %second = getelementptr i8, ptr %slot, i64 8";
+        // (name, body, text that must appear, whether the slot stays).
+        let cases = [
+            ("built", format!("store i64 7, ptr %slot, align 8
+  {FULL}"), "store i64 7, ptr %to", false),
+            ("built_at_a_later_address", format!("store i64 7, ptr %slot, align 8
+  %v = load %Big, ptr %slot, align 8
+  %place = getelementptr i8, ptr %wide, i64 72
+  store %Big %v, ptr %place, align 8
+  call void @fill(ptr %wide)"), "store i64 7, ptr %place", false),
+            ("built_from_the_target", format!("store i64 7, ptr %slot, align 8
+  %tail = getelementptr i8, ptr %slot, i64 8
+  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %tail, ptr align 8 %to, i64 64, i1 false)
+  {FULL}"), "store i64 7, ptr %slot", true),
+            ("target_read_while_building", format!("store i64 7, ptr %slot, align 8
+  %old = load i64, ptr %to, align 8
+  store i64 %old, ptr %from, align 8
+  {FULL}"), "store i64 7, ptr %slot", true),
+            ("call_while_building", format!("store i64 7, ptr %slot, align 8
+  call void @other()
+  {FULL}"), "store i64 7, ptr %slot", true),
+            ("read_after_building", format!("store i64 7, ptr %slot, align 8
+  {FULL}
+  %again = load i64, ptr %slot, align 8
+  store i64 %again, ptr %from, align 8"), "store i64 7, ptr %slot", true),
+            ("target_not_yet_known", format!("store i64 7, ptr %slot, align 8
+  %place = load ptr, ptr %from, align 8
+  %v = load %Big, ptr %slot, align 8
+  store %Big %v, ptr %place, align 8"), "store i64 7, ptr %slot", true),
+            ("read", format!("{KEEP}
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %from, i64 8", false),
+            ("read_into_an_overlapping_place", format!("{KEEP}
+  %w = load %Big, ptr %slot, align 8
+  %place = getelementptr i8, ptr %from, i64 8
+  store %Big %w, ptr %place, align 8"), "call void @llvm.memmove.p0.p0.i64(ptr align 8 %place, ptr align 8 %from", false),
+            ("read_without_a_way_there", format!("{KEEP}
+  ret void
+nowhere:
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %slot, i64 8", true),
+            ("read_in_another_block", format!("{KEEP}
+  br label %next
+next:
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %from, i64 8", false),
+            ("original_changes", format!("{KEEP}
+  store i64 1, ptr %from, align 8
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %slot, i64 8", true),
+            ("original_changes_on_one_path", format!("{KEEP}
+  %c = icmp eq ptr %from, %to
+  br i1 %c, label %change, label %next
+change:
+  store i64 1, ptr %from, align 8
+  br label %next
+next:
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %slot, i64 8", true),
+            ("original_changes_in_a_loop", format!("{KEEP}
+  br label %again
+again:
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8
+  %c = icmp eq i64 %part, 0
+  br i1 %c, label %again, label %done
+done:"), "getelementptr i8, ptr %slot, i64 8", true),
+            ("copy_changes", format!("{KEEP}
+  store i64 1, ptr %slot, align 8
+  %part = load i64, ptr %second, align 8
+  store i64 %part, ptr %to, align 8"), "getelementptr i8, ptr %slot, i64 8", true),
+            ("copy_escapes", format!("{KEEP}
+  call void @look(ptr %second)"), "getelementptr i8, ptr %slot, i64 8", true),
+            ("region_ends", "%r = call ptr @region()
+  call void @fill(ptr %r)
+  %v = load %Big, ptr %r, align 8
+  store %Big %v, ptr %slot, align 8
+  call void @other()
+  %part = load i64, ptr %slot, align 8
+  store i64 %part, ptr %to, align 8".into(), "load i64, ptr %slot", true),
+            ("original_ends", "call void @llvm.lifetime.start.p0(ptr %wide)
+  call void @fill(ptr %wide)
+  %v = load %Big, ptr %wide, align 8
+  store %Big %v, ptr %slot, align 8
+  call void @llvm.lifetime.end.p0(ptr %wide)
+  %part = load i64, ptr %slot, align 8
+  store i64 %part, ptr %to, align 8".into(), "load i64, ptr %slot", true),
+        ];
+        let tm = target()?;
+        for (name, body, expected, stays) in cases {
+            let ctx = Context::create();
+            let module = parse(
+                &ctx,
+                &format!(
+                    "{BIG}
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @fill(ptr captures(none))
+declare void @look(ptr readonly captures(none))
+declare void @other()
+declare noalias ptr @region()
+declare void @llvm.lifetime.start.p0(ptr)
+declare void @llvm.lifetime.end.p0(ptr)
+define void @probe(ptr %from, ptr %to) {{
+  %slot = alloca %Big, align 8
+  %wide = alloca [2 x %Big], align 8
+  {body}
+  ret void
+}}
+"
+                ),
+            )?;
+            module.set_data_layout(&tm.get_target_data().get_data_layout());
+            module.set_triple(&tm.get_triple());
+            let owned: Vec<_> = module.get_functions().collect();
+            normalize(&module, &tm, &owned).map_err(|error| error.to_string())?;
+            let text = module.print_to_string().to_string();
+            assert!(text.contains(expected), "{name}: {text}");
+            assert_eq!(text.contains("%slot = alloca"), stays, "{name}: {text}");
+        }
         Ok(())
     }
 

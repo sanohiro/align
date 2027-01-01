@@ -56,7 +56,9 @@ AEAD の open における認証失敗は `Error.Invalid`（タグの不一致�
 
 ## New machinery required
 
-**OpenSSL libcrypto** への capability-gated FFI リンク（EVP ベースの操作を使う場合だけ `-lcrypto` をリンクする。一般には OpenSSL ≥ 3.0、Argon2id には ≥ 3.2 — Overview 参照）。EVP の上に構築するおよそ 6 個のランタイムラッパー: 共有の一括ダイジェスト（`EVP_Q_digest`、`EVP_sha256/512` でパラメータを差し替える）、HMAC（`EVP_MAC` の "HMAC"）、HKDF（`EVP_KDF_fetch("HKDF")` + `OSSL_PARAM` の salt/key/info）、Argon2id（`EVP_KDF_fetch("ARGON2ID")` + `OSSL_KDF_PARAM_ARGON2_*`）、そして P2 に従う全か無かの共有 AEAD seal/open ペア（`EVP_CIPHER`、AES-256-GCM / ChaCha20-Poly1305 でパラメータを差し替える）。加えて `constant_time_equal` の自前実装（分岐なし、早期 return なし）、OS の CSPRNG の上に構築する `crypto.random`。そして Argon2 のパラメータ構造体。
+**OpenSSL libcrypto** への capability-gated FFI リンク（EVP ベースの操作を使う場合だけ `-lcrypto` をリンクする。一般には OpenSSL ≥ 3.0、Argon2id には ≥ 3.2 — Overview 参照）。EVP の上に構築するおよそ 6 個のランタイムラッパー: 共有の一括ダイジェスト（`EVP_Digest`、fetchした `EVP_MD` でパラメータを差し替える）、HMAC（`EVP_MAC` の "HMAC"）、HKDF（`EVP_KDF_fetch("HKDF")` + `OSSL_PARAM` の salt/key/info）、Argon2id（`EVP_KDF_fetch("ARGON2ID")` + `OSSL_KDF_PARAM_ARGON2_*`）、そして P2 に従う全か無かの共有 AEAD seal/open ペア（`EVP_CIPHER`、AES-256-GCM / ChaCha20-Poly1305 でパラメータを差し替える）。加えて `constant_time_equal` の自前実装（分岐なし、早期 return なし）、OS の CSPRNG の上に構築する `crypto.random`。そして Argon2 のパラメータ構造体。
+
+default providerの各algorithmは、最初の使用時に一度だけ名前でfetchし、プロセスの終了まで保持する。fetchしたobjectは不変で、全threadが共有する。HMACは公開keyを持つcontextも一つ保持し、それを複製するだけである。呼び出し側のkeyとdataがone-shotの呼び出しを越えて残ることはない。private keyとpublic keyの隔離されたproviderは対象外である。
 
 ## Slice breakdown
 
@@ -74,7 +76,7 @@ AEAD の open における認証失敗は `Error.Invalid`（タグの不一致�
 - **P3 (nonce reuse)**: 同じ鍵で nonce を再利用するのは（特に aes_gcm では）致命的であることを文書化する。v1 は nonce を自動生成しない（呼び出し側が渡す）が、文書には強い警告を書くこと。nonce を生成する補助関数は将来の候補として記録しておく。nonce の長さ検証を必須にすることも検討する。
 - **P4 (FFI memory safety, Gate 2)**: compress と同様に、FFI を越えるすべてのバッファに対して try_from / checked_mul / null ガードを適用する。
 - **P5 (don't self-host the primitives)**: SHA / AES / argon を Align 内で再実装したくなる誘惑を抑えること — constant-time と正しさを証明し直すのは、監査すべき面積が膨大になる。エンジンを借りる。自前実装するのは（自明な）`constant_time_equal` だけである。
-- **P6 (key material zeroization)**: 鍵を保持する buffer は Drop 時にゼロクリアされるのが望ましい（zeroize-on-drop の buffer 亜種を用意するか、呼び出し側の責務として文書化する）。v1 の検討事項として記録する — buffer の Drop は現状ただ解放するだけだが、暗号の鍵に関しては理想としては先にゼロクリアすべきである。
+- **P6 (key material zeroization)**: 鍵を保持する buffer は Drop 時にゼロクリアされるのが望ましい（zeroize-on-drop の buffer 亜種を用意するか、呼び出し側の責務として文書化する）。v1 の検討事項として記録する — buffer の Drop は現状ただ解放するだけだが、暗号の鍵に関しては理想としては先にゼロクリアすべきである。`raw` のメモリと所有配列では、呼び出し側が通常の書き込みで消去することはできない。解放だけが後に続く書き込みは最適化で取り除かれるため、消去には専用の操作が必要である。
 
 ## Test checklist
 

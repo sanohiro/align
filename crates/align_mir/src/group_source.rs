@@ -3,7 +3,8 @@
 use super::*;
 use crate::operand_inputs::OperandInputs;
 use crate::producer::{ProducerError, xml_operand_base_ty};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use align_hash::HashMap;
+use std::collections::{BTreeSet, VecDeque};
 
 type Places = BTreeSet<(Slot, Vec<u32>)>;
 
@@ -143,7 +144,7 @@ pub(super) fn validate(program: &Program, function: &Function) -> Result<(), Pro
             function.name
         ))
     };
-    let mut type_cache = HashMap::new();
+    let mut type_cache = HashMap::default();
     let mut carries_soa = |ty| {
         *type_cache.entry(ty).or_insert_with(|| {
             align_sema::ty_contains_leaf(

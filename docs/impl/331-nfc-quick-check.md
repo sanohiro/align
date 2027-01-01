@@ -1,5 +1,8 @@
 # Avoid decomposition scratch for unchanged Unicode
 
+**Current scratch:** [plan 385](385-nfc-parts.md) sizes it by the changing parts of a text.
+The bound for a whole text and its test `unicode_nfc_scratch_layout` are gone.
+
 [Unicode 16 UAX #15 §9](https://www.unicode.org/reports/tr15/tr15-56.html#Detecting_Normalization_Forms)
 defines a definite NFC result when every scalar has NFC_QC=Yes
 and canonical order is respected. Start conservatively with combining

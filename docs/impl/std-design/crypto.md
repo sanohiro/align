@@ -98,12 +98,16 @@ opaque error.
 
 Capability-gated FFI link to **OpenSSL libcrypto** (this module requests `-lcrypto` only for used
 EVP-backed operations; OpenSSL ≥ 3.0 generally, ≥ 3.2 for Argon2id — see Overview); ~6 runtime wrappers over EVP: a shared
-one-shot digest (`EVP_Q_digest`, param-swapped by
-`EVP_sha256/512`), HMAC (`EVP_MAC` "HMAC"), HKDF (`EVP_KDF_fetch("HKDF")` + `OSSL_PARAM`
+one-shot digest (`EVP_Digest`, param-swapped by
+the fetched `EVP_MD`), HMAC (`EVP_MAC` "HMAC"), HKDF (`EVP_KDF_fetch("HKDF")` + `OSSL_PARAM`
 salt/key/info), Argon2id (`EVP_KDF_fetch("ARGON2ID")` + `OSSL_KDF_PARAM_ARGON2_*`), and a shared
 AEAD seal/open pair (`EVP_CIPHER`, param-swapped AES-256-GCM / ChaCha20-Poly1305) with the P2
 all-or-nothing shape. Plus the `constant_time_equal` self-host (branchless, no early return) and
 `crypto.random` over the OS CSPRNG. Argon2 params struct.
+
+Each default-provider algorithm is fetched by name on its first use and then kept until the process
+ends. A fetched object is constant and shared by all threads. HMAC also keeps one context with a public
+key, which is only copied. Keys and data of a caller never outlive a one-shot call. The isolated providers of private and public keys are not part of this.
 
 ## Slice breakdown
 
@@ -147,7 +151,9 @@ all-or-nothing shape. Plus the `constant_time_equal` self-host (branchless, no e
   `constant_time_equal` (trivial) is self-hosted.
 - **P6 (key material zeroization)**: buffers holding keys should be zeroed on Drop (a
   zeroize-on-drop buffer variant, or document that the caller must). Record as a v1 consideration
-  — the buffer Drop currently just frees; crypto keys ideally zero first.
+  — the buffer Drop currently just frees; crypto keys ideally zero first. For `raw` memory and
+  owned arrays the caller cannot do it with ordinary writes: the optimizer drops a write which
+  only the free follows. Erasing needs an operation of its own.
 
 ## Test checklist
 

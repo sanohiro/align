@@ -1,5 +1,6 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use align_ast::ParamMode;
@@ -208,11 +209,11 @@ impl<'a> ValidatedGraph<'a> {
         let mut validator = GraphValidator {
             view,
             pending: Vec::new(),
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             order: Vec::new(),
             candidates: Vec::new(),
             next_ordinal: 0,
-            end_ordinals: HashMap::new(),
+            end_ordinals: HashMap::default(),
             inline_edges: Vec::new(),
         };
         let mut references = Vec::new();
@@ -311,7 +312,7 @@ impl<'a> GraphValidator<'a> {
                 self.field_ordinal(); // c_repr
                 let count_ordinal = self.field_ordinal();
                 self.validate_count(fields.len(), count_ordinal);
-                let mut names = HashSet::new();
+                let mut names = HashSet::default();
                 for field in fields {
                     let name_ordinal = self.field_ordinal();
                     if !static_descriptor && !sqlite_callback_descriptor {
@@ -331,7 +332,7 @@ impl<'a> GraphValidator<'a> {
                 self.validate_source_name(source_name, source_ordinal);
                 let count_ordinal = self.field_ordinal();
                 self.validate_count(variants.len(), count_ordinal);
-                let mut names = HashSet::new();
+                let mut names = HashSet::default();
                 let mut expected_base = 1u32;
                 for variant in variants {
                     let name_ordinal = self.field_ordinal();
@@ -443,9 +444,9 @@ impl<'a> GraphValidator<'a> {
     }
 
     fn collect_cross_node_candidates(&mut self) {
-        let mut nominal_sources = HashMap::new();
-        let mut tuples: HashMap<Vec<Scalar>, Node> = HashMap::new();
-        let mut known_shapes = HashSet::new();
+        let mut nominal_sources = HashMap::default();
+        let mut tuples: HashMap<Vec<Scalar>, Node> = HashMap::default();
+        let mut known_shapes = HashSet::default();
         let order = self.order.clone();
         let view = self.view;
         for node in order {
@@ -505,8 +506,8 @@ impl<'a> GraphValidator<'a> {
     }
 
     fn collect_inline_cycle_candidates(&mut self) {
-        let mut forward = HashMap::<Node, Vec<Node>>::new();
-        let mut reverse = HashMap::<Node, Vec<Node>>::new();
+        let mut forward = HashMap::<Node, Vec<Node>>::default();
+        let mut reverse = HashMap::<Node, Vec<Node>>::default();
         for edge in &self.inline_edges {
             if self.view.source_shape_node(edge.to).is_none() {
                 continue;
@@ -520,7 +521,7 @@ impl<'a> GraphValidator<'a> {
         // second pass: a later parent sees its child as already finished even though its finish
         // order was never recorded. The entry-time mark also leaves active back-edges for the
         // SCC pass, so genuine self and mutual cycles remain rejected.
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut finish = Vec::with_capacity(self.order.len());
         for &start in &self.order {
             if seen.contains(&start) {
@@ -544,7 +545,7 @@ impl<'a> GraphValidator<'a> {
             }
         }
 
-        let mut component_by_node = HashMap::new();
+        let mut component_by_node = HashMap::default();
         let mut component_sizes = Vec::new();
         for start in finish.into_iter().rev() {
             if component_by_node.contains_key(&start) {
@@ -985,7 +986,7 @@ fn canonical_type_bytes_with_classes(
     root: Ty,
     classes: &HashMap<Node, u32>,
 ) -> Result<Vec<u8>, CanonicalGraphError> {
-    let mut representative = HashMap::new();
+    let mut representative = HashMap::default();
     for &node in &graph.order {
         let class = classes
             .get(&node)
@@ -995,7 +996,7 @@ fn canonical_type_bytes_with_classes(
     }
 
     let mut class_order = Vec::new();
-    let mut class_ordinals = HashMap::new();
+    let mut class_ordinals = HashMap::default();
     let mut pending = type_nodes(root);
     pending.reverse();
     while let Some(node) = pending.pop() {
@@ -2060,7 +2061,7 @@ fn assign_classes(
     let mut unique = signatures.clone();
     unique.sort_by(|left, right| observer.compare(left, right));
     unique.dedup();
-    let mut class_by_signature = HashMap::new();
+    let mut class_by_signature = HashMap::default();
     for (class, signature) in unique.into_iter().enumerate() {
         class_by_signature.insert(signature, checked_count(class)?);
     }
@@ -2090,8 +2091,8 @@ trait RefinementObserver {
 impl RefinementObserver for () {}
 
 fn same_partition(order: &[Node], left: &HashMap<Node, u32>, right: &HashMap<Node, u32>) -> bool {
-    let mut left_to_right = HashMap::new();
-    let mut right_to_left = HashMap::new();
+    let mut left_to_right = HashMap::default();
+    let mut right_to_left = HashMap::default();
     order.iter().all(|node| {
         let (Some(&left), Some(&right)) = (left.get(node), right.get(node)) else {
             return false;

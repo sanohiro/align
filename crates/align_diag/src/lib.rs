@@ -36,7 +36,7 @@ impl Diagnostic {
 }
 
 /// Diagnostics accumulated over a single compilation.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct Diagnostics {
     items: Vec<Diagnostic>,
 }
@@ -83,6 +83,11 @@ impl Diagnostics {
     /// used to undo a speculative type-check whose errors would otherwise duplicate a later pass.
     pub fn truncate(&mut self, len: usize) {
         self.items.truncate(len);
+    }
+
+    /// Move every diagnostic of `other` behind these.
+    pub fn append(&mut self, mut other: Diagnostics) {
+        self.items.append(&mut other.items);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Diagnostic> {

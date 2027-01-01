@@ -1,5 +1,8 @@
 # Literal runs in XML getters
 
+**Current getters:** [plan 440](440-xml-by-the-document.md) decodes a text in one pass, with block
+looks instead of `memchr` for each run.
+
 [pugixml](https://github.com/zeux/pugixml/blob/v1.15/src/pugixml.cpp#L2712-L2759)
 scans literal runs between escapes and line endings. Keep the
 [Align reader](std-design/xml.md) immutable. Use the existing
@@ -13,8 +16,8 @@ unbounded suffix could repeatedly rescan it when only one kind occurs.
 | Boundary | Invariant and verification |
 | --- | --- |
 | Admission and events | Find the first literal `<` or the end of the slice. Preserve XML character checks, reference parsing, UTF-8 admission, comment and CDATA boundaries, and text coalescing. Run `ascii_scalars_preserve_xml_character_checks`, `invalid_profile_matrix_rejects_before_publication`, `document_profile_and_event_stream_are_exact` and driver `std_xml::xml_reader_emits_the_exact_normalized_event_stream`. |
-| Owned getters | Size then fill the selected span. Handle CR and CRLF everywhere, references outside CDATA, and literal LF and tab in attributes. Never reinterpret decoded references. Each literal advances by at least one byte. ASCII delimiters cannot split valid UTF-8. Check every run in both passes and bound each copy by the exact output length. Exercise long multibyte runs, isolated and embedded malformed bytes, whitespace, references and short output in `literal_runs_are_checked_in_both_normalization_passes`. |
-| Ownership and work | Keep one exact allocation for nonempty output, independent results, canonical empty, failure cleanup, borrowed names, cursor state and Drop. Run `xml::tests` with `alloc-count`, including `cursor_getters_do_not_rescan_historic_names_and_owned_views_take_two_passes` and `allocation_ownership_is_exact_for_parse_getters_and_drop`. No ABI, type, move, control flow, generic, interface or cache changes. |
+| Owned getters | Size then fill the selected span. Handle CR and CRLF everywhere, references outside CDATA, and literal LF and tab in attributes. Never reinterpret decoded references. Each literal advances by at least one byte. ASCII delimiters cannot split valid UTF-8. Check every run in both passes and bound each copy by the exact output length. Exercise long multibyte runs, isolated and embedded malformed bytes, whitespace, references and short output in `literal_runs_are_kept_in_every_kind_of_text`. |
+| Ownership and work | Keep one exact allocation for nonempty output, independent results, canonical empty, failure cleanup, borrowed names, cursor state and Drop. Run `xml::tests` with `alloc-count`, including `cursor_getters_do_not_rescan_historic_names_and_owned_views_take_one_pass` and `allocation_ownership_is_exact_for_parse_getters_and_drop`. No ABI, type, move, control flow, generic, interface or cache changes. |
 | Cost | Compare [the same linked probe](322-xml-ascii.md#linked-comparison) against direct ASCII decoding. Check tiny and long ASCII, multibyte and densely escaped input, late illegal controls and malformed UTF-8. Separate event traversal, admission and repeated getters from full consumption. Measure linked text size. |
 
 ## Linked comparison

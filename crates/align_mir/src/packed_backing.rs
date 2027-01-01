@@ -55,8 +55,8 @@ fn call_effect_targets(
         return Some(Vec::new());
     }
     let mut pending = vec![callee];
-    let mut values = HashSet::new();
-    let mut slots = HashSet::new();
+    let mut values = HashSet::default();
+    let mut slots = HashSet::default();
     let mut targets = BTreeSet::new();
     while let Some(operand) = pending.pop() {
         let Operand::Value(id) = operand else {
@@ -108,7 +108,7 @@ fn preserves_header(program: &Program, caller: &Function, call: &Rvalue, index: 
         return false;
     };
     let mut pending: Vec<_> = targets.into_iter().map(|target| (target, index)).collect();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some((name, index)) = pending.pop() {
         if !seen.insert((name.clone(), index)) {
             continue;
@@ -217,7 +217,7 @@ impl XmlAccessAnalyzer<'_> {
             return invalid();
         };
         let mut pending = vec![start];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((i, before)) = pending.pop() {
             if !seen.insert((i, before)) {
                 continue;

@@ -55,6 +55,10 @@ dns.resolve(host: str) -> Result<array<string>, Error>    // owned IP strings
   (`owns_fd: false` — fd の所有と close は引き続き conn 側が担う)。したがって reader/writer のリージョン
   は conn `c` に束縛され、`c` の Drop を越えて使うことは拒否される(`region_of(TcpReader) = region_of(c)`)。
   これは #297 のトラップを意識した分岐である。
+- `connect` または `accept` が返す `tcp_conn` には keepalive と `TCP_NODELAY` を best effort で設定する。
+  writer は buffer を持たないので、Nagle アルゴリズムが有効だと、分割して書いた要求が相手の遅延 ACK を
+  待ってしまう。write は 1 回ごとに system call と、通常は segment になるため、多数の小さな断片を書く
+  program はまとめて書くとよい。
 - `dns.resolve` は所有する `array<string>` を返す。
 - ポート `0` を指定して `tcp.listen` または `udp.bind` を呼ぶと、カーネルがポートを選ぶ。束縛したハンドルの `local_addr()` で実際のアドレスとポートを取得する。接続と送信の宛先ポートは 1〜65535。
 - `net.endpoint` と `net.datagram` は通常の Move 構造体。ホスト名は数値表記の IPv4 または IPv6 を保持する所有文字列で、IPv6 のスコープ ID が非ゼロなら `%数値` が付く。受信後にソケットを閉じたりバッファを再利用したりしても、送信元を利用できる。

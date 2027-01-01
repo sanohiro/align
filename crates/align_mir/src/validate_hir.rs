@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use align_hash::{HashMap, HashSet};
+use std::collections::VecDeque;
 
 use align_sema::{
     AggregateArrayElem, ArrayBuilderElem, IntTy, Layout, PrimScalar, Scalar, Ty, hir,
@@ -587,7 +588,7 @@ impl<'a> DeclarationValidator<'a> {
     }
 
     fn externs_valid(&self) -> bool {
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for function in &self.program.externs {
             if function.name == "main"
                 || !valid_declaration_name(&function.name)
@@ -612,7 +613,7 @@ impl<'a> DeclarationValidator<'a> {
     }
 
     fn imported_functions_valid(&self) -> bool {
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for function in &self.program.imported_fns {
             if function.name == "main"
                 || !valid_declaration_name(&function.name)
@@ -686,7 +687,7 @@ impl<'a> DeclarationValidator<'a> {
     }
 
     fn stored_functions_valid(&self) -> bool {
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         for function in &self.program.fns {
             if !valid_declaration_name(&function.name)
                 || !names.insert(function.name.as_str())
@@ -772,7 +773,7 @@ impl<'a> DeclarationValidator<'a> {
         if function.params.len() != function.param_modes.len() {
             return false;
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (&local_id, &mode) in function.params.iter().zip(&function.param_modes) {
             if !seen.insert(local_id)
                 || !mode_is_valid(
@@ -1182,9 +1183,9 @@ impl<'a> NominalLinkValidator<'a> {
     fn new(program: &'a hir::Program) -> Self {
         Self {
             program,
-            internal_names: HashSet::new(),
-            source_names: HashMap::new(),
-            checked_source_shapes: HashSet::new(),
+            internal_names: HashSet::default(),
+            source_names: HashMap::default(),
+            checked_source_shapes: HashSet::default(),
         }
     }
 
@@ -1279,7 +1280,7 @@ impl<'a> NominalLinkValidator<'a> {
     }
 
     fn tuples_valid(&self) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         self.program
             .tuples
             .iter()
@@ -1287,7 +1288,7 @@ impl<'a> NominalLinkValidator<'a> {
     }
 
     fn link_libs_valid(&self) -> bool {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         self.program.link_libs.iter().all(|library| {
             !library.is_empty()
                 && !library.as_bytes().starts_with(b"-")
@@ -1313,7 +1314,7 @@ fn valid_member_name(name: &str) -> bool {
 }
 
 fn members_valid<'b>(names: impl IntoIterator<Item = &'b str>) -> bool {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     names
         .into_iter()
         .all(|name| valid_member_name(name) && seen.insert(name))
@@ -1669,8 +1670,8 @@ impl<'a> PlacementValidator<'a> {
         }
 
         let mut work = vec![Work::Enter(initial)];
-        let mut active_tagged = HashSet::new();
-        let mut completed_tagged = HashSet::new();
+        let mut active_tagged = HashSet::default();
+        let mut completed_tagged = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 Work::ExitTagged(id) => {
@@ -1750,8 +1751,8 @@ impl<'a> PlacementValidator<'a> {
         }
 
         let mut work = vec![Work::Enter(initial)];
-        let mut active_tagged = HashSet::new();
-        let mut completed_tagged = HashSet::new();
+        let mut active_tagged = HashSet::default();
+        let mut completed_tagged = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 Work::ExitTagged(id) => {
@@ -1791,7 +1792,7 @@ impl<'a> PlacementValidator<'a> {
 
     fn scalar_contains_run_bytes(&self, initial: Scalar) -> bool {
         let mut work = vec![initial];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(scalar) = work.pop() {
             match scalar {
                 Scalar::RunBytes => return true,
@@ -2216,13 +2217,12 @@ impl<'a> PlacementValidator<'a> {
         }
         match payload {
             Scalar::Raw | Scalar::Struct(_) | Scalar::Tuple(_) | Scalar::Enum(_) | Scalar::Str | Scalar::Bitset => false,
-            Scalar::Tagged(id) => !align_sema::drop_plan(
+            Scalar::Tagged(id) => !align_sema::ty_is_move(
                 Ty::Tagged(id),
                 &self.program.structs, &self.program.tuples,
                 &self.program.enums,
                 &self.program.tagged_types,
-            )
-            .needs_drop(),
+            ),
             other => !other.is_move(),
         }
     }
@@ -2246,10 +2246,10 @@ impl<'a> PlacementValidator<'a> {
             ExitEnum(u32),
         }
         let mut work = vec![Work::Enter(ty)];
-        let mut active_tagged = HashSet::new();
-        let mut completed_tagged = HashSet::new();
-        let mut active_enums = HashSet::new();
-        let mut completed_enums = HashSet::new();
+        let mut active_tagged = HashSet::default();
+        let mut completed_tagged = HashSet::default();
+        let mut active_enums = HashSet::default();
+        let mut completed_enums = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 Work::ExitTagged(id) => {
@@ -2376,11 +2376,11 @@ impl<'a> PlacementValidator<'a> {
 fn abstract_nodes(program: &hir::Program) -> HashSet<Node> {
     let mut validator = Validator::new(program);
     if !validator.collect_node_facts() {
-        return HashSet::new();
+        return HashSet::default();
     }
-    let mut reverse = HashMap::<Node, Vec<Node>>::new();
+    let mut reverse = HashMap::<Node, Vec<Node>>::default();
     let mut queue = VecDeque::new();
-    let mut abstract_nodes = HashSet::new();
+    let mut abstract_nodes = HashSet::default();
     for (&node, facts) in &validator.facts {
         if facts.has_param && abstract_nodes.insert(node) {
             queue.push_back(node);
@@ -2436,7 +2436,7 @@ impl<'a> Validator<'a> {
         Self {
             program,
             nodes,
-            facts: HashMap::new(),
+            facts: HashMap::default(),
         }
     }
 
@@ -2744,9 +2744,9 @@ impl<'a> Validator<'a> {
             }
         }
 
-        let mut reverse = HashMap::<Node, Vec<Node>>::new();
+        let mut reverse = HashMap::<Node, Vec<Node>>::default();
         let mut templates = VecDeque::new();
-        let mut template_nodes = HashSet::new();
+        let mut template_nodes = HashSet::default();
         for (&node, facts) in &self.facts {
             if facts.has_param && template_nodes.insert(node) {
                 templates.push_back(node);
@@ -2769,7 +2769,7 @@ impl<'a> Validator<'a> {
                 .filter(|node| !template_nodes.contains(node)),
         );
 
-        let mut reachable = HashSet::new();
+        let mut reachable = HashSet::default();
         let mut queue: VecDeque<_> = roots.into();
         while let Some(node) = queue.pop_front() {
             if !reachable.insert(node) {
@@ -2804,8 +2804,8 @@ impl<'a> Validator<'a> {
             Exit(Node),
         }
 
-        let mut complete = HashSet::new();
-        let mut active = HashSet::new();
+        let mut complete = HashSet::default();
+        let mut active = HashSet::default();
         for &root in &self.nodes {
             let mut work = vec![Work::Enter(root)];
             while let Some(item) = work.pop() {
@@ -3048,7 +3048,7 @@ impl<'a> LocalScopeValidator<'a> {
             implicit_params,
             visible: vec![false; function.locals.len()],
             initialized: vec![false; function.locals.len()],
-            visible_names: HashSet::new(),
+            visible_names: HashSet::default(),
             scopes: Vec::new(),
         }
     }
@@ -3414,15 +3414,15 @@ impl<'a> BodyValidator<'a> {
             program,
             allow_implicit_local_params,
             placement: PlacementValidator::new(program),
-            exprs: HashMap::new(),
-            blocks: HashMap::new(),
-            statements: HashMap::new(),
-            arms: HashMap::new(),
-            binding_counts: HashMap::new(),
-            region_bindings: HashSet::new(),
-            borrowed_projections: HashSet::new(),
-            producer_exprs: HashMap::new(),
-            producer_blocks: HashMap::new(),
+            exprs: HashMap::default(),
+            blocks: HashMap::default(),
+            statements: HashMap::default(),
+            arms: HashMap::default(),
+            binding_counts: HashMap::default(),
+            region_bindings: HashSet::default(),
+            borrowed_projections: HashSet::default(),
+            producer_exprs: HashMap::default(),
+            producer_blocks: HashMap::default(),
         }
     }
 
@@ -3747,9 +3747,9 @@ impl<'a> BodyValidator<'a> {
         }
 
         let mut work = vec![Pending::Ty(actual, expected)];
-        let mut seen_tys = HashSet::new();
-        let mut seen_scalars = HashSet::new();
-        let mut known_shapes = HashSet::new();
+        let mut seen_tys = HashSet::default();
+        let mut seen_scalars = HashSet::default();
+        let mut known_shapes = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 Pending::Ty(actual, expected) => {
@@ -4116,9 +4116,9 @@ impl<'a> BodyValidator<'a> {
 
     fn array_literal_contains_slice(&self, ty: Ty) -> bool {
         let mut work = vec![ty];
-        let mut tagged = HashSet::new();
-        let mut tuples = HashSet::new();
-        let mut structs = HashSet::new();
+        let mut tagged = HashSet::default();
+        let mut tuples = HashSet::default();
+        let mut structs = HashSet::default();
         while let Some(ty) = work.pop() {
             match ty {
                 Ty::Slice(_) | Ty::Bitset => return true,
@@ -4270,13 +4270,12 @@ impl<'a> BodyValidator<'a> {
             Ty::DynStructArray(_, Layout::Aos) => self.primitive_store_ty_ok(leaf),
             Ty::StructArray(_, _) => {
                 leaf == Ty::String
-                    || !align_sema::drop_plan(
+                    || !align_sema::ty_is_move(
                         leaf,
                         &self.program.structs, &self.program.tuples,
                         &self.program.enums,
                         &self.program.tagged_types,
                     )
-                    .needs_drop()
             }
             _ => false,
         }
@@ -5414,7 +5413,7 @@ impl<'a> BodyValidator<'a> {
 
     fn region_plain_ty_ok(&self, ty: Ty) -> bool {
         let mut work = vec![ty];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(ty) = work.pop() {
             let ty = align_sema::expand_tagged_ty(ty, &self.program.tagged_types);
             if !seen.insert(ty) {
@@ -5600,9 +5599,9 @@ impl<'a> BodyValidator<'a> {
             return Vec::new();
         };
         let mut work = vec![Scan::Block(&function.body)];
-        let mut blocks = HashSet::new();
-        let mut statements = HashSet::new();
-        let mut expressions = HashSet::new();
+        let mut blocks = HashSet::default();
+        let mut statements = HashSet::default();
+        let mut expressions = HashSet::default();
         let mut assignments = Vec::new();
         while let Some(item) = work.pop() {
             match item {
@@ -5955,8 +5954,8 @@ impl<'a> BodyValidator<'a> {
             return false;
         };
         let mut work = vec![Scan::Block(&function.body)];
-        let mut blocks = HashSet::new();
-        let mut expressions = HashSet::new();
+        let mut blocks = HashSet::default();
+        let mut expressions = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 Scan::Block(block) => {
@@ -6474,8 +6473,8 @@ impl<'a> BodyValidator<'a> {
     fn json_shape_ok(&self, root: BodyJsonRoot, encode: bool) -> bool {
         let mut work = vec![BodyJsonWork::Start(root)];
         let mut values = Vec::new();
-        let mut active_structs = HashSet::new();
-        let mut active_enums = HashSet::new();
+        let mut active_structs = HashSet::default();
+        let mut active_enums = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 BodyJsonWork::Start(BodyJsonRoot::Struct(id)) => {
@@ -6690,7 +6689,7 @@ impl<'a> BodyValidator<'a> {
         context: &BodyContext,
     ) -> bool {
         let mut work = vec![BodyWork::EnterBlock(root, context.clone())];
-        let mut actual = HashMap::<hir::LocalId, usize>::new();
+        let mut actual = HashMap::<hir::LocalId, usize>::default();
         while let Some(item) = work.pop() {
             match item {
                 BodyWork::EnterBlock(block, context) => {
@@ -7665,7 +7664,7 @@ impl<'a> BodyValidator<'a> {
                     }
                     let text = matches!(scrutinee_flow.ty, Ty::Str | Ty::String);
                     let mut wildcard = false;
-                    let mut strings = HashSet::new();
+                    let mut strings = HashSet::default();
                     let mut result = None;
                     let mut breaks = scrutinee_flow.breaks.clone();
                     let mut any_arm_falls = false;
@@ -7718,7 +7717,7 @@ impl<'a> BodyValidator<'a> {
                 if arms.is_empty() {
                     return None;
                 }
-                let mut covered = HashSet::new();
+                let mut covered = HashSet::default();
                 let mut wildcard = false;
                 let mut result = None;
                 let mut breaks = scrutinee_flow.breaks.clone();
@@ -13103,7 +13102,7 @@ impl<'a> BodyValidator<'a> {
             .iter()
             .any(|variant| (*variant as usize) >= payloads.len())
             || {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 arm.variants.iter().any(|variant| !seen.insert(*variant))
             }
         {
@@ -13121,7 +13120,7 @@ impl<'a> BodyValidator<'a> {
         if arm.bindings.len() != expected.len() {
             return false;
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (&local, &scalar) in arm.bindings.iter().zip(expected) {
             if !seen.insert(local)
                 || self
@@ -13451,8 +13450,8 @@ impl<'a> BodyValidator<'a> {
         let Some(function)=self.program.fns.get(context.function) else { return false; };
         let assignments=self.local_assignments(context);
         let mut work=vec![argument];
-        let mut locals=HashSet::new();
-        let mut expressions=HashSet::new();
+        let mut locals=HashSet::default();
+        let mut expressions=HashSet::default();
         let mut grounded=false;
         while let Some(expression)=work.pop() {
             if !expressions.insert(ptr_key(expression)) { continue; }
@@ -13897,8 +13896,8 @@ impl<'a> BodyValidator<'a> {
         }
         let call_key = ptr_key(call);
         let mut work = vec![Scan::Block(&function.body)];
-        let mut blocks = HashSet::new();
-        let mut expressions = HashSet::new();
+        let mut blocks = HashSet::default();
+        let mut expressions = HashSet::default();
         while let Some(item) = work.pop() {
             match item {
                 Scan::Block(block) => {
@@ -14740,7 +14739,7 @@ fn normalized_format_plan_call(name: &str) -> Option<NormalizedFormatPlanCall> {
 
 fn expression_mentions_local(root: &hir::Expr, target: hir::LocalId) -> bool {
     let mut work = vec![root];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(expression) = work.pop() {
         if !seen.insert(ptr_key(expression)) {
             continue;
@@ -14782,7 +14781,7 @@ fn normalized_plan_scratch_statement_ok(
         .into_iter()
         .map(|expression| (expression, false))
         .collect::<Vec<_>>();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some((expression, plan_is_store_pointer)) = work.pop() {
         if !seen.insert((ptr_key(expression), plan_is_store_pointer)) {
             continue;

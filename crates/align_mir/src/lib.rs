@@ -12,7 +12,7 @@
 
 use align_ast::{BinOp, UnOp};
 use align_sema::{
-    FloatTy, IntTy, Layout, Scalar, Ty, drop_plan, hir,
+    FloatTy, IntTy, Layout, Scalar, Ty, hir,
     may_need_synthetic_owner, needs_drop_flag, owns_hidden_string, struct_is_move,
 };
 use align_span::{SourceMap, Span};
@@ -43,8 +43,9 @@ pub mod print;
 pub mod producer;
 mod socket_observation;
 mod query_meta_layout;
-pub use query_meta_layout::QueryMetaTypes;
+pub use query_meta_layout::{QUERY_META_FIELDS, QueryMetaTypes};
 mod runtime_key;
+mod shared_exits;
 mod sort_reuse;
 mod source_shape;
 mod validate_hir;
@@ -567,7 +568,7 @@ fn par_map_function_work_weight(f: &Function) -> u8 {
 fn combined_par_map_stage_work_weight(
     stages: &[ParMapStage],
     terminal: &ProgramCall,
-    weights: &std::collections::HashMap<ProgramCall, u8>,
+    weights: &align_hash::HashMap<ProgramCall, u8>,
 ) -> u8 {
     let stage_weights = stages.iter().map(|stage| match stage.kind {
         ParMapStageKind::FilterStrContains => PAR_MAP_STRING_CONTAINS_WORK_WEIGHT,
@@ -602,7 +603,7 @@ fn combined_par_map_stage_work_weight(
 /// post-pass means a staged node can sum the local cost of every source-first stage and terminal,
 /// while a separate-compilation import with no body remains the fail-closed default.
 fn annotate_par_map_work(fns: &mut [Function]) {
-    let weights: std::collections::HashMap<ProgramCall, u8> = fns
+    let weights: align_hash::HashMap<ProgramCall, u8> = fns
         .iter()
         .map(|f| (f.name.clone(), par_map_function_work_weight(f)))
         .collect();
@@ -3922,7 +3923,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.return_cleanup)),
             )
-            .collect::<std::collections::HashMap<_, _>>(),
+            .collect::<align_hash::HashMap<_, _>>(),
     );
     let named_param_modes = Rc::new(
         program
@@ -3941,7 +3942,7 @@ fn lower_program_unchecked_with_plans(
                     .iter()
                     .map(|function| (function.name.clone(), function.param_modes.clone())),
             )
-            .collect::<std::collections::HashMap<_, _>>(),
+            .collect::<align_hash::HashMap<_, _>>(),
     );
     let sqlite_callback_targets = Rc::new(
         program
@@ -3984,7 +3985,7 @@ fn lower_program_unchecked_with_plans(
                     },
                 )
             }))
-            .collect::<std::collections::HashMap<_, _>>(),
+            .collect::<align_hash::HashMap<_, _>>(),
     );
     let mut fns = Vec::with_capacity(program.fns.len());
     let mut authenticated_user_functions = std::collections::BTreeSet::new();
@@ -4033,6 +4034,10 @@ fn lower_program_unchecked_with_plans(
     }
     for function in &mut fns {
         simplify_drop_state(function, &call_effects);
+        shared_exits::share(function, |ty| {
+            let (bytes, _) = align_sema::ty_abi_layout(ty, &program.structs, &program.tuples, &program.enums, &program.tagged_types);
+            bytes <= shared_exits::SMALL_RESULT
+        });
     }
     annotate_par_map_work(&mut fns);
     // User-declared `extern "C" link("name")` libraries come first (validated in sema); then the
@@ -4278,7 +4283,7 @@ pub fn current_plan_records_are_valid(program: &Program, source_map: &SourceMap)
     if program.plan_catalog_malformed || !program.plan_certification.matches(&program.plan_records) {
         return false;
     }
-    let mut function_index = std::collections::HashMap::with_capacity(program.fns.len());
+    let mut function_index = align_hash::HashMap::with_capacity_and_hasher(program.fns.len(), Default::default());
     for (index, function) in program.fns.iter().enumerate() {
         if function_index.insert(function.name.clone(), index).is_some() {
             return false;
@@ -4573,7 +4578,7 @@ fn canonicalize_tagged_types(program: &mut Program) {
         enums: &[hir::EnumDef],
     ) -> Option<String> {
         let mut key = String::new();
-        let mut active = std::collections::HashSet::new();
+        let mut active = align_hash::HashSet::default();
         let mut work = vec![ScalarKeyWork::Scalar(scalar)];
         while let Some(next) = work.pop() {
             match next {
@@ -4919,11 +4924,11 @@ fn derive_drop_state_effects(
         .iter()
         .enumerate()
         .map(|(index, function)| (function.name.clone(), index))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
     let imported_effects = imported
         .iter()
         .map(|function| (ProgramCall::from_validated(&function.name), function.drop_state_effects.clone()))
-        .collect::<std::collections::HashMap<_, _>>();
+        .collect::<align_hash::HashMap<_, _>>();
 
     let mut effects = fns
         .iter()
@@ -5011,6 +5016,169 @@ fn derive_drop_state_effects(
     fns.iter().map(|function| function.name.clone()).zip(effects).collect()
 }
 
+/// Which values a statement or terminator reads.
+fn read_values(f: &Function) -> Vec<bool> {
+    use operand_inputs::OperandInputs;
+
+    let mut used = vec![false; f.value_tys.len()];
+    let mut note = |operand: &Operand| {
+        if let Operand::Value(value) = operand
+            && let Some(used) = used.get_mut(*value as usize)
+        {
+            *used = true;
+        }
+        true
+    };
+    for block in &f.blocks {
+        for statement in &block.stmts {
+            statement.operands_satisfy(&mut note);
+        }
+        match &block.term {
+            Term::Return(value) => {
+                value.operands_satisfy(&mut note);
+            }
+            Term::ReturnWithCleanup(returned) => {
+                returned.0.operands_satisfy(&mut note);
+                returned.1.operands_satisfy(&mut note);
+            }
+            Term::Branch(condition, ..) => {
+                condition.operands_satisfy(&mut note);
+            }
+            Term::StrMatch { scrutinee, .. } => {
+                scrutinee.operands_satisfy(&mut note);
+            }
+            Term::Goto(_) | Term::Unreachable => {}
+        }
+    }
+    used
+}
+
+/// A decided guard still loads its flag. Remove that load when nothing else reads it, and let every
+/// jump pass the guards which then only jump on. An early exit tests the flag of every owner in
+/// scope, so these blocks otherwise outnumber the useful ones in functions with many exits.
+fn skip_decided_guards(f: &mut Function, decided: &[Option<bool>]) {
+    let used = read_values(f);
+    for (block, _) in f.blocks.iter_mut().zip(decided).filter(|(_, decided)| decided.is_some()) {
+        if let Some(Stmt::Let(value, Rvalue::Load(_))) = block.stmts.last()
+            && used.get(*value as usize) == Some(&false)
+        {
+            block.stmts.pop();
+            block.stmt_lines.truncate(block.stmts.len());
+        }
+    }
+
+    // Where a jump to each block ends up. Only the emptied guards are skipped: loop analysis reads
+    // the other empty blocks, which join the arms of an `if`, leave a loop or jump back to its start.
+    let mut destination: Vec<BlockId> = (0..f.blocks.len() as BlockId).collect();
+    for start in (0..f.blocks.len()).rev() {
+        let mut target = start;
+        for _ in 0..f.blocks.len() {
+            let Block { stmts, term: Term::Goto(next), .. } = &f.blocks[target] else { break };
+            let Some(&next) = destination.get(*next as usize) else { break };
+            if !stmts.is_empty() || !matches!(decided.get(target), Some(Some(_))) {
+                break;
+            }
+            target = next as usize;
+        }
+        destination[start] = target as BlockId;
+    }
+    let redirect = |target: &mut BlockId| {
+        if let Some(&destination) = destination.get(*target as usize) {
+            *target = destination;
+        }
+    };
+    for block in &mut f.blocks {
+        match &mut block.term {
+            Term::Goto(target) => redirect(target),
+            Term::Branch(_, then_bb, else_bb) => {
+                redirect(then_bb);
+                redirect(else_bb);
+            }
+            Term::StrMatch { cases, otherwise, .. } => {
+                cases.iter_mut().for_each(|(_, target)| redirect(target));
+                redirect(otherwise);
+            }
+            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
+        }
+    }
+}
+
+/// Do not leave discarded blocks in MIR: codegen intentionally lowers every block, and relying on a
+/// later LLVM unreachable-block cleanup is exactly what allowed handle-specific `free(null)` calls
+/// to remain.
+fn remove_unreachable_blocks(f: &mut Function) {
+    let mut reachable = vec![false; f.blocks.len()];
+    let mut pending = vec![f.entry];
+    while let Some(block_id) = pending.pop() {
+        if std::mem::replace(&mut reachable[block_id as usize], true) {
+            continue;
+        }
+        match f.blocks[block_id as usize].term {
+            Term::Goto(target) => pending.push(target),
+            Term::Branch(_, then_bb, else_bb) => {
+                pending.push(then_bb);
+                pending.push(else_bb);
+            }
+            Term::StrMatch { ref cases, otherwise, .. } => {
+                pending.extend(cases.iter().map(|(_, target)| *target));
+                pending.push(otherwise);
+            }
+            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
+        }
+    }
+    if reachable.iter().all(|value| *value) {
+        return;
+    }
+
+    let mut remap = vec![u32::MAX; f.blocks.len()];
+    let mut blocks = Vec::with_capacity(reachable.iter().filter(|value| **value).count());
+    for (old_id, mut block) in std::mem::take(&mut f.blocks).into_iter().enumerate() {
+        if !reachable[old_id] {
+            continue;
+        }
+        let new_id = blocks.len() as BlockId;
+        remap[old_id] = new_id;
+        block.id = new_id;
+        blocks.push(block);
+    }
+    for block in &mut blocks {
+        match &mut block.term {
+            Term::Goto(target) => *target = remap[*target as usize],
+            Term::Branch(_, then_bb, else_bb) => {
+                *then_bb = remap[*then_bb as usize];
+                *else_bb = remap[*else_bb as usize];
+            }
+            Term::StrMatch { cases, otherwise, .. } => {
+                for (_, target) in cases {
+                    if let Ok(index) = usize::try_from(*target)
+                        && let Some(mapped) = remap.get(index)
+                    {
+                        *target = *mapped;
+                    }
+                }
+                if let Ok(index) = usize::try_from(*otherwise)
+                    && let Some(mapped) = remap.get(index)
+                {
+                    *otherwise = *mapped;
+                }
+            }
+            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
+        }
+    }
+    f.entry = remap[f.entry as usize];
+    f.exceptional_edges.retain_mut(|edge| {
+        let Some(mapped) = remap.get(edge.block as usize).copied() else {
+            return false;
+        };
+        if mapped == u32::MAX {
+            return false;
+        }
+        edge.block = mapped;
+        true
+    });
+    f.blocks = blocks;
+}
+
 /// Remove conditional-drop edges whose path-local flag has one compile-time value on every
 /// incoming path. Lowering deliberately materialises ownership as boolean slots so joins remain
 /// correct; this small forward pass recovers the straight-line cases after that conservative CFG
@@ -5094,8 +5262,8 @@ fn simplify_drop_state(
         block_id: BlockId,
         first_statement: usize,
         slot: Slot,
-        visiting: &mut std::collections::HashSet<BlockId>,
-        memo: &mut std::collections::HashMap<(BlockId, usize), bool>,
+        visiting: &mut align_hash::HashSet<BlockId>,
+        memo: &mut align_hash::HashMap<(BlockId, usize), bool>,
     ) -> bool {
         if let Some(result) = memo.get(&(block_id, first_statement)) {
             return *result;
@@ -5150,8 +5318,8 @@ fn simplify_drop_state(
                         block.id,
                         index + 2,
                         *slot,
-                        &mut std::collections::HashSet::new(),
-                        &mut std::collections::HashMap::new(),
+                        &mut align_hash::HashSet::default(),
+                        &mut align_hash::HashMap::default(),
                     )
                 {
                     removable.push((block_index, index));
@@ -5270,7 +5438,7 @@ fn simplify_drop_state(
         return;
     }
 
-    for (block, known) in f.blocks.iter_mut().zip(known_terms) {
+    for (block, known) in f.blocks.iter_mut().zip(&known_terms) {
         let Term::Branch(_, then_bb, else_bb) = block.term else {
             continue;
         };
@@ -5280,86 +5448,14 @@ fn simplify_drop_state(
             None => continue,
         };
     }
+    skip_decided_guards(f, &known_terms);
     f.exceptional_edges.retain(|edge| {
         f.blocks
             .get(edge.block as usize)
             .is_some_and(|block| matches!(block.term, Term::Branch(..)))
     });
 
-    // Do not leave the discarded destructor blocks in MIR: codegen intentionally lowers every
-    // block, and relying on a later LLVM unreachable-block cleanup is exactly what allowed
-    // handle-specific `free(null)` calls to remain.
-    let mut reachable = vec![false; f.blocks.len()];
-    let mut pending = vec![f.entry];
-    while let Some(block_id) = pending.pop() {
-        if std::mem::replace(&mut reachable[block_id as usize], true) {
-            continue;
-        }
-        match f.blocks[block_id as usize].term {
-            Term::Goto(target) => pending.push(target),
-            Term::Branch(_, then_bb, else_bb) => {
-                pending.push(then_bb);
-                pending.push(else_bb);
-            }
-            Term::StrMatch { ref cases, otherwise, .. } => {
-                pending.extend(cases.iter().map(|(_, target)| *target));
-                pending.push(otherwise);
-            }
-            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
-        }
-    }
-    if reachable.iter().all(|value| *value) {
-        remove_dead_move_outs(f);
-        return;
-    }
-
-    let mut remap = vec![u32::MAX; f.blocks.len()];
-    let mut blocks = Vec::with_capacity(reachable.iter().filter(|value| **value).count());
-    for (old_id, mut block) in std::mem::take(&mut f.blocks).into_iter().enumerate() {
-        if !reachable[old_id] {
-            continue;
-        }
-        let new_id = blocks.len() as BlockId;
-        remap[old_id] = new_id;
-        block.id = new_id;
-        blocks.push(block);
-    }
-    for block in &mut blocks {
-        match &mut block.term {
-            Term::Goto(target) => *target = remap[*target as usize],
-            Term::Branch(_, then_bb, else_bb) => {
-                *then_bb = remap[*then_bb as usize];
-                *else_bb = remap[*else_bb as usize];
-            }
-            Term::StrMatch { cases, otherwise, .. } => {
-                for (_, target) in cases {
-                    if let Ok(index) = usize::try_from(*target)
-                        && let Some(mapped) = remap.get(index)
-                    {
-                        *target = *mapped;
-                    }
-                }
-                if let Ok(index) = usize::try_from(*otherwise)
-                    && let Some(mapped) = remap.get(index)
-                {
-                    *otherwise = *mapped;
-                }
-            }
-            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => {}
-        }
-    }
-    f.entry = remap[f.entry as usize];
-    f.exceptional_edges.retain_mut(|edge| {
-        let Some(mapped) = remap.get(edge.block as usize).copied() else {
-            return false;
-        };
-        if mapped == u32::MAX {
-            return false;
-        }
-        edge.block = mapped;
-        true
-    });
-    f.blocks = blocks;
+    remove_unreachable_blocks(f);
     remove_dead_move_outs(f);
 }
 
@@ -5378,7 +5474,7 @@ enum BuilderKey {
 /// the value was produced by `Load(slot)`), so repeated `Load(slot)` operands compare equal.
 fn builder_key(
     op: &Operand,
-    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
+    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
 ) -> Option<BuilderKey> {
     match op {
         Operand::Value(v) => Some(
@@ -5416,7 +5512,7 @@ fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
         if block.stmts.iter().filter(|s| matches!(s, Stmt::Let(_, Rvalue::BuilderWriteStr(..)))).nth(1).is_none() {
             continue;
         }
-        let loads: std::collections::HashMap<ValueId, (Slot, usize)> = block
+        let loads: align_hash::HashMap<ValueId, (Slot, usize)> = block
             .stmts
             .iter()
             .enumerate()
@@ -5489,7 +5585,7 @@ fn fuse_builder_writes(f: &mut Function, receivers: &[(ValueId, ValueId)]) {
         }
         // Remove only fresh single-use local loads belonging to erased
         // writes in this block. A stray load defeats the escape check.
-        let mut drop = std::collections::HashSet::new();
+        let mut drop = align_hash::HashSet::default();
         for i in removed {
             drop.insert(i);
             if let Stmt::Let(write, Rvalue::BuilderWriteStr(Operand::Value(load), _)
@@ -5533,7 +5629,7 @@ fn find_next_write(
     stmts: &[Stmt],
     start: usize,
     end: usize,
-    loads: &std::collections::HashMap<ValueId, (Slot, usize)>,
+    loads: &align_hash::HashMap<ValueId, (Slot, usize)>,
     key: BuilderKey,
     shape: WriteShape,
 ) -> Option<(usize, Operand)> {
@@ -5595,11 +5691,11 @@ struct Builder {
     drop_individual_locals: Vec<Slot>,
     /// Static per-expression allocation provenance produced by escape analysis. Branch lowering
     /// combines these constants with path-local flags loaded from moved locals.
-    drop_individual_exprs: std::collections::HashMap<Span, bool>,
+    drop_individual_exprs: align_hash::HashMap<Span, bool>,
     /// Match-arm Move bindings that are read-only projections into a stable borrowed sum place.
     /// These locals have no MIR storage initialization or cleanup; uses resolve directly to the
     /// retained pointer path while the arm body is lowered.
-    borrowed_bindings: std::collections::HashMap<Slot, BorrowedPlace>,
+    borrowed_bindings: align_hash::HashMap<Slot, BorrowedPlace>,
     /// Tuple defs — to tell whether a `Ty::Tuple` slot is a Move tuple (holds an owned element),
     /// which `null_moved_source` must null on move so its exit `Drop` doesn't double-free.
     tuples: Vec<hir::TupleDef>,
@@ -5628,13 +5724,13 @@ struct Builder {
 /// multiplies across the accepted expression-depth limit and can overflow the test thread stack.
 struct BuilderCtx {
     put_cursor: Option<counted_buffer::Cursor>,
-    regex_owners: std::collections::HashSet<Slot>,
+    regex_owners: align_hash::HashSet<Slot>,
     /// Values this function has proved non-negative at their definition: every `Rvalue::SliceLen`
     /// result, every fixed-array constant length, and `lower_chunks_count`'s guarded count. This is
     /// the per-guard precondition plan 69 §3.1 states for the fused unsigned bounds predicate — it
     /// is deliberately *not* the global claim `!range` makes about header loads (plan 69 I7), so a
     /// guard whose length operand is absent here keeps its signed three-way form.
-    non_negative_lengths: std::collections::HashSet<ValueId>,
+    non_negative_lengths: align_hash::HashSet<ValueId>,
     /// Monotone entry reachability for each MIR block. Kept out of `Builder` itself so recursive
     /// expression lowering retains its measured stack headroom.
     reachable_blocks: Vec<bool>,
@@ -5648,11 +5744,11 @@ struct BuilderCtx {
     /// (write, local load) pairs in ascending write ID order, private to MIR construction.
     write_receivers: Vec<(ValueId, ValueId)>,
     /// Borrow-owner unions accumulated for value-carrying control-flow result slots.
-    slot_borrow_owners: std::collections::HashMap<Slot, Vec<Slot>>,
+    slot_borrow_owners: align_hash::HashMap<Slot, Vec<Slot>>,
     /// Evaluated source transfers selected by a deferred control result. These are private
     /// lowering records; only their ordinary guarded clear statements enter MIR.
-    slot_pending_moves: std::collections::HashMap<Slot, Vec<PendingSourceMove>>,
-    value_pending_moves: std::collections::HashMap<ValueId, Vec<PendingSourceMove>>,
+    slot_pending_moves: align_hash::HashMap<Slot, Vec<PendingSourceMove>>,
+    value_pending_moves: align_hash::HashMap<ValueId, Vec<PendingSourceMove>>,
     /// Optional source-line tracking state.
     dbg: Option<Box<LineCtx>>,
     /// Located-only current-plan collector. `None` on every ordinary build path, so normal
@@ -5662,29 +5758,29 @@ struct BuilderCtx {
     /// in MIR. Kept behind the existing box to preserve recursive lowering stack headroom.
     fn_types: Rc<[hir::FnTy]>,
     /// Direct wrapping slice sums in this unit, keyed by their checked callable.
-    slice_sums: Rc<std::collections::HashMap<String, Ty>>,
+    slice_sums: Rc<align_hash::HashMap<String, Ty>>,
     /// Checked, capture-free scalar identity closures in this unit.
-    identity_keys: Rc<std::collections::HashSet<String>>,
+    identity_keys: Rc<align_hash::HashSet<String>>,
     /// Checked bodies of total integer and Boolean callables (plans 302, 315).
-    total_integer_callables: Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
+    total_integer_callables: Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
     /// Named, single-use heap buffers whose only consumer is a direct sort.
-    sort_sources: std::collections::HashSet<Slot>,
+    sort_sources: align_hash::HashSet<Slot>,
     /// Producer-owned physical return facts for every named callable visible to this unit.
-    named_return_cleanup: Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
+    named_return_cleanup: Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
     /// Checked physical parameter modes for direct named calls.
-    named_param_modes: Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
+    named_param_modes: Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
     /// Exact stored/imported declarations eligible for compiler-generated SQLite callback data.
-    sqlite_callback_targets: Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
+    sqlite_callback_targets: Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
     /// Physical return ABI of the function currently being lowered.
     return_cleanup: hir::ReturnCleanupAbi,
     /// Results produced by the active eager-expression worklist, keyed by stable HIR address.
     /// Recursive child requests consume these operands without re-entering `lower_expr`.
-    eager_expr_results: std::collections::HashMap<usize, Operand>,
+    eager_expr_results: align_hash::HashMap<usize, Operand>,
     /// Whether an outer `lower_expr` invocation currently owns `eager_expr_results`.
     eager_expr_active: bool,
     /// Fixed-array element places captured while lowering `ElemField`, so a consuming parent can
     /// null the selected resource slot without evaluating its index expression twice.
-    element_field_places: std::collections::HashMap<usize, (Slot, Operand, Vec<u32>)>,
+    element_field_places: align_hash::HashMap<usize, (Slot, Operand, Vec<u32>)>,
     /// Monotonic identity for indexed shared-borrow reservation markers. Kept behind the existing
     /// context box so the recursively passed [`Builder`] retains its established stack footprint.
     next_borrow_reservation: u32,
@@ -6316,13 +6412,13 @@ fn lower_fn(
     enums: &[hir::EnumDef],
     tagged_types: &[hir::TaggedType],
     fn_types: &Rc<[hir::FnTy]>,
-    loop_parameters: &std::collections::HashMap<&str, usize>,
-    slice_sums: &Rc<std::collections::HashMap<String, Ty>>,
-    identity_keys: &Rc<std::collections::HashSet<String>>,
-    total_integer_callables: &Rc<std::collections::HashMap<String, TotalIntegerCallable>>,
-    named_return_cleanup: &Rc<std::collections::HashMap<String, hir::ReturnCleanupAbi>>,
-    named_param_modes: &Rc<std::collections::HashMap<String, Vec<align_ast::ParamMode>>>,
-    sqlite_callback_targets: &Rc<std::collections::HashMap<String, SqliteCallbackDescriptor>>,
+    loop_parameters: &align_hash::HashMap<&str, usize>,
+    slice_sums: &Rc<align_hash::HashMap<String, Ty>>,
+    identity_keys: &Rc<align_hash::HashSet<String>>,
+    total_integer_callables: &Rc<align_hash::HashMap<String, TotalIntegerCallable>>,
+    named_return_cleanup: &Rc<align_hash::HashMap<String, hir::ReturnCleanupAbi>>,
+    named_param_modes: &Rc<align_hash::HashMap<String, Vec<align_ast::ParamMode>>>,
+    sqlite_callback_targets: &Rc<align_hash::HashMap<String, SqliteCallbackDescriptor>>,
     lines: Option<&Rc<SourceLines>>,
     plan_resolver: Option<&Rc<PlanSourceResolver>>,
 ) -> (Function, Vec<PendingPlanRecord>, bool) {
@@ -6365,7 +6461,7 @@ fn lower_fn(
         drop_flags,
         drop_individual_locals: f.drop_individual_locals.clone(),
         drop_individual_exprs: f.drop_individual_exprs.clone(),
-        borrowed_bindings: std::collections::HashMap::new(),
+        borrowed_bindings: align_hash::HashMap::default(),
         tuples: tuples.to_vec(),
         structs: structs.to_vec(),
         enums: enums.to_vec(),
@@ -6375,13 +6471,13 @@ fn lower_fn(
         ctx: Box::new(BuilderCtx {
             put_cursor: None,
             regex_owners: regex_loop::owners(f),
-            non_negative_lengths: std::collections::HashSet::new(),
+            non_negative_lengths: align_hash::HashSet::default(),
             reachable_blocks: Vec::new(),
             value_temp_drop_flags: Vec::new(),
             synthetic_drop_slots: Vec::new(),
             value_borrow_owners: Vec::new(),
             write_receivers: Vec::new(),
-            slot_borrow_owners: std::collections::HashMap::new(),
+            slot_borrow_owners: align_hash::HashMap::default(),
             slot_pending_moves: Default::default(),
             value_pending_moves: Default::default(),
             dbg: lines.map(|l| {
@@ -6404,9 +6500,9 @@ fn lower_fn(
             named_param_modes: Rc::clone(named_param_modes),
             sqlite_callback_targets: Rc::clone(sqlite_callback_targets),
             return_cleanup: f.return_cleanup,
-            eager_expr_results: std::collections::HashMap::new(),
+            eager_expr_results: align_hash::HashMap::default(),
             eager_expr_active: false,
-            element_field_places: std::collections::HashMap::new(),
+            element_field_places: align_hash::HashMap::default(),
             next_borrow_reservation: 0,
         }),
     };
@@ -7395,7 +7491,9 @@ fn lower_block_contents(
         if !lowering_continues(b) {
             return None;
         }
-        if let Some(consumed) = counted_builder::lower_prefix(b, block, stmts, &mut declarations) {
+        if let Some(consumed) = counted_builder::lower_indices(b, block, stmts)
+            .or_else(|| counted_builder::lower_prefix(b, block, stmts, &mut declarations))
+        {
             stmts = &stmts[consumed..];
             continue;
         }
@@ -7586,7 +7684,7 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
             // value-position struct producer: later members may read retained sources, replace
             // this root, or exit before publication. Fresh members retain its partial cleanup.
             let leaf_ty = field_ty_at(b, *root, path);
-            let leaf_plan = drop_plan(leaf_ty, &b.structs, &b.tuples, &b.enums, &b.tagged_types);
+            let leaf_owns = align_sema::ty_is_move(leaf_ty, &b.structs, &b.tuples, &b.enums, &b.tagged_types);
             let (replacement, owner) = if matches!(value.kind, hir::ExprKind::ArrayLit { .. }) {
                 // Fixed arrays keep their complete inline materializer and temporary ownership.
                 let Some((replacement, owner, _)) = materialize_array_literal(b, value) else {
@@ -7601,7 +7699,7 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
             // while a fresh-value arm leaves the old value live. Dropping the destination
             // afterwards therefore frees exactly the paths that still own the old payload.
             null_moved_source(b, value);
-            if leaf_plan.needs_drop() {
+            if leaf_owns {
                 let old = b.fresh_value(leaf_ty);
                 b.push(Stmt::Let(old, Rvalue::Field(*root, path.clone())));
                 b.emit_drop_value_if_owner_live(*root, Operand::Value(old));
@@ -17675,8 +17773,8 @@ fn transpose_to_soa(
 
 /// `json.decode(input)` into a `soa<Struct>` (runway step 2) — decode the JSON array of objects
 /// **directly** into arena-allocated column-major buffers via [`Rvalue::JsonDecodeSoa`]: the runtime
-/// counts the rows (so the column offsets can be computed), allocates the columns from the enclosing
-/// arena, and fills them in one value-parse pass — no AoS intermediate, no transpose. Mirrors
+/// reads the values into columns and allocates the final ones from the enclosing arena — no AoS
+/// intermediate, no transpose. Mirrors
 /// [`lower_json_decode_struct_array`]'s Ok/Err branch. The soa columns are all primitive scalars
 /// (sema-enforced), so the result is self-contained — bound to the arena, not the input.
 fn lower_json_decode_soa(
@@ -26222,6 +26320,206 @@ mod tests {
     }
 
     #[test]
+    fn decided_drop_guards_leave_no_blocks_behind() {
+        let blocks = |owners: usize| {
+            let owned = (0..owners)
+                .map(|index| format!("  s{index} := \"a\".clone()\n  if n == {index} {{ return n }}\n"))
+                .collect::<String>();
+            let program = lower(&format!("fn run(n: i64) -> i64 {{\n{owned}  return 0\n}}\nfn main() -> i32 = 0\n"));
+            let run = &program.fns[0];
+            for block in &run.blocks {
+                let flags = block.stmts.iter().filter(|statement| {
+                    matches!(statement, Stmt::Let(_, Rvalue::Load(slot)) if run.slots[*slot as usize] == Ty::Bool)
+                });
+                assert_eq!(flags.count(), 0, "{:?}", block.stmts);
+            }
+            run.blocks.len()
+        };
+        // The exits share one block for the drop of each owner and one return. What is left is the
+        // body of each `if`, the code before each test, and the empty block which each `if` leaves to.
+        for owners in [2, 4, 8] {
+            assert_eq!(blocks(owners), owners + 1 + 3 * owners);
+        }
+    }
+
+    #[test]
+    fn exits_share_one_copy_of_equal_cleanup() {
+        const TYPES: &str = "Big { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64 }\n\
+             fn check(n: i64) -> Result<i64, Error> = if n > 9 { Err(Error.Invalid) } else { Ok(n) }\n\
+             fn take(s: string) -> i64 = s.len()\n";
+        let owned = |after: &str| (0..4).map(|index| format!("  s{index} := \"a\".clone()\n{after}")).collect::<String>();
+        let checked = owned("  check(n)?\n");
+        // The drops, ends of arenas, returns and built errors of `run`.
+        let count = |result: &str, body: &str| {
+            let program = lower(&format!("{TYPES}fn run(n: i64) -> {result} {{\n{body}}}\nfn main() -> i32 = 0\n"));
+            let Some(run) = program.fns.iter().find(|function| function.name.as_str() == "run") else { panic!("run is not lowered") };
+            let statements = |wanted: fn(&Stmt) -> bool| run.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| wanted(statement)).count();
+            let blocks = |wanted: fn(&Term) -> bool| run.blocks.iter().filter(|block| wanted(&block.term)).count();
+            [
+                statements(|statement| matches!(statement, Stmt::Drop(_))),
+                statements(|statement| matches!(statement, Stmt::ArenaEnd(_))),
+                blocks(|term| matches!(term, Term::Return(_) | Term::ReturnWithCleanup(_))),
+                statements(|statement| matches!(statement, Stmt::Let(_, Rvalue::ResultErr(_)))),
+            ]
+        };
+        // A small result goes through a slot, whether it is a value or an error.
+        assert_eq!(count("Result<i64, Error>", &format!("{checked}  return Ok(n)\n")), [4, 0, 1, 4]);
+        assert_eq!(count("i64", &format!("{}  return 0\n", owned("  if n == 7 { return n }\n"))), [4, 0, 1, 0]);
+        assert_eq!(count("()", &owned("  if n == 7 { return }\n")), [4, 0, 1, 0]);
+        // Of a large one only the error does. What is built in the storage of the caller stays apart.
+        let big = "Big { a: n, b: n, c: n, d: n, e: n, f: n, g: n, h: n }";
+        assert_eq!(count("Result<Big, Error>", &format!("{checked}  return Ok({big})\n")), [8, 0, 2, 1]);
+        // The owner which a success moves out has no drop there, so only the errors are alike.
+        assert_eq!(count("Result<string, Error>", &format!("{checked}  return Ok(s0)\n")), [7, 0, 2, 4]);
+        // A flag which not every path decides is tested once for all exits.
+        let maybe = format!("  s := \"a\".clone()\n  mut m := 0\n  if n == 1 {{ m = take(s) }}\n{checked}  return Ok(m)\n");
+        assert_eq!(count("Result<i64, Error>", &maybe), [5, 0, 1, 4]);
+        // The end of an arena belongs to the cleanup.
+        let arena = format!("  arena a {{\n{checked}    return Ok(n)\n  }}\n");
+        assert_eq!(count("Result<i64, Error>", &arena), [4, 1, 1, 4]);
+        // So do the wait and the end of a task group.
+        let tasks = format!("  task_group {{\n    t := spawn(fn {{ n + 1 }})\n{checked}    wait()\n    return Ok(t.get())\n  }}\n");
+        assert_eq!(count("Result<i64, Error>", &tasks), [4, 0, 1, 4]);
+        // Exits which clean nothing up keep their returns, and so does a lone cleanup.
+        assert_eq!(count("i64", "  if n == 1 { return 2 }\n  return 0\n"), [0, 0, 2, 0]);
+        assert_eq!(count("i64", "  if n == 1 { return 2 }\n  s := \"a\".clone()\n  return 0\n"), [1, 0, 2, 0]);
+    }
+
+    /// What a function of the test below does: the slots it drops and the numbers it returns. A flag
+    /// is 0 or 1, an `Err` its error and 100, and a slot which nothing was stored in is -1.
+    fn walk(function: &Function, flags: [i64; 3]) -> (Vec<Slot>, Vec<i64>) {
+        let mut slots = vec![-1; function.slots.len()];
+        slots[..3].copy_from_slice(&flags);
+        let (mut values, mut dropped) = (vec![-1; function.value_tys.len()], Vec::new());
+        let read = |values: &[i64], operand: &Operand| match operand {
+            Operand::Value(value) => values[*value as usize],
+            Operand::Const(Const::Bool(flag)) => i64::from(*flag),
+            other => panic!("{other:?}"),
+        };
+        let mut block = &function.blocks[function.entry as usize];
+        for _ in 0..50 {
+            for statement in &block.stmts {
+                match statement {
+                    Stmt::Let(value, Rvalue::Load(slot)) => values[*value as usize] = slots[*slot as usize],
+                    Stmt::Let(value, Rvalue::ResultErr(error)) => values[*value as usize] = 100 + read(&values, error),
+                    Stmt::Store(slot, value) => slots[*slot as usize] = read(&values, value),
+                    Stmt::Drop(slot) => dropped.push(*slot),
+                    other => panic!("{other:?}"),
+                }
+            }
+            let next = match &block.term {
+                Term::Goto(next) => *next,
+                Term::Branch(condition, then_bb, else_bb) => if read(&values, condition) == 1 { *then_bb } else { *else_bb },
+                // Its cases are the texts "0" and "1".
+                Term::StrMatch { scrutinee, cases, otherwise } => {
+                    let text = read(&values, scrutinee).to_string();
+                    cases.iter().find(|(case, _)| *case == text).map_or(*otherwise, |(_, next)| *next)
+                }
+                Term::Return(value) => return (dropped, value.iter().map(|value| read(&values, value)).collect()),
+                Term::ReturnWithCleanup(pair) => return (dropped, vec![read(&values, &pair.0), read(&values, &pair.1)]),
+                other => panic!("{other:?}"),
+            };
+            block = &function.blocks[next as usize];
+        }
+        (dropped, vec![-50])
+    }
+
+    #[test]
+    fn shared_exits_do_what_the_exits_did() {
+        let load = |value, slot| Stmt::Let(value, Rvalue::Load(slot));
+        let test = |value, live, dead| Term::Branch(Operand::Value(value), live, dead);
+        let back = |value| Term::Return(Some(Operand::Value(value)));
+        let with_bit = |value, bit| Term::ReturnWithCleanup(Box::new((Operand::Value(value), Operand::Value(bit))));
+        let set = |slot, flag| Stmt::Store(slot, Operand::Const(Const::Bool(flag)));
+        let err = |value, error| Stmt::Let(value, Rvalue::ResultErr(Operand::Value(error)));
+        // Slots 0 to 2 are flags and 3 and 4 have owners. Values from 6 on are large. The two exits
+        // begin at blocks 1 and 4, as block 0 decides by the first flag.
+        let start = || (vec![load(0, 0), load(1, 1), load(2, 2)], test(0, 1, 4));
+        let exits = |first: [(Vec<Stmt>, Term); 3], second: [(Vec<Stmt>, Term); 3]| [start()].into_iter().chain(first).chain(second).collect::<Vec<_>>();
+        // An exit which tests a flag, drops, and returns.
+        let guarded = |at: BlockId, value, flag, returned| [(vec![load(value, flag)], test(value, at + 1, at + 2)), (vec![Stmt::Drop(3), set(1, false)], Term::Goto(at + 2)), (vec![], returned)];
+        let plain = |at: BlockId, stmts: Vec<Stmt>, returned| [(stmts, Term::Goto(at + 1)), (vec![Stmt::Drop(3)], Term::Goto(at + 2)), (vec![], returned)];
+        let nothing = || (vec![], Term::Unreachable);
+        // Each with the entry, and with the drops, blocks and slots there are afterwards.
+        let cases = [
+            ("a value each", 0, exits(guarded(1, 3, 1, back(0)), guarded(4, 4, 1, back(2))), [1, 6, 6]),
+            ("a cleanup bit each", 0, exits(guarded(1, 3, 1, with_bit(0, 1)), guarded(4, 4, 1, with_bit(2, 0))), [1, 6, 7]),
+            ("a large error each", 0, exits(plain(1, vec![err(6, 1)], back(6)), plain(4, vec![err(7, 2)], back(7))), [1, 5, 6]),
+            ("one large error", 0, exits(plain(1, vec![err(6, 1)], back(6)), plain(4, vec![], back(7))), [2, 7, 5]),
+            ("different flags", 0, exits(guarded(1, 3, 1, back(0)), guarded(4, 4, 2, back(0))), [1, 9, 6]),
+            ("the loaded flag is the result", 0, exits(guarded(1, 3, 1, back(3)), guarded(4, 4, 1, back(4))), [1, 9, 6]),
+            ("another value decides", 0, exits(
+                [(vec![load(3, 1)], test(1, 2, 3)), (vec![Stmt::Drop(3)], Term::Goto(3)), (vec![], back(0))],
+                [(vec![load(4, 1)], test(2, 5, 6)), (vec![Stmt::Drop(3)], Term::Goto(6)), (vec![], back(0))],
+            ), [1, 9, 6]),
+            ("the arms return apart", 0, exits(
+                [(vec![load(3, 1)], test(3, 2, 3)), (vec![Stmt::Drop(3)], back(1)), (vec![Stmt::Drop(4)], back(2))],
+                [(vec![load(4, 1)], test(4, 5, 6)), (vec![Stmt::Drop(3)], back(2)), (vec![Stmt::Drop(4)], back(1))],
+            ), [2, 9, 7]),
+            ("a flag which is set", 0, exits(plain(1, vec![set(1, true)], back(0)), plain(4, vec![set(1, false)], back(0))), [1, 5, 6]),
+            ("a text decides", 0, [(vec![load(0, 0), load(1, 1)], Term::StrMatch { scrutinee: Operand::Value(0), cases: vec![("0".into(), 1), ("1".into(), 3)], otherwise: 1 })]
+                .into_iter().chain([(vec![Stmt::Drop(3)], Term::Goto(2)), (vec![], back(0)), (vec![Stmt::Drop(3)], Term::Goto(4)), (vec![], back(1))]).collect(), [1, 6, 6]),
+            ("flags are cleared behind the drop", 0, exits(
+                [(vec![Stmt::Drop(3)], Term::Goto(2)), (vec![set(1, false)], Term::Goto(3)), (vec![], back(0))],
+                [(vec![Stmt::Drop(3)], Term::Goto(5)), (vec![set(1, false)], Term::Goto(6)), (vec![], back(2))],
+            ), [1, 6, 6]),
+            ("flags are cleared before the drop", 0, exits(
+                [(vec![set(1, false)], Term::Goto(2)), (vec![Stmt::Drop(3)], Term::Goto(3)), (vec![], back(0))],
+                [(vec![set(1, false)], Term::Goto(5)), (vec![Stmt::Drop(3)], Term::Goto(6)), (vec![], back(2))],
+            ), [1, 6, 6]),
+            ("flags are only cleared", 0, exits(
+                [(vec![set(1, false)], Term::Goto(2)), (vec![], back(0)), (vec![], back(0))],
+                [(vec![set(1, false)], Term::Goto(5)), (vec![], back(2)), (vec![], back(2))],
+            ), [0, 7, 5]),
+            ("an error which is large itself", 0, exits(plain(1, vec![load(6, 3), err(7, 6)], back(7)), plain(4, vec![set(4, true), load(8, 4), err(9, 8)], back(9))), [1, 5, 6]),
+            ("a jump back", 0, exits([(vec![Stmt::Drop(3)], Term::Goto(0)), nothing(), (vec![], back(1))], plain(4, vec![], back(2))), [2, 7, 5]),
+            ("the entry", 1, vec![(vec![Stmt::Drop(3)], Term::Goto(2)), (vec![Stmt::Drop(3)], Term::Goto(2)), (vec![], back(5)), (vec![], back(5))], [2, 4, 5]),
+        ];
+        for (case, entry, blocks, expected) in cases {
+            let mut function = lower("fn run() -> bool = true\nfn main() -> i32 = 0\n").fns.remove(0);
+            function.slots = vec![Ty::Bool, Ty::Bool, Ty::Bool, Ty::Str, Ty::Str];
+            function.slot_align = vec![None; 5];
+            function.value_tys = [vec![Ty::Bool; 6], vec![Ty::Str; 4]].concat();
+            function.entry = entry;
+            let block = |(id, (stmts, term)): (usize, (Vec<Stmt>, Term))| Block { id: id as BlockId, stmt_lines: vec![(7, 7); stmts.len()], stmts, term };
+            function.blocks = blocks.into_iter().enumerate().map(block).collect();
+            let before = function.clone();
+            shared_exits::share(&mut function, |ty| ty == Ty::Bool);
+            for flags in 0..8 {
+                let flags = [flags & 1, flags >> 1 & 1, flags >> 2];
+                assert_eq!(walk(&function, flags), walk(&before, flags), "{case}, {flags:?}");
+            }
+            assert!(function.blocks.iter().all(|block| block.stmt_lines.len() == block.stmts.len()), "{case}");
+            // What two exits had in common has no line, and everything else keeps its own.
+            let dropping = |wanted: Slot| function.blocks.iter().filter(move |block| block.stmts.iter().any(|statement| matches!(statement, Stmt::Drop(slot) if *slot == wanted)));
+            for block in dropping(3) {
+                let line = if dropping(3).count() == 1 { (0, 0) } else { (7, 7) };
+                assert!(block.stmt_lines.iter().all(|found| *found == line), "{case}");
+            }
+            let drops = function.blocks.iter().flat_map(|block| &block.stmts).filter(|statement| matches!(statement, Stmt::Drop(_))).count();
+            assert_eq!([drops, function.blocks.len(), function.slots.len()], expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn decided_drop_guards_keep_the_shape_of_loops() {
+        // The empty block after the last `if` is the only one which jumps back.
+        for tail in ["if n > 3 { sum = sum + 1 }", "if n > 3 { break }", "loop { break }"] {
+            let program = lower(&format!(
+                "fn run(n: i64) -> i64 {{\n  s := \"a\".clone()\n  mut i := 0\n  mut sum := 0\n  loop {{\n    \
+                 if i >= n {{ break }}\n    i = i + 1\n    {tail}\n  }}\n  return sum + s.len()\n}}\nfn main() -> i32 = 0\n"
+            ));
+            let run = &program.fns[0];
+            let start = run.blocks.iter().flat_map(|block| byte_ranges::successors(&block.term).into_iter()
+                .filter(|target| *target <= block.id)).min().unwrap_or(BlockId::MAX);
+            let back = run.blocks.iter().filter(|block| block.id >= start
+                && byte_ranges::successors(&block.term).contains(&start)).collect::<Vec<_>>();
+            assert_eq!(back.len(), 1, "{tail}");
+            assert!(matches!(back[0].term, Term::Goto(_)), "{tail}");
+        }
+    }
+
+    #[test]
     fn drop_state_effect_fixed_point_specializes_direct_edges_and_refuses_indirect_ones() {
         let program = lower(
             "fn leaf(borrow mut value: string) -> i64 = value.len()\n\
@@ -28439,7 +28737,7 @@ fn main() -> i32 {
             ctx: Box::new(BuilderCtx {
                 put_cursor: None,
                 regex_owners: Default::default(),
-                non_negative_lengths: std::collections::HashSet::new(),
+                non_negative_lengths: align_hash::HashSet::default(),
                 reachable_blocks: Vec::new(),
                 value_temp_drop_flags: Vec::new(),
                 synthetic_drop_slots: Vec::new(),
@@ -28451,17 +28749,17 @@ fn main() -> i32 {
                 dbg: None,
                 plans: None,
                 fn_types: Rc::from(Vec::<hir::FnTy>::new()),
-                slice_sums: Rc::new(std::collections::HashMap::new()),
-                identity_keys: Rc::new(std::collections::HashSet::new()),
-                total_integer_callables: Rc::new(std::collections::HashMap::new()),
-                sort_sources: std::collections::HashSet::new(),
-                named_return_cleanup: Rc::new(std::collections::HashMap::new()),
-                named_param_modes: Rc::new(std::collections::HashMap::new()),
-                sqlite_callback_targets: Rc::new(std::collections::HashMap::new()),
+                slice_sums: Rc::new(align_hash::HashMap::default()),
+                identity_keys: Rc::new(align_hash::HashSet::default()),
+                total_integer_callables: Rc::new(align_hash::HashMap::default()),
+                sort_sources: align_hash::HashSet::default(),
+                named_return_cleanup: Rc::new(align_hash::HashMap::default()),
+                named_param_modes: Rc::new(align_hash::HashMap::default()),
+                sqlite_callback_targets: Rc::new(align_hash::HashMap::default()),
                 return_cleanup: hir::ReturnCleanupAbi::None,
-                eager_expr_results: std::collections::HashMap::new(),
+                eager_expr_results: align_hash::HashMap::default(),
                 eager_expr_active: false,
-                element_field_places: std::collections::HashMap::new(),
+                element_field_places: align_hash::HashMap::default(),
                 next_borrow_reservation: 0,
             }),
         };

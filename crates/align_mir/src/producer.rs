@@ -9,7 +9,9 @@ mod packed_backing;
 mod shm_ownership;
 
 use align_ast::{BinOp, UnOp};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use align_hash::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 use crate::{Block, BlockId, QueryMetaTypes, CanonicalTy, Const, ConstElem, DirectCall, Function,
     Operand, Program, ProgramCall, RuntimeKey, Rvalue, Slot, Stmt, Term, ValueId};
 use align_sema::{ArrayBuilderElem, ERROR_VARIANT_CODE, FloatTy,
@@ -302,8 +304,11 @@ struct XmlSlotStores<'a> {
     producers: Vec<Vec<(ValueId, &'a Rvalue)>>,
 }
 
+type XmlLeafPaths = Rc<[(Ty, Vec<XmlAccessPathSegment>)]>;
+
 struct ValidatedProducerGraph<'a> {
     access_cache: std::cell::RefCell<XmlAccessCache>,
+    leaf_paths: std::cell::RefCell<HashMap<Ty, Option<XmlLeafPaths>>>,
     function: &'a crate::Function,
     program: &'a Program,
     local_contracts: &'a HashSet<ProgramCall>,
@@ -313,6 +318,22 @@ struct ValidatedProducerGraph<'a> {
     slot_stores: &'a XmlSlotStores<'a>,
     primary_definitions: &'a [u32],
     auxiliary_definitions: &'a [u32],
+}
+
+impl ValidatedProducerGraph<'_> {
+    /// Each of the many analyses of a function asks this.
+    fn has_bitset(&self) -> bool {
+        let function = self.function;
+        *self.access_cache.borrow_mut().has_bitset.get_or_insert_with(||
+            function.value_tys.contains(&Ty::Bitset) || function.slots.contains(&Ty::Bitset))
+    }
+
+    /// The owned leaves of a type depend only on the immutable program.
+    fn owned_leaf_paths(&self, ty: Ty) -> Option<XmlLeafPaths> {
+        self.leaf_paths.borrow_mut().entry(ty)
+            .or_insert_with(|| xml_owned_leaf_paths(self.program, ty).map(Rc::from))
+            .clone()
+    }
 }
 
 fn merge_xml_access(
@@ -440,12 +461,16 @@ struct XmlAccessEquation {
     requires_inputs: bool,
     // Storage joins can have several action-derived seeds. None also permits an
     // independent entry/ordinary-store seed; Some retains each action's own inputs.
+    // Each input is also a check. Inputs of a whole check appear all together: the solver
+    // looks at this equation again when the check completes, not at each of its inputs.
     seed_inputs: Option<Vec<Vec<XmlAccessNode>>>,
     copied_bits: bool,
     seed: Option<XmlAccessProvenance>,
     dependencies: Vec<XmlAccessNode>,
     read_dependencies: Vec<XmlAccessNode>,
     checks: Vec<(XmlAccessNode, OperandRequirement)>,
+    // READ checks of every owned leaf of one value, shared by all equations that need them.
+    whole_checks: Vec<Rc<[XmlAccessNode]>>,
     invalid: bool,
     absent: bool,
     require_present: bool,
@@ -453,6 +478,20 @@ struct XmlAccessEquation {
 }
 
 impl XmlAccessEquation {
+    /// Checked inputs added after the first `checks` and `whole_checks` entries.
+    fn checked_inputs(&self, checks: usize, whole_checks: usize) -> Vec<XmlAccessNode> {
+        self.checks.iter().skip(checks).map(|(input, _)| input)
+            .chain(self.whole_checks.iter().skip(whole_checks).flat_map(|group| group.iter()))
+            .cloned()
+            .collect()
+    }
+
+    fn extend_checks(&mut self, inputs: XmlAccessEquation) {
+        self.checks.extend(inputs.checks);
+        self.whole_checks.extend(inputs.whole_checks);
+        self.checks.extend(inputs.dependencies.into_iter().map(|source| (source, OperandRequirement::READ)));
+    }
+
     fn produced_access(&self, access: XmlAccessProvenance) -> XmlAccessProvenance {
         if self.copied_bits && matches!(access,
             XmlAccessProvenance::Owned | XmlAccessProvenance::Shared | XmlAccessProvenance::Exclusive)
@@ -514,12 +553,49 @@ impl OperandRequirement {
     }
 }
 
+/// Compressed adjacency from one node number to a list of numbers.
+struct XmlAccessEdges {
+    starts: Vec<usize>,
+    targets: Vec<usize>,
+}
+
+impl XmlAccessEdges {
+    fn of(&self, node: usize) -> &[usize] {
+        &self.targets[self.starts[node]..self.starts[node + 1]]
+    }
+
+    /// Group `(node, target)` pairs by node. Targets keep the order of the pairs.
+    fn new(nodes: usize, pairs: &[(usize, usize)]) -> Self {
+        let mut starts = vec![0; nodes + 1];
+        for (node, _) in pairs {
+            starts[node + 1] += 1;
+        }
+        for node in 0..nodes {
+            starts[node + 1] += starts[node];
+        }
+        let mut next = starts.clone();
+        let mut targets = vec![0; pairs.len()];
+        for (node, target) in pairs {
+            targets[next[*node]] = *target;
+            next[*node] += 1;
+        }
+        Self { starts, targets }
+    }
+}
+
+/// The state of each equation. An invalid or undetermined node is `Invalid`.
 fn solve_xml_access_equations(
     equations: &HashMap<XmlAccessNode, XmlAccessEquation>,
-) -> (
-    HashMap<XmlAccessNode, XmlProducerState>,
-    HashSet<XmlAccessNode>,
-) {
+) -> Vec<(&XmlAccessNode, XmlProducerState)> {
+    solve_xml_access_states(equations).into_iter()
+        .map(|(node, state, invalid)| (node, if invalid { XmlProducerState::Invalid }
+            else { state.unwrap_or(XmlProducerState::Invalid) }))
+        .collect()
+}
+
+fn solve_xml_access_states(
+    equations: &HashMap<XmlAccessNode, XmlAccessEquation>,
+) -> Vec<(&XmlAccessNode, Option<XmlProducerState>, bool)> {
     fn read_only_access(access: XmlAccessProvenance) -> XmlAccessProvenance {
         match access {
             XmlAccessProvenance::Owned
@@ -530,208 +606,206 @@ fn solve_xml_access_equations(
         }
     }
 
-    let mut validation_reverse = HashMap::<XmlAccessNode, Vec<XmlAccessNode>>::new();
-    let mut reverse = HashMap::<XmlAccessNode, Vec<XmlAccessNode>>::new();
-    for (node, equation) in equations {
-        for dependency in equation
-            .dependencies
-            .iter()
-            .chain(&equation.read_dependencies)
-        {
-            reverse
-                .entry(dependency.clone())
-                .or_default()
-                .push(node.clone());
-            validation_reverse
-                .entry(dependency.clone())
-                .or_default()
-                .push(node.clone());
-        }
-        for (dependency, _) in &equation.checks {
-            validation_reverse
-                .entry(dependency.clone())
-                .or_default()
-                .push(node.clone());
-        }
+    // A whole check has many inputs and many users. It becomes ready or invalid once.
+    struct WholeCheck {
+        inputs: Vec<usize>,
+        missing: usize,
+        invalid: bool,
+        parents: Vec<usize>,
     }
+
+    // Paths are hashed only here. Every later phase uses the position of a node in `nodes`.
+    // An input without an equation gets the last number. It never becomes ready.
+    let nodes = equations.iter().collect::<Vec<_>>();
+    let count = nodes.len();
+    let ids = nodes.iter().enumerate().map(|(id, (node, _))| (*node, id)).collect::<HashMap<_, _>>();
+    let id_of = |node: &XmlAccessNode| ids.get(node).copied().unwrap_or(count);
+
+    // Accesses flow from inputs to parents. `true` marks a read-only edge.
+    let mut inputs = Vec::new();
+    let mut input_starts = Vec::with_capacity(count + 1);
+    let mut check_inputs = Vec::new();
+    let mut check_starts = Vec::with_capacity(count + 1);
+    let mut whole_checks = Vec::<WholeCheck>::new();
+    let mut whole_ids = HashMap::<*const XmlAccessNode, usize>::default();
+    let mut equation_wholes = Vec::with_capacity(count);
+    for (id, (_, equation)) in nodes.iter().enumerate() {
+        input_starts.push(inputs.len());
+        inputs.extend(equation.dependencies.iter().map(|input| (id_of(input), false)));
+        inputs.extend(equation.read_dependencies.iter().map(|input| (id_of(input), true)));
+        check_starts.push(check_inputs.len());
+        check_inputs.extend(equation.checks.iter().map(|(input, _)| id_of(input)));
+        equation_wholes.push(equation.whole_checks.iter().map(|group| {
+            // Groups live in `equations`, so the address is their identity. All empty groups
+            // hold alike and may share one.
+            let whole = *whole_ids.entry(group.as_ptr()).or_insert_with(|| {
+                whole_checks.push(WholeCheck {
+                    inputs: group.iter().map(id_of).collect(),
+                    missing: group.len(), invalid: false, parents: Vec::new(),
+                });
+                whole_checks.len() - 1
+            });
+            whole_checks[whole].parents.push(id);
+            whole
+        }).collect::<Vec<_>>());
+    }
+    input_starts.push(inputs.len());
+    check_starts.push(check_inputs.len());
+    let inputs_of = |id: usize| &inputs[input_starts[id]..input_starts[id + 1]];
+    let checks_of = |id: usize| &check_inputs[check_starts[id]..check_starts[id + 1]];
+    let reverse = XmlAccessEdges::new(count + 1, &(0..count)
+        .flat_map(|id| inputs_of(id).iter().map(move |(input, _)| (*input, id))).collect::<Vec<_>>());
+    let check_reverse = XmlAccessEdges::new(count + 1, &(0..count)
+        .flat_map(|id| checks_of(id).iter().map(move |input| (*input, id))).collect::<Vec<_>>());
+    let whole_reverse = XmlAccessEdges::new(count + 1, &whole_checks.iter().enumerate()
+        .flat_map(|(whole, check)| check.inputs.iter().map(move |input| (*input, whole))).collect::<Vec<_>>());
 
     // Initialization is independent of access. In particular, a Shared call result
     // cannot provide the evidence for its own input or a closure's captured input.
     // Each node becomes ready once: operations require all checked inputs, while
     // storage joins keep independently founded entry/store alternatives available.
-    let can_initialize = |equation: &XmlAccessEquation, ready: &HashSet<XmlAccessNode>| {
+    let can_initialize = |id: usize, ready: &[bool], wholes: &[WholeCheck]| {
+        let equation = nodes[id].1;
         !equation.invalid
             && (!equation.requires_inputs
-                || equation
-                    .checks
-                    .iter()
-                    .all(|(input, _)| ready.contains(input)))
+                || (checks_of(id).iter().all(|input| ready[*input])
+                    && equation_wholes[id].iter().all(|whole| wholes[*whole].missing == 0)))
             && (equation.absent
                 || (equation.seed.is_some()
                     && equation.seed_inputs.as_ref().is_none_or(|alternatives| {
                         alternatives
                             .iter()
-                            .any(|inputs| inputs.iter().all(|input| ready.contains(input)))
+                            .any(|inputs| inputs.iter().all(|input| ready[id_of(input)]))
                     }))
-                || equation
-                    .dependencies
-                    .iter()
-                    .chain(&equation.read_dependencies)
-                    .any(|input| ready.contains(input)))
+                || inputs_of(id).iter().any(|(input, _)| ready[*input]))
     };
-    let mut initialized = HashSet::new();
+    let mut initialized = vec![false; count + 1];
     let mut initialization_ready = VecDeque::new();
-    for (node, equation) in equations {
-        if can_initialize(equation, &initialized) {
-            initialized.insert(node.clone());
-            initialization_ready.push_back(node.clone());
+    for id in 0..count {
+        if can_initialize(id, &initialized, &whole_checks) {
+            initialized[id] = true;
+            initialization_ready.push_back(id);
         }
     }
     while let Some(changed) = initialization_ready.pop_front() {
-        if let Some(parents) = validation_reverse.get(&changed) {
-            for parent in parents {
-                if !initialized.contains(parent)
-                    && equations
-                        .get(parent)
-                        .is_some_and(|equation| can_initialize(equation, &initialized))
-                {
-                    initialized.insert(parent.clone());
-                    initialization_ready.push_back(parent.clone());
-                }
+        let mut completed = Vec::new();
+        for whole in whole_reverse.of(changed) {
+            whole_checks[*whole].missing -= 1;
+            if whole_checks[*whole].missing == 0 { completed.push(*whole); }
+        }
+        let candidates = reverse.of(changed).iter().chain(check_reverse.of(changed))
+            .chain(completed.iter().flat_map(|whole| &whole_checks[*whole].parents));
+        for parent in candidates {
+            if !initialized[*parent] && can_initialize(*parent, &initialized, &whole_checks) {
+                initialized[*parent] = true;
+                initialization_ready.push_back(*parent);
             }
         }
     }
+
     // Presence and access form one monotone finite-height lattice. Do not mix absence into this
     // worklist: an authenticated discriminator projects MaybeAbsent to Present, so feeding a
     // provisional absence through that projection made the former single-state solver oscillate.
-    let mut present = HashMap::<XmlAccessNode, XmlAccessProvenance>::new();
+    let mut present = vec![None::<XmlAccessProvenance>; count + 1];
     let mut present_ready = VecDeque::new();
-    for (node, equation) in equations {
-        if !equation.invalid && initialized.contains(node)
+    for (id, (_, equation)) in nodes.iter().enumerate() {
+        if !equation.invalid && initialized[id]
             && let Some(seed) = equation.seed
         {
-            present.insert(node.clone(), equation.produced_access(seed));
-            present_ready.push_back(node.clone());
+            present[id] = Some(equation.produced_access(seed));
+            present_ready.push_back(id);
         }
     }
     while let Some(changed) = present_ready.pop_front() {
-        let Some(parents) = reverse.get(&changed) else {
-            continue;
-        };
-        for parent in parents {
-            let Some(equation) = equations.get(parent) else {
-                continue;
-            };
+        for parent in reverse.of(changed) {
+            let equation = nodes[*parent].1;
             if equation.invalid {
                 continue;
             }
-            let next = equation.dependencies.iter().fold(equation.seed, |current, dependency| {
-                present
-                    .get(dependency)
-                    .copied()
-                    .map_or(current, |access| merge_xml_access(current, access))
+            let next = inputs_of(*parent).iter().fold(equation.seed, |current, (input, read_only)| {
+                present[*input].map_or(current, |access| {
+                    merge_xml_access(current, if *read_only { read_only_access(access) } else { access })
+                })
             });
-            let next = equation
-                .read_dependencies
-                .iter()
-                .fold(next, |current, dependency| {
-                    present.get(dependency).copied().map_or(current, |access| {
-                        merge_xml_access(current, read_only_access(access))
-                    })
-                });
             if let Some(next) = next.map(|access| equation.produced_access(access))
-                && present.get(parent) != Some(&next)
+                && present[*parent] != Some(next)
             {
-                present.insert(parent.clone(), next);
-                present_ready.push_back(parent.clone());
+                present[*parent] = Some(next);
+                present_ready.push_back(*parent);
             }
         }
     }
 
     // With present reachability fixed, absence is a separate monotone boolean fact. An exact
     // guard suppresses absence only when the selected present alternative is known to exist.
-    let guarded_present = |node: &XmlAccessNode, equation: &XmlAccessEquation| {
-        equation.require_present && equation.guarded_absence && present.contains_key(node)
+    let guarded_present = |id: usize| {
+        let equation = nodes[id].1;
+        equation.require_present && equation.guarded_absence && present[id].is_some()
     };
-    let mut absent = HashSet::<XmlAccessNode>::new();
+    let mut absent = vec![false; count + 1];
     let mut absent_ready = VecDeque::new();
-    for (node, equation) in equations {
-        if !equation.invalid && equation.absent && !guarded_present(node, equation) {
-            absent.insert(node.clone());
-            absent_ready.push_back(node.clone());
+    for (id, (_, equation)) in nodes.iter().enumerate() {
+        if !equation.invalid && equation.absent && !guarded_present(id) {
+            absent[id] = true;
+            absent_ready.push_back(id);
         }
     }
     while let Some(changed) = absent_ready.pop_front() {
-        let Some(parents) = reverse.get(&changed) else {
-            continue;
-        };
-        for parent in parents {
-            let Some(equation) = equations.get(parent) else {
-                continue;
-            };
-            if equation.invalid
-                || guarded_present(parent, equation)
-                || !absent.insert(parent.clone())
-            {
-                continue;
+        for parent in reverse.of(changed) {
+            if !nodes[*parent].1.invalid && !guarded_present(*parent) && !absent[*parent] {
+                absent[*parent] = true;
+                absent_ready.push_back(*parent);
             }
-            absent_ready.push_back(parent.clone());
         }
     }
 
-    let mut values = HashMap::<XmlAccessNode, XmlProducerState>::new();
-    for (node, equation) in equations {
-        let state = if equation.invalid
-            || (equation.require_present && !equation.guarded_absence && absent.contains(node))
-        {
-            Some(XmlProducerState::Invalid)
-        } else {
-            match (present.get(node).copied(), absent.contains(node)) {
-                (Some(access), true) => Some(XmlProducerState::MaybeAbsent(access)),
-                (Some(access), false) => Some(XmlProducerState::Present(access)),
-                (None, true) => Some(XmlProducerState::Absent),
-                (None, false) => None,
-            }
-        };
-        if let Some(state) = state {
-            values.insert(node.clone(), state);
+    let mut values = nodes.iter().enumerate().map(|(id, (_, equation))| {
+        if equation.invalid || (equation.require_present && !equation.guarded_absence && absent[id]) {
+            return Some(XmlProducerState::Invalid);
         }
-    }
+        match (present[id], absent[id]) {
+            (Some(access), true) => Some(XmlProducerState::MaybeAbsent(access)),
+            (Some(access), false) => Some(XmlProducerState::Present(access)),
+            (None, true) => Some(XmlProducerState::Absent),
+            (None, false) => None,
+        }
+    }).collect::<Vec<_>>();
+    values.push(None);
 
     // Access propagation intentionally excludes validation-only dependencies. Once both raw
     // reachability phases converge, every such dependency must have produced a total typed state.
     // An unresolved check-only cycle is invalid, and invalidity flows through both edge classes.
-    let mut invalid = equations
-        .iter()
-        .filter(|(node, equation)| {
-            equation.invalid
-                || !initialized.contains(*node)
-                || !values.contains_key(*node)
-                || values.get(*node) == Some(&XmlProducerState::Invalid)
-                || (equation.copied_bits && values.get(*node).copied()
-                    .is_none_or(|state| !OperandRequirement::READ.is_satisfied_by(state)))
-                || equation.checks.iter().any(|(dependency, requirement)| {
-                    values
-                        .get(dependency)
-                        .copied()
-                        .is_none_or(|state| !requirement.is_satisfied_by(state))
-                })
-        })
-        .map(|(node, _)| node)
-        .cloned()
-        .collect::<HashSet<_>>();
-    let mut invalid_ready = invalid.iter().cloned().collect::<VecDeque<_>>();
-    while let Some(changed) = invalid_ready.pop_front() {
-        let Some(parents) = validation_reverse.get(&changed) else {
-            continue;
-        };
+    let fails = |id: usize, requirement: OperandRequirement| {
+        values[id].is_none_or(|state| !requirement.is_satisfied_by(state))
+    };
+    for check in &mut whole_checks {
+        check.invalid = check.inputs.iter().any(|input| fails(*input, OperandRequirement::READ));
+    }
+    let mut invalid = (0..count).map(|id| {
+        let equation = nodes[id].1;
+        equation.invalid
+            || !initialized[id]
+            || matches!(values[id], None | Some(XmlProducerState::Invalid))
+            || (equation.copied_bits && fails(id, OperandRequirement::READ))
+            || checks_of(id).iter().zip(&equation.checks)
+                .any(|(input, (_, requirement))| fails(*input, *requirement))
+            || equation_wholes[id].iter().any(|whole| whole_checks[*whole].invalid)
+    }).collect::<Vec<_>>();
+    let mut invalid_ready = (0..count).filter(|id| invalid[*id]).collect::<Vec<_>>();
+    while let Some(changed) = invalid_ready.pop() {
+        let mut failed = Vec::new();
+        for whole in whole_reverse.of(changed) {
+            if !std::mem::replace(&mut whole_checks[*whole].invalid, true) { failed.push(*whole); }
+        }
+        let parents = reverse.of(changed).iter().chain(check_reverse.of(changed))
+            .chain(failed.iter().flat_map(|whole| &whole_checks[*whole].parents));
         for parent in parents {
-            if invalid.insert(parent.clone()) {
-                invalid_ready.push_back(parent.clone());
+            if !std::mem::replace(&mut invalid[*parent], true) {
+                invalid_ready.push(*parent);
             }
         }
     }
-    (values, invalid)
+    nodes.iter().zip(values).zip(invalid).map(|(((node, _), state), invalid)| (*node, state, invalid)).collect()
 }
 
 fn xml_mode_requirement(
@@ -841,8 +915,8 @@ fn xml_signature_matches_facts(
 /// and mutable numeric slices. Nominal identity and nested callable ABI stay exact.
 pub fn xml_shared_string_result(program: &Program, root: Ty) -> bool {
     let mut pending = vec![(root, false)];
-    let mut active = HashSet::new();
-    let mut complete = HashSet::new();
+    let mut active = HashSet::default();
+    let mut complete = HashSet::default();
     let mut has_string = false;
     while let Some((ty, exit)) = pending.pop() {
         if exit {
@@ -1353,7 +1427,7 @@ fn xml_access_paths(
     owners: bool,
 ) -> Option<Vec<(Ty, Vec<XmlAccessPathSegment>)>> {
     let mut leaves = Vec::new();
-    let mut owner_types = HashMap::new();
+    let mut owner_types = HashMap::default();
     let mut pending = vec![(root, Vec::new(), Vec::<Ty>::new())];
     while let Some((ty, path, mut ancestors)) = pending.pop() {
         // Zero inline length has no owned element to certify. The whole value still carries
@@ -2468,16 +2542,39 @@ fn xml_owning_buffer_ty(ty: Ty) -> bool {
 /// Conditional/invalid results answer exact roots only; they are never internal seeds.
 #[derive(Default)]
 struct XmlAccessCache {
+    /// Whether the function has a value or a slot which is a bitset.
+    has_bitset: Option<bool>,
     states: HashMap<XmlAccessNode, XmlProducerState>,
+    /// Operands whose owned leaves are all final, present and readable. Their whole check
+    /// holds in every later equation.
+    readable_operands: HashSet<XmlWholeOperand>,
     #[cfg(test)]
     solved_nodes: usize,
+    #[cfg(test)]
+    whole_builds: usize,
+    /// The distinct whole checks of the last analysis.
+    #[cfg(test)]
+    distinct_whole_checks: usize,
+}
+
+/// An operand whose whole check depends only on the graph, with its expected type.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum XmlWholeOperand {
+    Value(ValueId, Ty),
+    Arg(u32, Ty),
 }
 
 struct XmlAccessAnalyzer<'a> {
     packed_backing: bool,
     checks_packed_headers: bool,
+    reuses_results: bool,
+    /// Repeat every whole check input by input, as the reference for the shared form.
+    #[cfg(test)]
+    expands_whole_checks: bool,
     graph: &'a ValidatedProducerGraph<'a>,
     equations: HashMap<XmlAccessNode, XmlAccessEquation>,
+    // None records an operand that fails its whole check.
+    whole_checks: HashMap<XmlWholeOperand, Option<Rc<[XmlAccessNode]>>>,
     scheduled: HashSet<XmlAccessNode>,
     pending: VecDeque<XmlAccessNode>,
 }
@@ -2487,9 +2584,13 @@ impl<'a> XmlAccessAnalyzer<'a> {
         Self {
             graph,
             packed_backing: false,
-            checks_packed_headers: graph.function.value_tys.contains(&Ty::Bitset) || graph.function.slots.contains(&Ty::Bitset),
-            equations: HashMap::new(),
-            scheduled: HashSet::new(),
+            reuses_results: false,
+            #[cfg(test)]
+            expands_whole_checks: false,
+            checks_packed_headers: graph.has_bitset(),
+            equations: HashMap::default(),
+            whole_checks: HashMap::default(),
+            scheduled: HashSet::default(),
             pending: VecDeque::new(),
         }
     }
@@ -3038,13 +3139,30 @@ impl<'a> XmlAccessAnalyzer<'a> {
         }
     }
 
+    /// Every equation of a slot repeats the whole check of each store. Build it once per
+    /// value and type, so a record with many leaves does not pay for their square.
     fn check_whole_operand(
         &mut self,
         equation: &mut XmlAccessEquation,
         operand: &Operand,
         expected: Ty,
     ) {
-        let Some(leaves) = xml_owned_leaf_paths(self.graph.program, expected) else {
+        let key = match operand {
+            Operand::Value(value) => Some(XmlWholeOperand::Value(*value, expected)),
+            Operand::Arg(index) => Some(XmlWholeOperand::Arg(*index, expected)),
+            _ => None,
+        };
+        if self.reuses_results
+            && key.is_some_and(|key| self.graph.access_cache.borrow().readable_operands.contains(&key))
+        {
+            return;
+        }
+        if let Some(whole) = key.and_then(|key| self.whole_checks.get(&key)) {
+            equation.invalid |= whole.is_none();
+            equation.whole_checks.extend(whole.clone());
+            return;
+        }
+        let Some(leaves) = self.graph.owned_leaf_paths(expected) else {
             equation.invalid = true;
             return;
         };
@@ -3052,9 +3170,28 @@ impl<'a> XmlAccessAnalyzer<'a> {
             self.check_operand(equation, operand, expected);
             return;
         }
-        for (selected, path) in leaves {
-            let source = self.source(operand, selected, path);
-            Self::add_required_source(equation, source, OperandRequirement::READ);
+        #[cfg(test)]
+        {
+            self.graph.access_cache.borrow_mut().whole_builds += 1;
+            if self.expands_whole_checks {
+                for (selected, path) in leaves.iter() {
+                    let source = self.source(operand, *selected, path.clone());
+                    Self::add_required_source(equation, source, OperandRequirement::READ);
+                }
+                return;
+            }
+        }
+        let mut whole = XmlAccessEquation::default();
+        for (selected, path) in leaves.iter() {
+            let source = self.source(operand, *selected, path.clone());
+            Self::add_required_source(&mut whole, source, OperandRequirement::READ);
+        }
+        let group = (!whole.invalid)
+            .then(|| whole.checks.into_iter().map(|(node, _)| node).collect::<Rc<[_]>>());
+        equation.invalid |= group.is_none();
+        equation.whole_checks.extend(group.clone());
+        if let Some(key) = key {
+            self.whole_checks.insert(key, group);
         }
     }
 
@@ -3186,7 +3323,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
         };
         if !preserves_observation(&block.stmts[..position]) { return false; }
         let mut pending = vec![(block.id, (0..count).collect::<Vec<_>>() )];
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         let mut proved = false;
         while let Some((block, allowed)) = pending.pop() {
             if block == function.entry { return false; }
@@ -3576,7 +3713,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             equation.invalid = true;
             return;
         }
-        let mut copy_place_sources = HashMap::new();
+        let mut copy_place_sources = HashMap::default();
         for (index, ((argument, expected), mode)) in args.iter().zip(&facts.params).zip(&facts.modes).enumerate() {
             if *mode == align_ast::ParamMode::Out
                 && xml_owned_leaf_paths(self.graph.program, *expected).is_none_or(|leaves| !leaves.is_empty())
@@ -4955,6 +5092,16 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     return equation;
                 }
                 let mut found_store = false;
+                // A sort of a consumed array keeps its storage, and with it the elements. A map
+                // to another element type must store every element it returns.
+                if let Some(Some(Rvalue::SlicePtr(donated))) =
+                    self.graph.value_definitions.get(ptr_value as usize)
+                    && xml_operand_base_ty(self.graph.function, donated) == Some(result_ty)
+                    && xml_plain_copy_type(self.graph.program, element_ty)
+                {
+                    found_store = true;
+                    self.add_operand(&mut equation, donated, selected_ty, path.clone());
+                }
                 for statement in self
                     .graph
                     .function
@@ -5020,8 +5167,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         (out, &Operand::Value(value), key, &[]))
                 { equation.invalid = true; return equation; }
                 equation.invalid |= inputs.invalid;
-                equation.checks.extend(inputs.checks);
-                equation.checks.extend(inputs.dependencies.into_iter().map(|source| (source, OperandRequirement::READ)));
+                equation.extend_checks(inputs);
                 equation.seed = Some(XmlAccessProvenance::Owned);
             }
             Rvalue::GroupAggMultiCols { base, struct_id, key_field, aggs } => {
@@ -5073,8 +5219,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                         (out, &Operand::Value(value), Ty::Str, &[]))
                 { equation.invalid = true; return equation; }
                 equation.invalid |= inputs.invalid;
-                equation.checks.extend(inputs.checks);
-                equation.checks.extend(inputs.dependencies.into_iter().map(|source| (source, OperandRequirement::READ)));
+                equation.extend_checks(inputs);
                 equation.seed = Some(XmlAccessProvenance::Owned);
             }
             runtime @ (Rvalue::GatherColumnI64 { .. } | Rvalue::DictLookup { .. }) => {
@@ -5090,8 +5235,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                     || !self.add_dictionary_buffer_writer(&mut inputs, (value, &runtime), (out, length, element, &[]))
                 { equation.invalid = true; return equation; }
                 equation.invalid |= inputs.invalid;
-                equation.checks.extend(inputs.checks);
-                equation.checks.extend(inputs.dependencies.into_iter().map(|source| (source, OperandRequirement::READ)));
+                equation.extend_checks(inputs);
                 equation.seed = Some(XmlAccessProvenance::Owned);
             }
             Rvalue::MakeDictEncoded { source, ids, dict } => {
@@ -7990,7 +8134,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
         let Some(required) = usize::try_from(length).ok().and_then(|length| length.checked_mul(fields.len())) else {
             return false;
         };
-        let mut initialized = HashSet::new();
+        let mut initialized = HashSet::default();
         let mut constant_array = false;
         if mir_block_reachable_avoiding(self.graph.function, load_block, None) != Some(true) {
             return false;
@@ -8331,7 +8475,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             }
         }
         let field_seed_inputs = whole_element_from_fields.then(||
-            equation.checks.iter().map(|(input, _)| input.clone()).collect::<Vec<_>>());
+            equation.checked_inputs(0, 0));
         for (elements, element_ty) in constant_stores {
             let valid_shape = match slot_ty {
                 Ty::Array(element, length) => {
@@ -8359,7 +8503,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             seed_inputs.push(inputs);
         }
         for (value, producer) in producers {
-            let start = equation.checks.len();
+            let (checks, whole_checks) = (equation.checks.len(), equation.whole_checks.len());
             self.add_out_producer(
                 &mut equation,
                 slot,
@@ -8368,14 +8512,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
                 &path,
                 (value, producer),
             );
-            seed_inputs.push(
-                equation
-                    .checks
-                    .iter()
-                    .skip(start)
-                    .map(|(input, _)| input.clone())
-                    .collect(),
-            );
+            seed_inputs.push(equation.checked_inputs(checks, whole_checks));
         }
         if !independent_seed && !seed_inputs.is_empty() {
             equation.seed_inputs = Some(seed_inputs);
@@ -8405,6 +8542,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
         if let Some(state) = cache.and_then(|cache| cache.borrow().states.get(&root_node).copied()) {
             return state;
         }
+        self.reuses_results = cache.is_some();
         while let Some(node) = self.pending.pop_front() {
             if self.equations.contains_key(&node) {
                 continue;
@@ -8452,22 +8590,31 @@ impl<'a> XmlAccessAnalyzer<'a> {
             self.equations.insert(node, equation);
         }
 
-        let (values, invalid) = solve_xml_access_equations(&self.equations);
-        let result = |node: &XmlAccessNode| {
-            if invalid.contains(node) { XmlProducerState::Invalid }
-            else { values.get(node).copied().unwrap_or(XmlProducerState::Invalid) }
-        };
-        if let Some(cache) = cache {
-            let mut cache = cache.borrow_mut();
-            #[cfg(test)]
-            { cache.solved_nodes += self.equations.len(); }
-            // Publish only a complete dependency closure with final invalidity applied.
-            // Equations depend on graph+node, so every solved node is also an exact root result.
-            for node in self.equations.keys() {
-                cache.states.insert(node.clone(), result(node));
-            }
+        #[cfg(test)]
+        {
+            self.graph.access_cache.borrow_mut().distinct_whole_checks =
+                self.whole_checks.len();
         }
-        result(&root_node)
+        let states = solve_xml_access_equations(&self.equations);
+        let Some(cache) = cache else {
+            return states.iter().find(|(node, _)| **node == root_node)
+                .map_or(XmlProducerState::Invalid, |(_, state)| *state);
+        };
+        let mut cache = cache.borrow_mut();
+        #[cfg(test)]
+        { cache.solved_nodes += states.len(); }
+        // Publish only a complete dependency closure with final invalidity applied.
+        // Equations depend on graph+node, so every solved node is also an exact root result.
+        for (node, state) in states {
+            cache.states.insert(node.clone(), state);
+        }
+        let XmlAccessCache { states, readable_operands, .. } = &mut *cache;
+        let readable = |node: &XmlAccessNode| states.get(node).is_some_and(|state|
+            matches!(state, XmlProducerState::Present(_)) && OperandRequirement::READ.is_satisfied_by(*state));
+        readable_operands.extend(self.whole_checks.iter()
+            .filter(|(_, group)| group.as_ref().is_some_and(|group| group.iter().all(readable)))
+            .map(|(key, _)| *key));
+        states.get(&root_node).copied().unwrap_or(XmlProducerState::Invalid)
     }
 }
 
@@ -8764,7 +8911,7 @@ fn xml_copy_array_root_initialized_at(
     // set must never fall through to the more general mutable-root graph.
     let pooled = graph.function.blocks.iter().flat_map(|block| &block.stmts).any(|statement|
         matches!(statement, Stmt::StoreConstArray { slot: destination, .. } if *destination == slot));
-    let mut initialized_blocks = HashSet::new();
+    let mut initialized_blocks = HashSet::default();
     for block in &graph.function.blocks {
         for (position, statement) in block.stmts.iter().enumerate() {
             let complete = if pooled {
@@ -9040,7 +9187,7 @@ fn xml_return_cleanup_companion(
         return Some(None);
     };
     let mut value = *initial;
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     loop {
         if !seen.insert(value) || graph.duplicate_values.get(value as usize) != Some(&false) {
             return None;
@@ -9057,7 +9204,7 @@ fn xml_return_cleanup_companion(
 }
 
 fn xml_local_call_components(program: &Program) -> Result<Vec<Vec<usize>>, ProducerError> {
-    let mut indices = HashMap::new();
+    let mut indices = HashMap::default();
     for (index, function) in program.fns.iter().enumerate() {
         if indices.insert(function.name.clone(), index).is_some() {
             return Err(ProducerError::Lowering(
@@ -9149,7 +9296,7 @@ fn xml_local_call_components(program: &Program) -> Result<Vec<Vec<usize>>, Produ
             owner[*member] = component;
         }
     }
-    let mut dependencies = vec![HashSet::<usize>::new(); components.len()];
+    let mut dependencies = vec![HashSet::<usize>::default(); components.len()];
     for (source, targets) in edges.iter().enumerate() {
         for target in targets {
             if owner[source] != owner[*target] {
@@ -9158,7 +9305,7 @@ fn xml_local_call_components(program: &Program) -> Result<Vec<Vec<usize>>, Produ
         }
     }
     let mut ordered = Vec::with_capacity(components.len());
-    let mut complete = HashSet::new();
+    let mut complete = HashSet::default();
     while ordered.len() != components.len() {
         let Some(next) = (0..components.len()).find(|candidate| {
             !complete.contains(candidate)
@@ -9597,11 +9744,11 @@ fn validate_resource_rvalues_inner(
             .filter(|name| !defined.contains(*name))
             .cloned()
             .collect::<HashSet<ProgramCall>>(),
-        None => HashSet::new(),
+        None => HashSet::default(),
     };
     for component in components {
-        let mut provisional = certified.clone();
-        provisional.extend(
+        // A component may rely on its own members. If one of them fails, so does the program.
+        certified.extend(
             component
                 .iter()
                 .map(|member| program.fns[*member].name.clone()),
@@ -9620,9 +9767,8 @@ fn validate_resource_rvalues_inner(
             None => component.as_slice(),
         };
         if !members.is_empty() {
-            validate_resource_rvalues_component(program, members, &provisional)?;
+            validate_resource_rvalues_component(program, members, &certified)?;
         }
-        certified = provisional;
     }
     Ok(())
 }
@@ -9841,7 +9987,7 @@ fn validate_builder_read_reservations(
         // Identities are equality classes, not allocation counters. Canonical renaming makes
         // repeated allocations through loops a finite state space without reviving stale aliases.
         fn normalize(&mut self) {
-            let mut names = HashMap::new();
+            let mut names = HashMap::default();
             for token in self.slots.values_mut().chain(self.values.values_mut()).chain(self.args.values_mut()) {
                 if *token != 0 {
                     let next = names.len() + 1;
@@ -9862,7 +10008,7 @@ fn validate_builder_read_reservations(
     };
     let is_null = |operand: &Operand| {
         let mut operand = operand;
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         loop {
             match operand {
                 Operand::Value(value) if seen.insert(*value) => match definitions.get(value).copied() {
@@ -9893,7 +10039,7 @@ fn validate_builder_read_reservations(
         }
         initial.normalize();
         let mut pending = VecDeque::from([(function.entry, initial)]);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((block, mut state)) = pending.pop_front() {
             let live = usize::try_from(block).ok().and_then(|index| liveness.get(index)).ok_or_else(&fail)?;
             if project_live { state.project(live); }
@@ -10212,6 +10358,7 @@ fn validate_resource_rvalues_component(
         }
         let access_graph = ValidatedProducerGraph {
             access_cache: std::cell::RefCell::new(XmlAccessCache::default()),
+            leaf_paths: std::cell::RefCell::default(),
             function,
             program,
             local_contracts,
@@ -10238,7 +10385,7 @@ fn validate_resource_rvalues_component(
         };
         // Copy HTTP views still carry native pointer authority. Memoize type-graph
         // membership so every producer is checked, including unused aggregate values.
-        let mut checked_view_types = HashMap::new();
+        let mut checked_view_types = HashMap::default();
         let mut has_checked_view = |ty| {
             *checked_view_types.entry(ty).or_insert_with(|| {
                 xml_owned_leaf_paths(program, ty).is_none_or(|leaves| {
@@ -11197,9 +11344,9 @@ pub fn validate_resource_program(program: &Program) -> Result<(), ProducerError>
         ProducerError::Lowering(format!("resource metadata is malformed: {detail}"))
     };
     let valid_text = |value: &str| !value.is_empty() && !value.as_bytes().contains(&0);
-    let mut names = std::collections::HashSet::new();
-    let mut source_names = std::collections::HashSet::new();
-    let mut thunks = std::collections::HashMap::new();
+    let mut names = align_hash::HashSet::default();
+    let mut source_names = align_hash::HashSet::default();
+    let mut thunks = align_hash::HashMap::default();
 
     for resource in &program.resources {
         for (field, value) in [
@@ -11646,14 +11793,14 @@ fn validate_tagged_program_inner(
         fn new(program: &'a Program) -> Self {
             Self {
                 program,
-                active_structs: HashSet::new(),
-                completed_structs: HashSet::new(),
-                active_enums: HashSet::new(),
-                completed_enums: HashSet::new(),
-                active_tuples: HashSet::new(),
-                completed_tuples: HashSet::new(),
-                active_tagged: HashSet::new(),
-                completed_tagged: HashSet::new(),
+                active_structs: HashSet::default(),
+                completed_structs: HashSet::default(),
+                active_enums: HashSet::default(),
+                completed_enums: HashSet::default(),
+                active_tuples: HashSet::default(),
+                completed_tuples: HashSet::default(),
+                active_tagged: HashSet::default(),
+                completed_tagged: HashSet::default(),
             }
         }
 
@@ -12096,7 +12243,7 @@ fn validate_tagged_program_inner(
         program: &Program,
     ) -> Result<String, ProducerError> {
         let mut key = String::new();
-        let mut active_tagged = HashSet::new();
+        let mut active_tagged = HashSet::default();
         let mut work = vec![SourceAbiKeyWork::Ty(ty)];
         while let Some(next) = work.pop() {
             match next {
@@ -12253,7 +12400,7 @@ fn validate_tagged_program_inner(
     for id in 0..program.enums.len() {
         check_ty(Ty::Enum(id as u32), &mut type_graph)?;
     }
-    let mut struct_source_shapes = HashMap::new();
+    let mut struct_source_shapes = HashMap::default();
     for def in &program.structs {
         let mut shape = format!("align={:?};c_repr={};", def.align, def.c_repr);
         for field in &def.fields {
@@ -12271,7 +12418,7 @@ fn validate_tagged_program_inner(
             )));
         }
     }
-    let mut enum_source_shapes = HashMap::new();
+    let mut enum_source_shapes = HashMap::default();
     for def in &program.enums {
         let mut shape = String::new();
         for variant in &def.variants {
@@ -13082,7 +13229,7 @@ pub fn validate_str_match_terminators(program: &Program) -> Result<(), ProducerE
                     function.name
                 )));
             }
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for (value, target) in cases {
                 if !seen.insert(value)
                     || usize::try_from(*target).ok().is_none_or(|target| target >= block_count)
@@ -13174,8 +13321,8 @@ fn validate_operand_availability(function: &Function) -> Result<(), ProducerErro
             }
         }
     }
-    let mut visited = HashSet::new();
-    let mut dominance = HashMap::new();
+    let mut visited = HashSet::default();
+    let mut dominance = HashMap::default();
     while let Some((block, index)) = pending.pop() {
         if !visited.insert((block, index)) {
             continue;
@@ -13644,9 +13791,17 @@ mod subslice_tests;
 mod tests {
     use super::*;
 
+    type NodeStates = (HashMap<XmlAccessNode, XmlProducerState>, HashSet<XmlAccessNode>);
+
+    fn solve_by_node(equations: &HashMap<XmlAccessNode, XmlAccessEquation>) -> NodeStates {
+        let states = solve_xml_access_states(equations);
+        let values = states.iter().filter_map(|(node, state, _)| Some(((*node).clone(), (*state)?))).collect();
+        (values, states.into_iter().filter(|(_, _, invalid)| *invalid).map(|(node, ..)| node.clone()).collect())
+    }
+
     #[test]
     fn producer_query_cache_preserves_complete_results() -> Result<(), Box<dyn std::error::Error>> {
-        let source = "fn conditional(flag: bool) -> Option<string> { mut value: Option<string> := None; if flag { value = Some(\"x\".clone()) }; return value }\nfn guarded(flag: bool) -> i64 { match conditional(flag) { Some(item) => item.len(), None => 0 } }\nfn main() -> i32 = 0\n";
+        let source = "fn conditional(flag: bool) -> Option<string> { mut value: Option<string> := None; if flag { value = Some(\"x\".clone()) }; return value }\nPair { left: string, right: string }\nfn joined(flag: bool, first: Pair, second: Pair) -> Pair { mut value := first; mut i := 0; loop { if i == 3 { break }; if flag { value = Pair { left: \"x\".clone(), right: \"y\".clone() } }; i = i + 1 }; if flag { value = second }; return value }\nfn guarded(flag: bool) -> i64 { match conditional(flag) { Some(item) => item.len(), None => 0 } }\nfn main() -> i32 = 0\n";
         let mut diagnostics = align_diag::Diagnostics::new();
         let ast = align_parser::parse_file(align_lexer::tokenize(0, source, &mut diagnostics), &mut diagnostics);
         let hir = align_sema::check_file(&ast, &mut diagnostics);
@@ -13654,7 +13809,7 @@ mod tests {
         let program = crate::lower_program_checked(&hir, false, None).map_err(|error| format!("{error:?}"))?;
         let contracts = program.fns.iter().map(|function| function.name.clone()).collect();
         let mut observed = Vec::new();
-        for name in ["conditional", "guarded"] {
+        for name in ["conditional", "guarded", "joined"] {
           for corruption in 0..3 {
             let mut function = program.fns.iter().find(|function| function.name.as_str() == name).ok_or("query fixture")?.clone();
             let target = function.value_tys.iter().position(|ty| *ty == Ty::String).ok_or("owned string")?;
@@ -13685,6 +13840,7 @@ mod tests {
             }
             let graph = ValidatedProducerGraph {
                 access_cache: std::cell::RefCell::new(XmlAccessCache::default()),
+                leaf_paths: std::cell::RefCell::default(),
                 function: &function, program: &program, local_contracts: &contracts, value_definitions: &definitions,
                 auxiliary_value_definitions: &vec![None; counts.len()], duplicate_values: &vec![false; counts.len()],
                 slot_stores: &stores, primary_definitions: &counts, auxiliary_definitions: &vec![0; counts.len()],
@@ -13702,6 +13858,7 @@ mod tests {
                 graph.access_cache.replace(XmlAccessCache::default());
                 for (operand, selected, path) in &queries {
                     let mut cold = XmlAccessAnalyzer::new(&graph);
+                    cold.expands_whole_checks = true;
                     let root = cold.source(operand, *selected, path.clone());
                     let expected = cold.build(root, None);
                     observed.push(expected);
@@ -13714,6 +13871,7 @@ mod tests {
                     for (operand, selected, path) in queries.iter().rev() {
                         let state = xml_operand_path_access(&graph, operand, *selected, path.clone());
                         let mut cold = XmlAccessAnalyzer::new(&graph);
+                    cold.expands_whole_checks = true;
                         let root = cold.source(operand, *selected, path.clone());
                         assert_eq!(state, cold.build(root, None));
                         // A warm exact node must not bypass the query's selected type or path.
@@ -13729,6 +13887,7 @@ mod tests {
                     XmlAccessNode::CaptureValue(u32::try_from(target)?, vec![]),
                     XmlAccessNode::BufferValue(u32::try_from(target)?, vec![])] {
                     let mut cold = XmlAccessAnalyzer::new(&graph);
+                    cold.expands_whole_checks = true;
                     let root = cold.queue(node.clone());
                     let expected = cold.build(root, None);
                     let mut warm = XmlAccessAnalyzer::new(&graph);
@@ -13742,6 +13901,150 @@ mod tests {
         assert!(observed.iter().any(|state| matches!(state, XmlProducerState::MaybeAbsent(_))));
         assert!(observed.contains(&XmlProducerState::Invalid));
         Ok(())
+    }
+
+    /// Every equation of one slot needs the whole check of every store. More queried
+    /// fields must not build those checks again, nor hide one operand that fails.
+    #[test]
+    fn whole_checks_are_built_once_per_stored_operand() -> Result<(), Box<dyn std::error::Error>> {
+        let fields = |of: &dyn Fn(u32) -> String| (0..24).map(of).collect::<Vec<_>>().join(", ");
+        let source = format!(
+            "Wide {{ {} }}\nfn pick(flag: bool, first: Wide, second: Wide) -> Wide {{ mut value := first; if flag {{ value = second }} else {{ value = Wide {{ {} }} }}; return value }}\nfn main() -> i32 = 0\n",
+            fields(&|field| format!("f{field}: string")), fields(&|field| format!("f{field}: \"x\".clone()")));
+        let mut diagnostics = align_diag::Diagnostics::new();
+        let ast = align_parser::parse_file(align_lexer::tokenize(0, &source, &mut diagnostics), &mut diagnostics);
+        let hir = align_sema::check_file(&ast, &mut diagnostics);
+        assert!(!diagnostics.has_errors(), "{:?}", diagnostics.iter().collect::<Vec<_>>());
+        let program = crate::lower_program_checked(&hir, false, None).map_err(|error| format!("{error:?}"))?;
+        for corruption in ["none", "unreadable argument", "missing field"] {
+            let mut function = program.fns.iter().find(|function| function.name.as_str() == "pick").ok_or("pick")?.clone();
+            if corruption == "unreadable argument" { function.param_modes[2] = align_ast::ParamMode::Out; }
+            let mut definitions = vec![None; function.value_tys.len()];
+            let mut counts = vec![0; function.value_tys.len()];
+            let mut stores = XmlSlotStores {
+                roots: vec![Vec::new(); function.slots.len()], fields: vec![Vec::new(); function.slots.len()],
+                elements: vec![Vec::new(); function.slots.len()], element_fields: vec![Vec::new(); function.slots.len()],
+                constant_elements: vec![Vec::new(); function.slots.len()], producers: vec![Vec::new(); function.slots.len()],
+            };
+            for statement in function.blocks.iter().flat_map(|block| &block.stmts) {
+                match statement {
+                    Stmt::Let(id, value) => { definitions[*id as usize] = Some(value); counts[*id as usize] += 1; }
+                    Stmt::Store(slot, value) => stores.roots[*slot as usize].push(value),
+                    Stmt::StoreField(_, path, _) if corruption == "missing field" && path == &[23] => {}
+                    Stmt::StoreField(slot, path, value) => stores.fields[*slot as usize].push((path, value)),
+                    _ => {}
+                }
+            }
+            let contracts = HashSet::default();
+            let graph = ValidatedProducerGraph {
+                access_cache: std::cell::RefCell::default(), leaf_paths: std::cell::RefCell::default(),
+                function: &function, program: &program, local_contracts: &contracts, value_definitions: &definitions,
+                auxiliary_value_definitions: &vec![None; counts.len()], duplicate_values: &vec![false; counts.len()],
+                slot_stores: &stores, primary_definitions: &counts, auxiliary_definitions: &vec![0; counts.len()],
+            };
+            let joined = (0..function.slots.len()).find(|slot| stores.roots[*slot].len() == 3).ok_or("joined slot")?;
+            let (mut valid, mut largest) = (0, 0);
+            for slot in (0..function.slots.len()).filter(|slot| function.slots[*slot] == function.slots[joined]) {
+                let slot = u32::try_from(slot)?;
+                // One analysis builds the check of each stored operand once, not once per leaf.
+                graph.access_cache.replace(XmlAccessCache::default());
+                let mut single = XmlAccessAnalyzer::new(&graph);
+                let root = single.queue(XmlAccessNode::Slot(slot, vec![XmlAccessPathSegment::StructField(0)]));
+                single.build(root, None);
+                let work = graph.access_cache.take();
+                largest = largest.max(work.distinct_whole_checks);
+                assert_eq!(work.whole_builds, work.distinct_whole_checks, "{corruption}: slot {slot}");
+                let mut built = Vec::new();
+                for field in 0..24 {
+                    let path = vec![XmlAccessPathSegment::StructField(field)];
+                    let state = xml_slot_path_access(&graph, slot, Ty::String, path.clone());
+                    built.push(graph.access_cache.borrow().whole_builds);
+                    let mut reference = XmlAccessAnalyzer::new(&graph);
+                    reference.expands_whole_checks = true;
+                    let root = reference.queue(XmlAccessNode::Slot(slot, path));
+                    assert_eq!(state, reference.build(root, None), "{corruption}: slot {slot} field {field}");
+                    graph.access_cache.borrow_mut().whole_builds = built.last().copied().unwrap_or(0);
+                    if slot as usize == joined { valid += usize::from(state != XmlProducerState::Invalid); }
+                }
+                if corruption == "none" { assert_eq!(built.first(), built.last(), "slot {slot}: {built:?}"); }
+            }
+            assert!(largest >= 24, "{largest}");
+            assert_eq!(valid, if corruption == "none" { 24 } else { 0 }, "{corruption}");
+        }
+        Ok(())
+    }
+
+    /// Shared whole checks and the same checks repeated input by input have one solution.
+    #[test]
+    fn shared_whole_checks_solve_like_repeated_checks() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state >> 33).unwrap_or(0) % limit
+        };
+        let accesses = [XmlAccessProvenance::Owned, XmlAccessProvenance::Shared, XmlAccessProvenance::Exclusive,
+            XmlAccessProvenance::Owned, XmlAccessProvenance::Shared, XmlAccessProvenance::Exclusive,
+            XmlAccessProvenance::Mixed, XmlAccessProvenance::Unreadable];
+        let (mut valid, mut rejected) = (0, 0);
+        for _ in 0..20_000 {
+            let count = 4 + below(8);
+            // An unreadable value behind a read-only edge is not monotone, so an artificial cycle
+            // of them has no unique solution to compare. Only acyclic graphs contain them.
+            let acyclic = below(2) == 0;
+            let grouped = if acyclic { count / 2 } else { count };
+            let node = |id: u32| XmlAccessNode::Value(id, Vec::new());
+            let groups = (0..1 + below(3))
+                .map(|_| (0..below(5)).map(|_| node(below(grouped))).collect::<Rc<[_]>>())
+                .collect::<Vec<_>>();
+            let mut shared = HashMap::default();
+            let mut repeated = HashMap::default();
+            for id in 0..count {
+                // An input past `count` or before the first node has no equation.
+                let inputs = if acyclic { id } else { count };
+                let mut input = || node(if inputs == 0 || below(40) == 0 { count } else { below(inputs) });
+                let edges = [0, 1].map(|_| [input(), input()]);
+                let checked = input();
+                let build = |checks, whole_checks, facts: &[u32; 7], dependencies: &[Vec<XmlAccessNode>; 2], seed_inputs| XmlAccessEquation {
+                    requires_inputs: facts[0] < 3,
+                    seed_inputs,
+                    copied_bits: facts[1] == 0,
+                    seed: accesses.get(facts[2] as usize).copied(),
+                    dependencies: dependencies[0].clone(),
+                    read_dependencies: dependencies[1].clone(),
+                    checks,
+                    whole_checks,
+                    invalid: facts[3] == 0,
+                    absent: facts[4] == 0,
+                    require_present: facts[5] == 0,
+                    guarded_absence: facts[6] == 0,
+                };
+                let facts = [below(6), below(6), below(if acyclic { 10 } else { 9 }), below(60), below(9), below(6), below(2)];
+                let facts = if !acyclic && facts[2] == 7 { [facts[0], facts[1], 8, facts[3], facts[4], facts[5], facts[6]] } else { facts };
+                let dependencies = edges.map(|edge| edge.into_iter().take(below(3) as usize).collect::<Vec<_>>());
+                let checks = (0..below(2)).map(|_| (checked.clone(), OperandRequirement::READ)).collect::<Vec<_>>();
+                let whole = groups.iter().filter(|_| (!acyclic || id >= grouped) && below(3) == 0).cloned().collect::<Vec<_>>();
+                let seed_inputs = (below(4) == 0).then(|| {
+                    // Alternatives of a slot each cover a part of its checks, but only whole groups.
+                    (0..1 + below(3)).map(|_| {
+                        let mut part = build(checks.clone(), whole.clone(), &facts, &dependencies, None);
+                        part.checks.retain(|_| below(3) != 0);
+                        part.whole_checks.retain(|_| below(3) != 0);
+                        part.checked_inputs(0, 0)
+                    }).collect()
+                });
+                let mut expanded = checks.clone();
+                expanded.extend(whole.iter().flat_map(|group| group.iter()).map(|input| (input.clone(), OperandRequirement::READ)));
+                shared.insert(node(id), build(checks, whole, &facts, &dependencies, seed_inputs.clone()));
+                repeated.insert(node(id), build(expanded, Vec::new(), &facts, &dependencies, seed_inputs));
+            }
+            let expected = solve_by_node(&repeated);
+            assert_eq!(solve_by_node(&shared), expected, "{shared:?}");
+            rejected += expected.1.len();
+            valid += repeated.len() - expected.1.len();
+        }
+        assert!(valid > 10_000 && rejected > 10_000, "{valid} valid, {rejected} rejected");
     }
 
     #[test]
@@ -13916,7 +14219,8 @@ mod tests {
                 }
                 let graph = ValidatedProducerGraph {
                 access_cache: std::cell::RefCell::new(XmlAccessCache::default()),
-                    function, program: &base, local_contracts: &HashSet::new(), value_definitions: &definitions,
+            leaf_paths: std::cell::RefCell::default(),
+                    function, program: &base, local_contracts: &HashSet::default(), value_definitions: &definitions,
                     auxiliary_value_definitions: &vec![None; counts.len()], duplicate_values: &vec![false; counts.len()],
                     slot_stores: &stores, primary_definitions: &counts, auxiliary_definitions: &vec![0; counts.len()],
                 };
@@ -14739,7 +15043,7 @@ mod tests {
         let program = crate::lower_program(&hir);
         let certified = validate_mir_producers(&program)
             .unwrap_or_else(|error| panic!("valid producer: {error}"));
-        assert_eq!(certified, HashSet::from(["identity".to_owned(), "main".to_owned()]));
+        assert_eq!(certified, HashSet::from_iter(["identity".to_owned(), "main".to_owned()]));
 
         let mut malformed = program.clone();
         let identity = malformed.fns.iter_mut().find(|function| function.name.as_str() == "identity")
@@ -14934,13 +15238,13 @@ mod tests {
             for absent in [false, true] {
                 let storage = XmlAccessNode::Slot(0, vec![]);
                 let copied = XmlAccessNode::Value(0, vec![]);
-                let mut equations = HashMap::from([
+                let mut equations = HashMap::from_iter([
                     (storage.clone(), XmlAccessEquation { seed, dependencies: vec![copied.clone()],
                         ..XmlAccessEquation::default() }),
                     (copied.clone(), XmlAccessEquation { copied_bits: true, absent,
                         dependencies: vec![storage.clone()], ..XmlAccessEquation::default() }),
                 ]);
-                let (values, invalid) = solve_xml_access_equations(&equations);
+                let (values, invalid) = solve_by_node(&equations);
                 let readable = matches!(seed, Some(Owned | Shared | Exclusive));
                 // An explicitly absent alternative is vacuous; an unseeded present cycle is not.
                 let valid = readable || (seed.is_none() && absent);
@@ -14954,7 +15258,7 @@ mod tests {
                 let bad = XmlAccessNode::Value(1, vec![]);
                 equations.insert(bad.clone(), XmlAccessEquation { invalid: true, ..XmlAccessEquation::default() });
                 equations.get_mut(&copied).unwrap_or_else(|| panic!("missing copied equation")).checks.push((bad, OperandRequirement::READ));
-                let (_, invalid) = solve_xml_access_equations(&equations);
+                let (_, invalid) = solve_by_node(&equations);
                 assert!(invalid.contains(&copied) && invalid.contains(&storage));
             }
         }
@@ -14966,7 +15270,7 @@ mod tests {
         let materialized = XmlAccessNode::Slot(1, Vec::new());
         let loaded = XmlAccessNode::Value(0, Vec::new());
         let consumed = XmlAccessNode::Value(1, Vec::new());
-        let mut equations = HashMap::from([
+        let mut equations = HashMap::from_iter([
             (
                 source.clone(),
                 XmlAccessEquation {
@@ -15006,7 +15310,7 @@ mod tests {
                 },
             ),
         ]);
-        let (values, invalid) = solve_xml_access_equations(&equations);
+        let (values, invalid) = solve_by_node(&equations);
         assert_eq!(
             values.get(&materialized),
             Some(&XmlProducerState::Present(XmlAccessProvenance::Shared))
@@ -15024,7 +15328,7 @@ mod tests {
             None => panic!("source equation"),
         };
         source_equation.seed = None;
-        let (_, invalid) = solve_xml_access_equations(&equations);
+        let (_, invalid) = solve_by_node(&equations);
         assert!(invalid.contains(&XmlAccessNode::Slot(1, Vec::new())));
     }
 
@@ -15202,7 +15506,7 @@ fn main() {}
         let slot = XmlAccessNode::Slot(0, Vec::new());
         let loaded = XmlAccessNode::Value(4, Vec::new());
         let loop_join = XmlAccessNode::Value(5, Vec::new());
-        let mut equations = HashMap::from([
+        let mut equations = HashMap::from_iter([
             (
                 absent.clone(),
                 XmlAccessEquation {
@@ -15257,7 +15561,7 @@ fn main() {}
             ),
         ]);
 
-        let (values, invalid) = solve_xml_access_equations(&equations);
+        let (values, invalid) = solve_by_node(&equations);
         assert!(invalid.is_empty(), "guarded cycle was rejected: {invalid:?}");
         assert_eq!(
             values.get(&joined),
@@ -15272,7 +15576,7 @@ fn main() {}
         }
 
         equations.entry(guarded.clone()).or_default().guarded_absence = false;
-        let (_, invalid) = solve_xml_access_equations(&equations);
+        let (_, invalid) = solve_by_node(&equations);
         for node in [&guarded, &slot, &loaded, &loop_join] {
             assert!(
                 invalid.contains(node),

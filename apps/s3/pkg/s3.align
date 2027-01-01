@@ -201,19 +201,24 @@ fn headers_valid(fields: slice<Field>) -> bool {
   return true
 }
 
+// Unchanged bytes are written as whole runs, since most names and values change nowhere.
 fn lowercase(name: str) -> string {
-  mut output := builder()
+  mut output := builder(name.len())
   bytes := name.bytes()
+  mut written := 0
   mut i := 0
   loop {
     if i >= bytes.len() { break }
     byte := bytes[i]
     if upper(byte) {
       offset := (byte - 65 as u8) as i64
+      output.write(name[written..i])
       output.write("abcdefghijklmnopqrstuvwxyz"[offset..offset + 1])
-    } else { output.write(name[i..i + 1]) }
+      written = i + 1
+    }
     i = i + 1
   }
+  output.write(name[written..name.len()])
   return output.to_string()
 }
 
@@ -221,34 +226,22 @@ fn normalized(value: str) -> string {
   mut output := builder()
   bytes := value.bytes()
   mut i := 0
-  mut started := false
-  mut gap := false
   loop {
-    if i >= bytes.len() { break }
-    if space(bytes[i]) { gap = started } else {
-      if gap { output.write(" ") }
-      output.write(value[i..i + 1])
-      started = true
-      gap = false
+    // Skip the spaces before a word, then copy the word.
+    loop {
+      if i >= bytes.len() || !space(bytes[i]) { break }
+      i = i + 1
     }
-    i = i + 1
+    start := i
+    loop {
+      if i >= bytes.len() || space(bytes[i]) { break }
+      i = i + 1
+    }
+    if start == i { break }
+    if output.len() > 0 { output.write(" ") }
+    output.write(value[start..i])
   }
   return output.to_string()
-}
-
-fn compare(left: str, right: str) -> i64 {
-  a := left.bytes()
-  b := right.bytes()
-  mut i := 0
-  loop {
-    if i >= a.len() || i >= b.len() { break }
-    if a[i] < b[i] { return -1 }
-    if a[i] > b[i] { return 1 }
-    i = i + 1
-  }
-  if a.len() < b.len() { return -1 }
-  if a.len() > b.len() { return 1 }
-  return 0
 }
 
 // Sort indices, preserving the separate name/value order and duplicate multiplicity.
@@ -269,8 +262,8 @@ fn order(borrow names: array<string>, borrow values: array<string>) -> array<i64
     loop {
       if j == 0 { break }
       previous := result[j - 1]
-      names_order := compare(names[previous], names[selected])
-      if names_order < 0 || (names_order == 0 && compare(values[previous], values[selected]) <= 0) { break }
+      if names[previous] < names[selected] { break }
+      if names[previous] == names[selected] && values[previous] <= values[selected] { break }
       result[j] = previous
       j = j - 1
     }

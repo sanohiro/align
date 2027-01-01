@@ -65,6 +65,8 @@ extern "C" {
   fn align_rt_f64_text_len(value: f64) -> i64
   fn align_rt_f32_text_write(value: f32, output: raw, capacity: i64) -> i64
   fn align_rt_f64_text_write(value: f64, output: raw, capacity: i64) -> i64
+  fn align_rt_f32_text_read(text: raw, length: i64, output: raw) -> i32
+  fn align_rt_f64_text_read(text: raw, length: i64, output: raw) -> i32
 }
 
 CONTEXT_VERSION: u32 := 4
@@ -190,79 +192,61 @@ pub fn binary_parameter_ordinal_v2(resolved: i32) -> i32 {
 // The descriptor thunks treat this pointer as opaque. Only these callbacks and the driver package
 // that created it may inspect it; neither side retains the pointer after the synchronous call.
 
+// Every value access checks the whole context, so neighbouring fields are compared in one load.
+// Fields are little-endian on every supported target.
 fn context_base_valid(context: raw, driver: u8) -> bool {
   unsafe {
     if context.is_null() { return false }
-    version: u32 := raw.load(context, 0)
-    actual_driver: u8 := raw.load(context, 4)
-    failure: u8 := raw.load(context, 5)
-    reserved: u16 := raw.load(context, 6)
+    // 0 version, 4 driver, 5 failure, 6 reserved.
+    head: u64 := raw.load(context, 0)
+    failure := (head >> 40) & 255
+    if head & 0xffff00ffffffffff != (CONTEXT_VERSION as u64) | ((driver as u64) << 32)
+      || failure > (FAILURE_PARAMETER_BUDGET as u64) {
+      return false
+    }
     row_reserved: u32 := raw.load(context, 20)
     cache: raw := raw.load(context, 24)
-    cache_count: u32 := raw.load(context, 32)
-    cache_reserved: u32 := raw.load(context, 36)
-    if version != CONTEXT_VERSION || actual_driver != driver || failure > FAILURE_PARAMETER_BUDGET
-      || reserved != 0 || row_reserved != 0 || cache_reserved != 0
-      || cache_count > 2147483647 {
+    // 32 cache count, 36 reserved.
+    cache_count: u64 := raw.load(context, 32)
+    if row_reserved != 0 || cache_count > 2147483647 || cache.is_null() != (cache_count == 0) {
       return false
     }
-    cache_empty := cache.is_null() && cache_count == 0
-    cache_full := !cache.is_null() && cache_count > 0
-    if !cache_empty && !cache_full { return false }
-    result_format: u8 := raw.load(context, 80)
-    metadata_state: u8 := raw.load(context, 81)
-    metadata_reserved: u16 := raw.load(context, 82)
-    metadata_reserved32: u32 := raw.load(context, 84)
-    metadata_native: raw := raw.load(context, 88)
-    metadata_native_bits: u64 := raw.load(context, 88)
-    budget: i64 := raw.load(context, 96)
-    measurement_state: u8 := raw.load(context, 104)
-    mut tail: i64 := 105
-    loop {
-      if tail >= 112 { break }
-      byte: u8 := raw.load(context, tail)
-      if byte != 0 { return false }
-      tail = tail + 1
-    }
-    if metadata_state > 1 || metadata_reserved != 0 || metadata_reserved32 != 0
-      || measurement_state > 2 {
-      return false
-    }
-    native: raw := raw.load(context, 8)
-    native_bits: u64 := raw.load(context, 8)
-    if metadata_state == 0 {
-      if !metadata_native.is_null() { return false }
+    // 80 result format, 81 metadata state, 82 and 84 reserved.
+    formats: u64 := raw.load(context, 80)
+    // 104 measurement state, 105 to 111 reserved.
+    measurement: u64 := raw.load(context, 104)
+    if formats > 511 || formats & 254 != 0 || measurement > 2 { return false }
+    metadata_native: u64 := raw.load(context, 88)
+    if formats < 256 {
+      if metadata_native != 0 { return false }
     } else {
-      if native.is_null() || metadata_native_bits != native_bits { return false }
+      native: u64 := raw.load(context, 8)
+      if native == 0 || metadata_native != native { return false }
     }
-    if driver == DRIVER_SQLITE {
-      if failure > FAILURE_ENCODE { return false }
-      values: raw := raw.load(context, 40)
-      count: u32 := raw.load(context, 48)
-      slot52: u32 := raw.load(context, 52)
-      slot56: raw := raw.load(context, 56)
-      slot64: raw := raw.load(context, 64)
-      slot72: u32 := raw.load(context, 72)
-      slot76: u32 := raw.load(context, 76)
-      vector_empty := values.is_null() && count == 0
-      vector_full := !values.is_null() && count > 0 && count <= 2147483647
-      return (vector_empty || vector_full) && slot52 == 0
-        && result_format == 0 && slot56.is_null() && slot64.is_null()
-        && slot72 == 0 && slot76 == 0 && budget == -1 && measurement_state == 0
-    }
-    if driver != DRIVER_POSTGRES || result_format > 1 { return false }
+    budget: i64 := raw.load(context, 96)
     values: raw := raw.load(context, 40)
+    if driver == DRIVER_SQLITE {
+      // 48 value count, 52 reserved; the PostgreSQL vectors from 56 to 79 stay zero.
+      count: u64 := raw.load(context, 48)
+      slot56: u64 := raw.load(context, 56)
+      slot64: u64 := raw.load(context, 64)
+      slot72: u64 := raw.load(context, 72)
+      return failure <= (FAILURE_ENCODE as u64) && count <= 2147483647
+        && values.is_null() == (count == 0) && (slot56 | slot64 | slot72 | measurement) == 0
+        && formats & 255 == 0 && budget == -1
+    }
+    if driver != DRIVER_POSTGRES { return false }
     types: raw := raw.load(context, 48)
     lengths: raw := raw.load(context, 56)
-    formats: raw := raw.load(context, 64)
-    count: u32 := raw.load(context, 72)
-    vector_reserved: u32 := raw.load(context, 76)
-    if vector_reserved != 0 || count > 65535 { return false }
-    vector_empty := values.is_null() && types.is_null() && lengths.is_null() && formats.is_null()
-    vector_full := !values.is_null() && !types.is_null() && !lengths.is_null() && !formats.is_null()
-    if (count == 0 && !vector_empty) || (count > 0 && !vector_full) { return false }
-    return (measurement_state == 0 && budget == -1)
-      || ((measurement_state == 1 || measurement_state == 2) && budget >= 0)
+    vector_formats: raw := raw.load(context, 64)
+    // 72 value count, 76 reserved.
+    count: u64 := raw.load(context, 72)
+    empty := count == 0
+    if count > 65535 || values.is_null() != empty || types.is_null() != empty
+      || lengths.is_null() != empty || vector_formats.is_null() != empty {
+      return false
+    }
+    return if measurement == 0 { budget == -1 } else { budget >= 0 }
   }
 }
 
@@ -1474,6 +1458,13 @@ pub fn validate_row_count_v2(context: raw, expected: u32) -> i32 {
     if context.is_null() { return 1 }
     driver: u8 := raw.load(context, 4)
     if !context_ready(context, driver) { return 1 }
+    return prepare_ready_row(context, driver, expected)
+  }
+}
+
+// The caller has just found the context ready for this driver.
+fn prepare_ready_row(context: raw, driver: u8, expected: u32) -> i32 {
+  unsafe {
     native: raw := raw.load(context, 8)
     count := if driver == DRIVER_SQLITE {
       sqlite3_column_count(native)
@@ -1541,85 +1532,26 @@ fn parse_postgres_bool(pointer: raw, length: i32) -> Option<bool> {
   }
 }
 
-fn parse_postgres_f64(pointer: raw, length: i32) -> Option<f64> {
+// Store the value of a PostgreSQL float text, which has the digits that identify it, in a cache
+// entry. The width decides the rounding: a float4 text read as f64 first would be rounded twice.
+fn store_postgres_float(pointer: raw, length: i32, kind: u8, entry: raw) -> bool {
   unsafe {
-    if pointer.is_null() || length <= 0 || length > 128 { return None }
-    if bytes_equal(pointer, length, "NaN") { return Some(0.0 / 0.0) }
-    if bytes_equal(pointer, length, "Infinity") { return Some(1.0 / 0.0) }
-    if bytes_equal(pointer, length, "-Infinity") { return Some(-1.0 / 0.0) }
-    mut index: i32 := 0
-    mut negative := false
-    first: u8 := raw.load(pointer, 0)
-    if first == 45 {
-      negative = true
-      index = 1
-      if index >= length { return None }
-    } else {
-      if first == 43 {
-        index = 1
-        if index >= length { return None }
+    if pointer.is_null() || length <= 0 || length > 128 { return false }
+    special: Option<f64> := if bytes_equal(pointer, length, "NaN") { Some(0.0 / 0.0) } else {
+      if bytes_equal(pointer, length, "Infinity") { Some(1.0 / 0.0) } else {
+        if bytes_equal(pointer, length, "-Infinity") { Some(-1.0 / 0.0) } else { None }
       }
     }
-    mut value: f64 := 0.0
-    mut scale: f64 := 1.0
-    mut fractional := false
-    mut digits: i32 := 0
-    loop {
-      if index >= length { break }
-      byte: u8 := raw.load(pointer, index as i64)
-      if byte == 46 && !fractional {
-        fractional = true
-        index = index + 1
-      } else {
-        if byte == 101 || byte == 69 { break }
-        if byte < 48 || byte > 57 { return None }
-        digit := (byte - 48) as f64
-        if fractional {
-          scale = scale / 10.0
-          value = value + digit * scale
-        } else {
-          value = value * 10.0 + digit
-        }
-        digits = digits + 1
-        index = index + 1
+    match special {
+      Some(value) => {
+        if kind == VALUE_F32 { raw.store(entry, 0, value as f32) } else { raw.store(entry, 0, value) }
+        return true
       }
+      None => {}
     }
-    if digits == 0 { return None }
-    mut exponent: i32 := 0
-    mut exponent_negative := false
-    if index < length {
-      marker: u8 := raw.load(pointer, index as i64)
-      if marker != 101 && marker != 69 { return None }
-      index = index + 1
-      if index >= length { return None }
-      sign: u8 := raw.load(pointer, index as i64)
-      if sign == 45 {
-        exponent_negative = true
-        index = index + 1
-      } else {
-        if sign == 43 { index = index + 1 }
-      }
-      if index >= length { return None }
-      mut exponent_digits: i32 := 0
-      loop {
-        if index >= length { break }
-        byte: u8 := raw.load(pointer, index as i64)
-        if byte < 48 || byte > 57 { return None }
-        if exponent > 400 { return None }
-        exponent = exponent * 10 + ((byte - 48) as i32)
-        exponent_digits = exponent_digits + 1
-        index = index + 1
-      }
-      if exponent_digits == 0 { return None }
-    }
-    mut applied: i32 := 0
-    loop {
-      if applied >= exponent { break }
-      value = if exponent_negative { value / 10.0 } else { value * 10.0 }
-      applied = applied + 1
-    }
-    if negative { value = -value }
-    return Some(value)
+    return if kind == VALUE_F32 {
+      align_rt_f32_text_read(pointer, length as i64, entry) == 0
+    } else { align_rt_f64_text_read(pointer, length as i64, entry) == 0 }
   }
 }
 
@@ -1685,7 +1617,10 @@ pub fn validate_row_count_v3(context: raw, expected: u32) -> i32 {
       record_failure(context, FAILURE_ROW)
       return 1
     }
-    status := validate_row_count_v2(context, expected)
+    failure: u8 := raw.load(context, 5)
+    ready: raw := raw.load(context, 8)
+    if failure != FAILURE_NONE || ready.is_null() { return 1 }
+    status := prepare_ready_row(context, driver, expected)
     if status != 0 { return status }
     raw.store(context, 81, 0 as u8)
     raw.store(context, 88, raw.null())
@@ -1781,7 +1716,10 @@ pub fn validate_field_value_v3(
     raw.store(entry, 17, 0 as u8)
     raw.store(entry, 18, 0 as u16)
     raw.store(entry, 20, 0 as u32)
-    return validate_field_v2(context, ordinal, "", kind, nullable)
+    // The checks above also hold for the stores to the cache entry.
+    failure: u8 := raw.load(context, 5)
+    if kind > VALUE_BYTES || failure != FAILURE_NONE || native_bits == 0 { return 1 }
+    return validate_ready_field(context, driver, ordinal, "", kind, nullable)
   }
 }
 
@@ -1810,6 +1748,20 @@ pub fn validate_field_v2(
     if context.is_null() || kind > VALUE_BYTES { return 1 }
     driver: u8 := raw.load(context, 4)
     if !context_ready(context, driver) { return 1 }
+    return validate_ready_field(context, driver, ordinal, expected_name, kind, nullable)
+  }
+}
+
+// The caller has just found the context ready for this driver.
+fn validate_ready_field(
+  context: raw,
+  driver: u8,
+  ordinal: u32,
+  expected_name: str,
+  kind: u8,
+  nullable: bool,
+) -> i32 {
+  unsafe {
     count: u32 := raw.load(context, 32)
     cache: raw := raw.load(context, 24)
     if ordinal >= count || cache.is_null() || ordinal > 2147483647 {
@@ -1820,8 +1772,8 @@ pub fn validate_field_v2(
     index := ordinal as i32
     entry := raw.offset(cache, (ordinal as i64) * ROW_CACHE_STRIDE)
     if driver == DRIVER_SQLITE {
-      name := sqlite3_column_name(native, index)
-      if expected_name.len() > 0 && !native_name_matches(name, expected_name) {
+      if expected_name.len() > 0
+        && !native_name_matches(sqlite3_column_name(native, index), expected_name) {
         record_failure(context, FAILURE_ROW)
         return 1
       }
@@ -1910,8 +1862,8 @@ pub fn validate_field_v2(
       return 1
     }
     row: u32 := raw.load(context, 16)
-    name := PQfname(native, index)
-    if expected_name.len() > 0 && !native_name_matches(name, expected_name) {
+    if expected_name.len() > 0
+      && !native_name_matches(PQfname(native, index), expected_name) {
       record_failure(context, FAILURE_ROW)
       return 1
     }
@@ -2003,15 +1955,11 @@ pub fn validate_field_v2(
         raw.store(entry, 0, align_rt_f64_from_bits(read_binary_u64(pointer, length)))
         return 0
       }
-      parsed: Option<f64> := parse_postgres_f64(pointer, length)
-      match parsed {
-        None => { record_failure(context, FAILURE_ROW); return 1 }
-        Some(floating) => {
-          if kind == VALUE_F32 { raw.store(entry, 0, floating as f32) }
-          if kind == VALUE_F64 { raw.store(entry, 0, floating) }
-          return 0
-        }
+      if !store_postgres_float(pointer, length, kind, entry) {
+        record_failure(context, FAILURE_ROW)
+        return 1
       }
+      return 0
     }
     if kind == VALUE_TEXT {
       if !postgres_text_oid(oid) || align_rt_utf8_valid(pointer, length as i64) == 0 {

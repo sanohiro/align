@@ -393,7 +393,7 @@ fn gate_d_capability_union_is_libz_only() {
 
 const HOT_E: &str = "\
 module hot
-fn is_hello(x: str) -> bool = x == \"hello\"
+fn is_hello(x: str) -> bool = x == \"hello, dear reader\"
 pub fn eq_count(s: slice<str>) -> i64 = s.where(is_hello).count()
 ";
 

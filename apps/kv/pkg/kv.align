@@ -23,6 +23,7 @@ MAX_TIMEOUT_NS: i64 := 86400000000000
 MAX_VALUE_BYTES: i64 := 536870912
 READ_CHUNK_BYTES: i64 := 32768
 MAX_CONTROL_BYTES: i64 := 64
+JOINED_BYTES: i64 := 16384
 I32_MAX: i64 := 2147483647
 
 pub resource client = pkg.kv.internal.resource.drop_client
@@ -157,6 +158,11 @@ fn send_get(state: raw, key: str) -> Result<(), Error> {
   prefix.write("*2\r\n$3\r\nGET\r\n$")
   prefix.write_int(key.len())
   prefix.write("\r\n")
+  if key.len() <= JOINED_BYTES {
+    prefix.write(key)
+    prefix.write("\r\n")
+    return write_part(writer, prefix.bytes())
+  }
   prefix_text := prefix.to_string()
   write_part(writer, prefix_text.bytes())?
   write_part(writer, key.bytes())?
@@ -169,10 +175,55 @@ fn send_delete(state: raw, key: str) -> Result<(), Error> {
   prefix.write("*2\r\n$3\r\nDEL\r\n$")
   prefix.write_int(key.len())
   prefix.write("\r\n")
+  if key.len() <= JOINED_BYTES {
+    prefix.write(key)
+    prefix.write("\r\n")
+    return write_part(writer, prefix.bytes())
+  }
   prefix_text := prefix.to_string()
   write_part(writer, prefix_text.bytes())?
   write_part(writer, key.bytes())?
   return write_part(writer, "\r\n".bytes())
+}
+
+fn set_argument_count(condition: i64, expiry_ms: i64) -> i64 =
+3 + (if condition == 0 { 0 } else { 1 }) + (if expiry_ms == 0 { 0 } else { 2 })
+
+// The end of the value and every option.
+fn write_set_suffix(borrow mut output: builder, condition: i64, expiry_ms: i64) {
+  output.write("\r\n")
+  if condition == 1 { output.write("$2\r\nNX\r\n") }
+  if condition == 2 { output.write("$2\r\nXX\r\n") }
+  if expiry_ms != 0 {
+    output.write("$2\r\nPX\r\n$")
+    output.write_int(decimal_length(expiry_ms))
+    output.write("\r\n")
+    output.write_int(expiry_ms)
+    output.write("\r\n")
+  }
+}
+
+// A short request is one write, so that it takes one system call and one segment.
+fn send_set_joined(
+  state: raw,
+  key: str,
+  value: str,
+  condition: i64,
+  expiry_ms: i64,
+) -> Result<(), Error> {
+  mut request := builder()
+  request.write("*")
+  request.write_int(set_argument_count(condition, expiry_ms))
+  request.write("\r\n$3\r\nSET\r\n$")
+  request.write_int(key.len())
+  request.write("\r\n")
+  request.write(key)
+  request.write("\r\n$")
+  request.write_int(value.len())
+  request.write("\r\n")
+  request.write(value)
+  write_set_suffix(request, condition, expiry_ms)
+  return write_part(pkg.kv.internal.resource.client_writer(state), request.bytes())
 }
 
 fn send_set(
@@ -183,12 +234,9 @@ fn send_set(
   expiry_ms: i64,
 ) -> Result<(), Error> {
   writer := pkg.kv.internal.resource.client_writer(state)
-  argument_count := 3 + (if condition == 0 { 0 } else { 1 })
-    + (if expiry_ms == 0 { 0 } else { 2 })
-
   mut prefix := builder()
   prefix.write("*")
-  prefix.write_int(argument_count)
+  prefix.write_int(set_argument_count(condition, expiry_ms))
   prefix.write("\r\n$3\r\nSET\r\n$")
   prefix.write_int(key.len())
   prefix.write("\r\n")
@@ -201,17 +249,7 @@ fn send_set(
   middle_text := middle.to_string()
 
   mut suffix := builder()
-  suffix.write("\r\n")
-  if condition == 1 { suffix.write("$2\r\nNX\r\n") }
-  if condition == 2 { suffix.write("$2\r\nXX\r\n") }
-  if expiry_ms != 0 {
-    expiry_digits := decimal_length(expiry_ms)
-    suffix.write("$2\r\nPX\r\n$")
-    suffix.write_int(expiry_digits)
-    suffix.write("\r\n")
-    suffix.write_int(expiry_ms)
-    suffix.write("\r\n")
-  }
+  write_set_suffix(suffix, condition, expiry_ms)
   suffix_text := suffix.to_string()
 
   write_part(writer, prefix_text.bytes())?
@@ -286,11 +324,13 @@ fn refill(
   }
 }
 
-fn next_byte(
+fn unread_bytes(
   reference: resource_ref<client>,
   reader: raw,
   input: raw,
-) -> Result<Option<u8>, Error> {
+) -> Result<Option<slice<u8>>, Error> {
+  // The received bytes which no parser has taken, after a refill when there are none. `None` is
+  // the end of the stream. The next refill replaces the bytes behind the view.
   unsafe {
     mut input_length: i64 := raw.load(input, 24)
     mut input_index: i64 := raw.load(input, 32)
@@ -308,9 +348,29 @@ fn next_byte(
     ) else {
       process.abort()
     }
-    byte := bytes[input_index]
-    raw.store(input, 32, input_index + 1)
-    return Ok(Some(byte))
+    return Ok(Some(bytes[input_index..input_length]))
+  }
+}
+
+fn advance(input: raw, count: i64) {
+  unsafe {
+    input_index: i64 := raw.load(input, 32)
+    raw.store(input, 32, input_index + count)
+  }
+}
+
+fn next_byte(
+  reference: resource_ref<client>,
+  reader: raw,
+  input: raw,
+) -> Result<Option<u8>, Error> {
+  return match unread_bytes(reference, reader, input)? {
+    Some(bytes) => {
+      byte := bytes[0]
+      advance(input, 1)
+      Ok(Some(byte))
+    }
+    None => Ok(None)
   }
 }
 
@@ -430,11 +490,17 @@ fn parse_get(
   }
 
   mut payload: array_builder<u8> := array_builder()
-  mut index := 0
+  mut remaining := length
   loop {
-    if index >= length { break }
-    payload.push(required_byte(reference, reader, input)?)
-    index = index + 1
+    if remaining == 0 { break }
+    bytes := match unread_bytes(reference, reader, input)? {
+      Some(value) => value
+      None => { return Err(Error.Protocol) }
+    }
+    count := if bytes.len() < remaining { bytes.len() } else { remaining }
+    payload.append(bytes[0..count])
+    advance(input, count)
+    remaining = remaining - count
   }
   if required_byte(reference, reader, input)? != 13 { return Err(Error.Protocol) }
   if required_byte(reference, reader, input)? != 10 { return Err(Error.Protocol) }
@@ -739,7 +805,11 @@ pub fn set(
     if !set_request_length_valid(key.len(), value.len(), condition, expiry_ms) {
       return Err(Error.Invalid)
     }
-    sent := send_set(state, key, value, condition, expiry_ms)
+    sent := if key.len() + value.len() <= JOINED_BYTES {
+      send_set_joined(state, key, value, condition, expiry_ms)
+    } else {
+      send_set(state, key, value, condition, expiry_ms)
+    }
     match sent {
       Ok(_) => {}
       Err(error) => {

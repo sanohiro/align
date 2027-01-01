@@ -1,5 +1,12 @@
 # Indexed JSON member traversal
 
+**Current scanner:** [plan 432](432-json-short-strings.md) looks at the first sixteen bytes of
+a string as two words, and reads any other string in blocks. The eight-byte scalar prefix and
+the second result shape below are gone.
+
+The walk over the whole text was replaced by [plan 412](412-json-rows-in-one-pass.md). The traversal of unknown
+values remains.
+
 The [complete grammar walk](187-indexed-json-array-grammar.md) must
 finish before indexing. A flat four-field row currently takes eighteen
 state dispatches. Try keeping the current closing delimiter in a local

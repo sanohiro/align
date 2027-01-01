@@ -4,7 +4,7 @@
 //! directly, which the driver's `check_per_unit` (which always builds a complete effect map) cannot
 //! reach. The contrast test shows the SAME program accepts when the bit is present and Pure.
 
-use std::collections::HashMap;
+use align_hash::HashMap;
 
 use align_diag::Diagnostics;
 use align_sema::{check_program_with_effects, FnEffect, Module};
@@ -31,7 +31,7 @@ fn shipped_web_and_websocket_task_dispatch_checks() {
         path: (*path).to_owned(), file, is_entry: *path == "main", interface_only: false,
     }).collect::<Vec<_>>();
     let mut diagnostics = Diagnostics::new();
-    check_program_with_effects(&modules, &HashMap::new(), &mut diagnostics);
+    check_program_with_effects(&modules, &HashMap::default(), &mut diagnostics);
     assert!(!diagnostics.has_errors(), "{:?}", diagnostics.iter().map(|d| &d.message).collect::<Vec<_>>());
 }
 
@@ -73,20 +73,20 @@ fn check_with_effects(external: &HashMap<String, FnEffect>) -> bool {
 #[test]
 fn absent_effect_bit_is_rejected_at_par_map() {
     // Empty map: `geom$noisy` is absent → fail-closed to impure + unknown → par_map(w) rejected.
-    let empty: HashMap<String, FnEffect> = HashMap::new();
+    let empty: HashMap<String, FnEffect> = HashMap::default();
     assert!(check_with_effects(&empty), "an absent cross-unit effect bit must fail closed at par_map");
 }
 
 #[test]
 fn unknown_effect_bit_is_rejected_at_par_map() {
-    let mut m = HashMap::new();
+    let mut m = HashMap::default();
     m.insert("geom$noisy".to_string(), FnEffect::Unknown);
     assert!(check_with_effects(&m), "an Unknown cross-unit effect bit must be rejected at par_map");
 }
 
 #[test]
 fn impure_effect_bit_is_rejected_at_par_map() {
-    let mut m = HashMap::new();
+    let mut m = HashMap::default();
     m.insert("geom$noisy".to_string(), FnEffect::Impure);
     assert!(check_with_effects(&m), "an Impure cross-unit effect bit must be rejected at par_map");
 }
@@ -95,7 +95,7 @@ fn impure_effect_bit_is_rejected_at_par_map() {
 fn pure_effect_bit_is_accepted_at_par_map() {
     // The SAME program accepts when the bit is present and Pure — proving the rejection above is the
     // effect seed, not an unrelated error.
-    let mut m = HashMap::new();
+    let mut m = HashMap::default();
     m.insert("geom$noisy".to_string(), FnEffect::Pure);
     assert!(!check_with_effects(&m), "a Pure cross-unit effect bit must be accepted at par_map");
 }

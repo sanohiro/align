@@ -1,4 +1,5 @@
-use super::{align_rt_alloc_size_fail, safe_len, soa_column_start, AlignStr, Arena};
+use super::block_search::{blocks, bytes_before, find, first_mark, marks};
+use super::{align_rt_alloc_size_fail, eight_decimal_digits, json_number, safe_len, soa_column_start, validate_utf8, AlignStr, Arena};
 use align_hash::{wyhash, WyHashStream};
 use core::{mem, ptr, slice, str};
 
@@ -57,92 +58,75 @@ pub struct CsvField {
     pub reserved: i32,
 }
 
+/// The text of a cell without the quotes around it.
 #[derive(Clone, Copy, Default)]
 struct Cell {
     start: usize,
     end: usize,
-    escaped: bool,
+    /// How many quotes in it are doubled. It has no others.
+    doubled: usize,
 }
 
 impl Cell {
-    fn decoded_len(self, src: &[u8]) -> Option<usize> {
-        let raw = self.end.checked_sub(self.start)?;
-        if !self.escaped {
-            return Some(raw);
-        }
-        let mut n = raw;
-        let mut p = self.start;
-        while let Some(offset) = next_quote(&src[p..self.end]) {
-            p += offset;
-            if p + 1 >= self.end || src[p + 1] != b'"' {
-                return None;
-            }
-            p += 2;
-            n -= 1;
-        }
-        Some(n)
+    fn decoded_len(self) -> usize {
+        self.end - self.start - self.doubled
     }
 
-    fn chunks(self, src: &[u8], mut f: impl FnMut(&[u8])) -> Option<()> {
-        if !self.escaped {
-            f(&src[self.start..self.end]);
-            return Some(());
+    /// The decoded text in parts, each of them up to a doubled quote with the first of the two.
+    fn chunks(self, src: &[u8], mut f: impl FnMut(&[u8])) {
+        let mut at = self.start;
+        for _ in 0..self.doubled {
+            let quote = next_quote(src, at);
+            f(&src[at..=quote]);
+            at = quote + 2;
         }
-        let mut p = self.start;
-        let mut run = p;
-        while let Some(offset) = next_quote(&src[p..self.end]) {
-            p += offset;
-            if p + 1 >= self.end || src[p + 1] != b'"' {
-                return None;
-            }
-            f(&src[run..p]);
-            f(b"\"");
-            p += 2;
-            run = p;
-        }
-        f(&src[run..self.end]);
-        Some(())
+        f(&src[at..self.end]);
     }
 
     fn hash(self, src: &[u8]) -> Option<u64> {
-        let n = self.decoded_len(src)?;
-        let mut stream = WyHashStream::for_len(0, n);
+        let mut stream = WyHashStream::for_len(0, self.decoded_len());
         let mut valid = true;
-        self.chunks(src, |chunk| valid &= stream.update(chunk))?;
+        self.chunks(src, |chunk| valid &= stream.update(chunk));
         valid.then(|| stream.finish()).flatten()
     }
 
     fn equals(self, src: &[u8], expected: &[u8]) -> bool {
-        if self.decoded_len(src) != Some(expected.len()) {
-            return false;
-        }
-        let mut at = 0usize;
-        self.chunks(src, |chunk| {
-            let end = at.checked_add(chunk.len());
-            if let Some(end) = end.filter(|end| *end <= expected.len())
-                && expected[at..end] == *chunk
-            {
-                at = end;
-            } else {
-                at = expected.len() + 1;
-            }
-        }).is_some() && at == expected.len()
+        self.decoded_len() == expected.len() && DecodedBytes::new(self, src).eq(expected.iter().copied())
     }
 
     fn equals_cell(self, src: &[u8], other: Cell) -> bool {
-        if self.decoded_len(src) != other.decoded_len(src) {
-            return false;
-        }
-        DecodedBytes::new(self, src).eq(DecodedBytes::new(other, src))
+        self.decoded_len() == other.decoded_len() && DecodedBytes::new(self, src).eq(DecodedBytes::new(other, src))
     }
 
-    unsafe fn copy_decoded(self, src: &[u8], dst: *mut u8) -> Option<usize> {
-        let mut at = 0usize;
-        self.chunks(src, |chunk| {
-            unsafe { ptr::copy_nonoverlapping(chunk.as_ptr(), dst.add(at), chunk.len()) };
-            at += chunk.len();
-        })?;
-        Some(at)
+    /// Write the decoded text to `dst` and give the place after it.
+    ///
+    /// # Safety
+    /// `dst` has room up to `dst_end`, and that is enough for the decoded text. What is there behind
+    /// the text may be overwritten.
+    unsafe fn copy_decoded(self, src: &[u8], dst: *mut u8, dst_end: *mut u8) -> *mut u8 {
+        let (mut from, mut to) = (self.start, dst);
+        while from < self.end {
+            // A block is copied as a whole where there is room for it. What it has behind a doubled
+            // quote or the cell is written again or is behind the text.
+            if let Some(block) = src.get(from..).and_then(|rest| rest.first_chunk::<16>())
+                && dst_end.addr() - to.addr() >= block.len()
+            {
+                unsafe { ptr::copy_nonoverlapping(block.as_ptr(), to, block.len()) };
+                let clean = bytes_before(block, b'"');
+                if clean < block.len() {
+                    to = unsafe { to.add(clean + 1) };
+                    from += clean + 2;
+                    continue;
+                }
+            }
+            // Up to the first of two quotes, or to the end of the cell.
+            let quote = next_quote(src, from);
+            let run = &src[from..self.end.min(quote + 1)];
+            unsafe { ptr::copy_nonoverlapping(run.as_ptr(), to, run.len()) };
+            to = unsafe { to.add(run.len()) };
+            from = quote + 2;
+        }
+        unsafe { dst.add(self.decoded_len()) }
     }
 }
 
@@ -150,12 +134,11 @@ struct DecodedBytes<'a> {
     src: &'a [u8],
     pos: usize,
     end: usize,
-    escaped: bool,
 }
 
 impl<'a> DecodedBytes<'a> {
     fn new(cell: Cell, src: &'a [u8]) -> Self {
-        Self { src, pos: cell.start, end: cell.end, escaped: cell.escaped }
+        Self { src, pos: cell.start, end: cell.end }
     }
 }
 
@@ -164,7 +147,7 @@ impl Iterator for DecodedBytes<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let byte = *self.src.get(self.pos..self.end)?.first()?;
-        self.pos += if self.escaped && byte == b'"' { 2 } else { 1 };
+        self.pos += if byte == b'"' { 2 } else { 1 };
         Some(byte)
     }
 }
@@ -172,132 +155,112 @@ impl Iterator for DecodedBytes<'_> {
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
-    eol: i32,
+    crlf: bool,
 }
 
-// Scan the first 16 bytes directly, then use the existing CPU-portable search for longer runs.
-fn next_quote(input: &[u8]) -> Option<usize> {
-    const PREFIX: usize = 16;
-    let head = input.len().min(PREFIX);
-    for (index, &byte) in input[..head].iter().enumerate() {
-        if byte == b'"' { return Some(index); }
-    }
-    if input.len() <= PREFIX { return None; }
-    memchr::memchr(b'"', &input[PREFIX..]).map(|index| PREFIX + index)
-}
-
-// Inline short-field discovery; share the bulk loop across parser instantiations.
+/// The first quote from `at` on, or the end of the text.
 #[inline(always)]
-fn next_unquoted_boundary(input: &[u8]) -> Option<usize> {
-    const PREFIX: usize = 16;
-    let head = input.len().min(PREFIX);
-    for (index, &byte) in input[..head].iter().enumerate() {
-        if matches!(byte, b',' | b'\r' | b'\n' | b'"') { return Some(index); }
+fn next_quote(src: &[u8], at: usize) -> usize {
+    find(src, at, b'"')
+}
+
+/// The first comma, line break or quote from `at` on, or the end of the text.
+#[inline(always)]
+fn next_unquoted_boundary(src: &[u8], at: usize) -> usize {
+    let rest = src.get(at..).unwrap_or_default();
+    if let Some(block) = rest.first_chunk() {
+        let marks = marks(block, [b',', b'\r', b'\n', b'"']);
+        if marks != 0 {
+            return at + first_mark(marks);
+        }
+        return unquoted_boundary_far(src, at + 16);
     }
-    if input.len() <= PREFIX { return None; }
-    unquoted_boundary_tail(&input[PREFIX..]).map(|index| PREFIX + index)
+    unquoted_boundary_far(src, at)
 }
 
 #[inline(never)]
-fn unquoted_boundary_tail(input: &[u8]) -> Option<usize> {
+fn unquoted_boundary_far(src: &[u8], mut at: usize) -> usize {
+    let rest = src.get(at..).unwrap_or_default();
+    match blocks(rest, [b',', b'\r', b'\n', b'"'], 4) {
+        Ok(index) => return at + index,
+        Err(searched) => at += searched,
+    }
     // Bound lookahead when an invalid quote precedes a distant separator (or vice versa).
-    let mut offset = 0;
-    for chunk in input.chunks(256) {
+    for chunk in src[at..].chunks(256) {
         let delimiter = memchr::memchr3(b',', b'\r', b'\n', chunk).unwrap_or(chunk.len());
         if let Some(quote) = memchr::memchr(b'"', &chunk[..delimiter]) {
-            return Some(offset + quote);
+            return at + quote;
         }
-        if delimiter < chunk.len() { return Some(offset + delimiter); }
-        offset += chunk.len();
+        at += delimiter;
+        if delimiter < chunk.len() { return at; }
     }
-    None
+    src.len()
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a [u8], eol: i32) -> Self {
-        Self { src, pos: if src.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 }, eol }
+    fn new(src: &'a [u8], crlf: bool) -> Self {
+        Self { src, pos: if src.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 }, crlf }
     }
 
-    fn at_eol(&self, p: usize) -> Result<Option<usize>, ()> {
-        match self.eol {
-            EOL_LF => match self.src.get(p) {
-                Some(b'\n') => Ok(Some(1)),
-                Some(b'\r') => Err(()),
-                _ => Ok(None),
-            },
-            EOL_CRLF => match self.src.get(p) {
-                Some(b'\r') if self.src.get(p + 1) == Some(&b'\n') => Ok(Some(2)),
-                Some(b'\r' | b'\n') => Err(()),
-                _ => Ok(None),
-            },
-            _ => Err(()),
+    /// The place after the selected line ending at `pos`. A lone or another line ending, and text
+    /// behind a quoted cell, are errors.
+    #[inline(always)]
+    fn after_eol(&self, pos: usize) -> Result<usize, i32> {
+        match (self.crlf, self.src.get(pos), self.src.get(pos + 1)) {
+            (false, Some(b'\n'), _) => Ok(pos + 1),
+            (true, Some(b'\r'), Some(b'\n')) => Ok(pos + 2),
+            _ => Err(STATUS_INVALID),
         }
     }
 
-    /// Parses one record and visits fields in physical order. A trailing line ending does not
-    /// synthesize an extra empty record.
-    fn record(
-        &mut self,
-        field_limit: Option<(usize, i32)>,
-        mut visit: impl FnMut(usize, Cell) -> Result<(), i32>,
-    ) -> Result<Option<usize>, i32> {
-        if self.pos == self.src.len() {
+    /// Parses one record. `visit` gets the number of each cell and the place where it starts, and
+    /// gives the place where it ends. A trailing line ending does not synthesize an extra empty
+    /// record.
+    #[inline(always)]
+    fn record(&mut self, mut visit: impl FnMut(&Self, usize, usize) -> Result<usize, i32>) -> Result<Option<usize>, i32> {
+        let src = self.src;
+        let mut pos = self.pos;
+        if pos == src.len() {
             return Ok(None);
         }
         let mut ordinal = 0usize;
         loop {
-            if let Some((limit, status)) = field_limit
-                && ordinal == limit
-            {
-                return Err(status);
-            }
-            let cell = if self.src.get(self.pos) == Some(&b'"') {
-                self.pos += 1;
-                let start = self.pos;
-                let mut escaped = false;
-                loop {
-                    let Some(&byte) = self.src.get(self.pos) else { return Err(STATUS_INVALID) };
-                    if byte != b'"' {
-                        let remaining = &self.src[self.pos..];
-                        self.pos += next_quote(remaining).unwrap_or(remaining.len());
-                        if self.pos == self.src.len() { return Err(STATUS_INVALID); }
-                    }
-                    if self.src.get(self.pos + 1) == Some(&b'"') {
-                        escaped = true;
-                        self.pos += 2;
-                        continue;
-                    }
-                    let end = self.pos;
-                    self.pos += 1;
-                    break Cell { start, end, escaped };
-                }
-            } else {
-                let start = self.pos;
-                while self.pos < self.src.len() {
-                    if self.src[self.pos] == b',' || self.at_eol(self.pos).map_err(|()| STATUS_INVALID)?.is_some() {
-                        break;
-                    }
-                    if self.src[self.pos] == b'"' {
-                        return Err(STATUS_INVALID);
-                    }
-                    let remaining = &self.src[self.pos..];
-                    self.pos += next_unquoted_boundary(remaining).unwrap_or(remaining.len());
-                }
-                Cell { start, end: self.pos, escaped: false }
-            };
-            visit(ordinal, cell)?;
+            pos = visit(self, ordinal, pos)?;
             ordinal = ordinal.checked_add(1).ok_or(STATUS_INVALID)?;
-            if self.pos == self.src.len() {
-                return Ok(Some(ordinal));
-            }
-            if self.src[self.pos] == b',' {
-                self.pos += 1;
+            if src.get(pos) == Some(&b',') {
+                pos += 1;
                 continue;
             }
-            let eol = self.at_eol(self.pos).map_err(|()| STATUS_INVALID)?.ok_or(STATUS_INVALID)?;
-            self.pos += eol;
+            self.pos = if pos < src.len() { self.after_eol(pos)? } else { pos };
             return Ok(Some(ordinal));
         }
+    }
+
+    /// The cell which starts at `pos` and the place after it.
+    #[inline(always)]
+    fn cell(&self, mut pos: usize) -> Result<(Cell, usize), i32> {
+        let src = self.src;
+        if src.get(pos) == Some(&b'"') {
+            pos += 1;
+            let start = pos;
+            let mut doubled = 0;
+            loop {
+                pos = next_quote(src, pos);
+                if pos == src.len() { return Err(STATUS_INVALID); }
+                if src.get(pos + 1) == Some(&b'"') {
+                    doubled += 1;
+                    pos += 2;
+                    continue;
+                }
+                return Ok((Cell { start, end: pos, doubled }, pos + 1));
+            }
+        }
+        // A line break which is not the selected one is an error behind the cell.
+        let end = next_unquoted_boundary(src, pos);
+        if src.get(end) == Some(&b'"') {
+            return Err(STATUS_INVALID);
+        }
+        Ok((Cell { start: pos, end, doubled: 0 }, end))
     }
 }
 
@@ -323,10 +286,23 @@ fn field_width(tag: i32) -> Option<usize> {
     field_shape(tag).map(|(_, _, width)| width)
 }
 
-fn header_slot(hash: u64) -> usize {
-    // The fixed 2048-entry table makes both conversions lossless on every Rust target.
-    let mask = u64::try_from(HEADER_TABLE_CAP - 1).unwrap_or_else(|_| align_rt_alloc_size_fail());
-    usize::try_from(hash & mask).unwrap_or_else(|_| align_rt_alloc_size_fail())
+/// The first `len` entries of a table on the stack, all zero. The rest is not touched.
+fn zeroed<T: Copy + Default, const N: usize>(table: &mut [mem::MaybeUninit<T>; N], len: usize) -> &mut [T] {
+    let Some(part) = table.get_mut(..len) else { align_rt_alloc_size_fail() };
+    part.fill(mem::MaybeUninit::new(T::default()));
+    // SAFETY: each entry of it was just written.
+    unsafe { part.assume_init_mut() }
+}
+
+/// The place of a hash in a table whose length is a power of two.
+fn header_slot(hash: u64, table: &[u16]) -> usize {
+    usize::try_from(hash & 0xffff).unwrap_or(0) & (table.len() - 1)
+}
+
+/// The descriptor of a physical column, if the target has one.
+#[inline(always)]
+fn selected_field(selected: &[u16], ordinal: usize) -> Option<usize> {
+    usize::from(*selected.get(ordinal)?).checked_sub(1)
 }
 
 fn source_identifier(bytes: &[u8]) -> bool {
@@ -365,74 +341,220 @@ fn validate_descriptors(fields: &[CsvField]) -> Result<(), i32> {
 }
 
 fn decoded_ascii(cell: Cell, src: &[u8]) -> Option<&[u8]> {
-    (!cell.escaped).then(|| &src[cell.start..cell.end])
+    (cell.doubled == 0).then(|| &src[cell.start..cell.end])
 }
 
-fn decimal_shape(bytes: &[u8], float: bool) -> bool {
-    if bytes.is_empty() { return false; }
-    let mut p = usize::from(bytes[0] == b'-');
-    let int_start = p;
-    while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
-    if p == int_start { return false; }
-    if float && p < bytes.len() && bytes[p] == b'.' {
-        p += 1;
-        let frac = p;
-        while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
-        if p == frac { return false; }
+/// `-?[0-9]+(.[0-9]+)?([eE][+-]?[0-9]+)?`. Every such text has a value: conversion rounds overflow to
+/// infinity.
+fn float_shape(bytes: &[u8]) -> bool {
+    // Consume a nonempty run of digits.
+    fn digits(bytes: &[u8]) -> Option<&[u8]> {
+        let end = bytes.iter().position(|byte| !byte.is_ascii_digit()).unwrap_or(bytes.len());
+        (end > 0).then(|| &bytes[end..])
     }
-    if float && p < bytes.len() && matches!(bytes[p], b'e' | b'E') {
-        p += 1;
-        if p < bytes.len() && matches!(bytes[p], b'+' | b'-') { p += 1; }
-        let exp = p;
-        while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
-        if p == exp { return false; }
-    }
-    p == bytes.len()
-}
-
-fn parse_integer(bytes: &[u8], signed: bool, width: usize) -> Option<u64> {
-    if !decimal_shape(bytes, false) { return None; }
-    let negative = bytes[0] == b'-';
-    if negative && !signed { return None; }
-    let start = usize::from(bytes[0] == b'-');
-    let mut magnitude = 0u128;
-    for &b in &bytes[start..] {
-        magnitude = magnitude.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
-    }
-    let bits = width * 8;
-    if signed {
-        let max = (1u128 << (bits - 1)) - 1;
-        if negative {
-            if magnitude > max + 1 { return None; }
-            let value = (0u128.wrapping_sub(magnitude)) & ((1u128 << bits) - 1);
-            u64::try_from(value).ok()
-        } else {
-            (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
+    let shape = || {
+        let mut rest = digits(bytes.strip_prefix(b"-").unwrap_or(bytes))?;
+        if let Some(fraction) = rest.strip_prefix(b".") {
+            rest = digits(fraction)?;
         }
-    } else {
-        let max = (1u128 << bits) - 1;
-        (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
+        if let [b'e' | b'E', exponent @ ..] = rest {
+            rest = digits(match exponent { [b'+' | b'-', digits @ ..] => digits, _ => exponent })?;
+        }
+        Some(rest.is_empty())
+    };
+    shape() == Some(true)
+}
+
+/// The value of a nonempty run of ASCII digits, or `None` for another byte or a value above `u64`.
+/// Lengths vary from cell to cell, so a short group is widened instead of read by digit.
+fn parse_digits(mut digits: &[u8]) -> Option<u64> {
+    const SCALES: [u64; 8] = [1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+    if digits.is_empty() { return None; }
+    if digits.len() > 19 {
+        let first = digits.iter().position(|&byte| byte != b'0').unwrap_or(digits.len());
+        digits = &digits[first..];
+    }
+    // Every 19-digit magnitude fits u64. Only a twentieth digit can overflow.
+    let (digits, last) = match digits.split_at_checked(19) {
+        Some((digits, &[last])) if last.is_ascii_digit() => (digits, Some(last)),
+        Some((_, [_, ..])) => return None,
+        _ => (digits, None),
+    };
+    let mut value = 0u64;
+    let (groups, tail) = digits.as_chunks::<8>();
+    for &group in groups {
+        value = value * 100_000_000 + eight_decimal_digits(group)?;
+    }
+    if !tail.is_empty() {
+        let word = match (tail.first_chunk::<4>(), tail.last_chunk::<4>()) {
+            // Both halves hold the same bytes where they overlap.
+            (Some(first), Some(last)) => {
+                u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (8 * (tail.len() - 4))
+            }
+            _ => tail.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte)),
+        };
+        let missing = 8 * (8 - tail.len());
+        let group = word << missing | 0x3030_3030_3030_3030 >> (64 - missing);
+        value = value * SCALES[tail.len()] + eight_decimal_digits(group.to_le_bytes())?;
+    }
+    match last {
+        Some(last) => value.checked_mul(10)?.checked_add(u64::from(last - b'0')),
+        None => Some(value),
     }
 }
 
+/// The bits of an integer in the low `width` bytes.
+fn parse_integer(bytes: &[u8], signed: bool, width: usize) -> Option<u64> {
+    let digits = bytes.strip_prefix(b"-").filter(|_| signed);
+    let magnitude = parse_digits(digits.unwrap_or(bytes))?;
+    let mask = u64::MAX >> (64 - width * 8);
+    let limit = match (signed, digits) {
+        (false, _) => mask,
+        (true, None) => mask >> 1,
+        (true, Some(_)) => (mask >> 1) + 1,
+    };
+    let value = if digits.is_some() { magnitude.wrapping_neg() } else { magnitude };
+    (magnitude <= limit).then_some(value & mask)
+}
+
+/// The parts of a tag which [`field_shape`] has checked.
+#[inline(always)]
+fn known_shape(tag: i32) -> (u32, bool, usize) {
+    let [width, kind, signed, _] = tag.to_le_bytes();
+    (u32::from(kind), signed != 0, usize::from(width))
+}
+
+/// Whether a cell without quotes ends at `at`, or an error follows it.
+#[inline(always)]
+fn ends_cell(src: &[u8], at: usize) -> bool {
+    matches!(src.get(at), None | Some(b',' | b'\r' | b'\n'))
+}
+
+/// The boolean which starts at `start` and the place after it. No branch is taken on the value,
+/// which has no pattern.
+#[inline(always)]
+fn boolean(src: &[u8], start: usize) -> Option<(bool, usize)> {
+    let word = u64::from_le_bytes(*src.get(start..)?.first_chunk()?);
+    let yes = word & 0xffff_ffff == u64::from(u32::from_le_bytes(*b"true"));
+    let no = word & 0xff_ffff_ffff == u64::from_le_bytes(*b"false\0\0\0");
+    (yes | no).then_some((yes, start + 5 - usize::from(yes)))
+}
+
+/// The end of a cell whose number ends at `end`. `None` where the cell goes on.
+#[inline(always)]
+fn after_number<const QUOTED: bool>(src: &[u8], end: usize) -> Option<usize> {
+    if QUOTED && src.get(end) != Some(&b'"') {
+        return None;
+    }
+    let end = end + usize::from(QUOTED);
+    ends_cell(src, end).then_some(end)
+}
+
+/// The end of the cell which starts at `start` and is a number or a boolean. `None` where the text
+/// has to be looked at as a cell: it may be such a value or none.
+#[inline(always)]
+fn number_end(src: &[u8], start: usize, shape: (u32, bool, usize)) -> Option<usize> {
+    // Out of line, so that the place of a number without quotes does not wait for its first byte.
+    #[inline(never)]
+    fn quoted(src: &[u8], start: usize, shape: (u32, bool, usize)) -> Option<usize> {
+        (src.get(start) == Some(&b'"')).then(|| number_end_at::<true>(src, start + 1, shape))?
+    }
+    number_end_at::<false>(src, start, shape).or_else(|| quoted(src, start, shape))
+}
+
+#[inline(always)]
+fn number_end_at<const QUOTED: bool>(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize)) -> Option<usize> {
+    let end = match kind {
+        KIND_INT if signed || src.get(start) != Some(&b'-') => {
+            // Fewer digits than the largest value of the width has are always in its range.
+            let end = match width {
+                1 => json_number::byte_end(src, start, if signed { 127 } else { 255 }),
+                2 => json_number::digits_end(src, start, 4),
+                4 => json_number::digits_end(src, start, 9),
+                _ => json_number::digits_end(src, start, 18),
+            };
+            match end {
+                Some(end) => end,
+                None if !QUOTED && src.get(start) == Some(&b'"') => return None,
+                None => json_number::integer(src, start, width, signed)?.1,
+            }
+        }
+        KIND_FLOAT => json_number::float_end(src, start)?,
+        KIND_BOOL => boolean(src, start)?.1,
+        _ => return None,
+    };
+    after_number::<QUOTED>(src, end)
+}
+
+/// Read the number or the boolean which is the cell at `start` into `dst` and give the end of the
+/// cell. `None` as for [`number_end`].
+///
+/// # Safety
+/// `dst` has room for a value of the shape.
+#[inline(always)]
+unsafe fn read_number(src: &[u8], start: usize, shape: (u32, bool, usize), dst: *mut u8) -> Option<usize> {
+    #[inline(never)]
+    unsafe fn quoted(src: &[u8], start: usize, shape: (u32, bool, usize), dst: *mut u8) -> Option<usize> {
+        (src.get(start) == Some(&b'"')).then(|| unsafe { read_number_at::<true>(src, start + 1, shape, dst) })?
+    }
+    unsafe { read_number_at::<false>(src, start, shape, dst).or_else(|| quoted(src, start, shape, dst)) }
+}
+
+/// # Safety
+/// As for [`read_number`].
+#[inline(always)]
+unsafe fn read_number_at<const QUOTED: bool>(src: &[u8], start: usize, (kind, signed, width): (u32, bool, usize), dst: *mut u8) -> Option<usize> {
+    let end = match (kind, width) {
+        (KIND_INT, _) if signed || src.get(start) != Some(&b'-') => {
+            let (value, end) = json_number::integer(src, start, width, signed)?;
+            // The low bytes of the value, in the order of the target.
+            let [a, b, c, d, ..] = value.to_le_bytes();
+            unsafe {
+                match width {
+                    1 => *dst = a,
+                    2 => ptr::write_unaligned(dst.cast(), u16::from_le_bytes([a, b])),
+                    4 => ptr::write_unaligned(dst.cast(), u32::from_le_bytes([a, b, c, d])),
+                    _ => ptr::write_unaligned(dst.cast(), value),
+                }
+            }
+            end
+        }
+        (KIND_FLOAT, 4) => {
+            let (value, end) = json_number::read::<f32>(src, start)?;
+            unsafe { ptr::write_unaligned(dst.cast(), value) };
+            end
+        }
+        (KIND_FLOAT, 8) => {
+            let (value, end) = json_number::read::<f64>(src, start)?;
+            unsafe { ptr::write_unaligned(dst.cast(), value) };
+            end
+        }
+        (KIND_BOOL, _) => {
+            let (value, end) = boolean(src, start)?;
+            unsafe { *dst = u8::from(value) };
+            end
+        }
+        _ => return None,
+    };
+    after_number::<QUOTED>(src, end)
+}
+
+/// Whether a cell holds a value of a field which is no text.
 fn validate_cell(cell: Cell, src: &[u8], field: &CsvField) -> bool {
-    #[cfg(test)]
-    probe_update(|probe| probe.conversions += 1);
     let Some((kind, signed, width)) = field_shape(field.tag) else { return false };
     let Some(bytes) = decoded_ascii(cell, src) else {
-        return kind == KIND_STR || (kind == KIND_CHAR && cell.decoded_len(src) == Some(1));
+        return kind == KIND_CHAR && cell.decoded_len() == 1;
     };
     match kind {
         KIND_INT => parse_integer(bytes, signed, width).is_some(),
         KIND_BOOL => matches!(bytes, b"true" | b"false"),
-        KIND_FLOAT => decimal_shape(bytes, true) && str::from_utf8(bytes).ok().and_then(|s| match width { 4 => s.parse::<f32>().ok().map(|_| ()), 8 => s.parse::<f64>().ok().map(|_| ()), _ => None }).is_some(),
-        KIND_STR => true,
+        KIND_FLOAT => float_shape(bytes),
         KIND_CHAR => str::from_utf8(bytes).ok().and_then(|s| { let mut chars = s.chars(); let one = chars.next()?; chars.next().is_none().then_some(one) }).is_some(),
         _ => false,
     }
 }
 
-unsafe fn write_cell(cell: Cell, src: &[u8], field: &CsvField, dst: *mut u8, text: &mut *mut u8) -> Option<()> {
+unsafe fn write_cell(cell: Cell, src: &[u8], field: &CsvField, dst: *mut u8, text: &mut (*mut u8, *mut u8)) -> Option<()> {
     let (kind, signed, width) = field_shape(field.tag)?;
     match kind {
         KIND_INT => {
@@ -447,28 +569,27 @@ unsafe fn write_cell(cell: Cell, src: &[u8], field: &CsvField, dst: *mut u8, tex
         }
         KIND_BOOL => unsafe { *dst = u8::from(decoded_ascii(cell, src)? == b"true") },
         KIND_FLOAT => {
-            let s = str::from_utf8(decoded_ascii(cell, src)?).ok()?;
+            let bytes = decoded_ascii(cell, src)?;
             match width {
-                4 => unsafe { ptr::write_unaligned(dst.cast::<f32>(), s.parse().ok()?) },
-                8 => unsafe { ptr::write_unaligned(dst.cast::<f64>(), s.parse().ok()?) },
+                4 => unsafe { ptr::write_unaligned(dst.cast::<f32>(), json_number::rounded(bytes)) },
+                8 => unsafe { ptr::write_unaligned(dst.cast::<f64>(), json_number::rounded(bytes)) },
                 _ => return None,
             }
         }
         KIND_STR => {
-            let len = cell.decoded_len(src)?;
-            let data = if cell.escaped {
-                let p = *text;
-                if unsafe { cell.copy_decoded(src, p) }? != len { return None; }
-                *text = unsafe { p.add(len) };
-                p.cast_const()
+            let len = cell.decoded_len();
+            let data = if cell.doubled > 0 {
+                let start = text.0;
+                text.0 = unsafe { cell.copy_decoded(src, start, text.1) };
+                start.cast_const()
             } else {
                 unsafe { src.as_ptr().add(cell.start) }
             };
             unsafe { ptr::write_unaligned(dst.cast::<AlignStr>(), AlignStr { ptr: data, len: i64::try_from(len).ok()? }) };
         }
         KIND_CHAR => {
-            let value = if cell.escaped {
-                if cell.decoded_len(src)? != 1 { return None; }
+            let value = if cell.doubled > 0 {
+                if cell.decoded_len() != 1 { return None; }
                 u32::from(b'"')
             } else {
                 let s = str::from_utf8(&src[cell.start..cell.end]).ok()?;
@@ -506,6 +627,96 @@ unsafe fn checked_slice<'a, T>(raw: *const T, count: i64) -> Result<&'a [T], i32
     Ok(unsafe { slice::from_raw_parts(raw, n) })
 }
 
+/// Which field each cell of a record is for.
+struct Source<'a> {
+    fields: &'a [CsvField],
+    /// The number of the field plus one for each column of a source with a header.
+    selected: Option<&'a [u16]>,
+    columns: usize,
+}
+
+impl<'a> Source<'a> {
+    /// The field of a cell and its number, or `None` for a column which is not selected.
+    #[inline(always)]
+    fn field(&self, ordinal: usize) -> Result<Option<(usize, &'a CsvField)>, i32> {
+        let index = match self.selected {
+            Some(selected) => match selected_field(selected, ordinal) { Some(index) => index, None => return Ok(None) },
+            None => ordinal,
+        };
+        Ok(Some((index, self.fields.get(index).ok_or(STATUS_INVALID)?)))
+    }
+}
+
+/// The number of rows and the bytes of all texts with doubled quotes.
+#[inline(never)]
+fn count_rows(mut parser: Parser, source: &Source, max_rows: i64) -> Result<(usize, usize), i32> {
+    let src = parser.src;
+    let mut rows = 0usize;
+    let mut normalized = 0usize;
+    loop {
+        let columns = parser.record(|parser, ordinal, start| {
+            let Some((_, field)) = source.field(ordinal)? else { return Ok(parser.cell(start)?.1) };
+            let shape = known_shape(field.tag);
+            #[cfg(test)]
+            probe_update(|probe| probe.conversions += 1);
+            if shape.0 == KIND_STR {
+                let (cell, end) = parser.cell(start)?;
+                if cell.doubled > 0 {
+                    normalized = normalized.checked_add(cell.decoded_len()).ok_or(STATUS_LIMIT)?;
+                }
+                return Ok(end);
+            }
+            if let Some(end) = number_end(src, start, shape) {
+                return Ok(end);
+            }
+            let (cell, end) = parser.cell(start)?;
+            validate_cell(cell, src, field).then_some(end).ok_or(STATUS_INVALID)
+        })?;
+        let Some(columns) = columns else { return Ok((rows, normalized)) };
+        if columns != source.columns { return Err(STATUS_INVALID); }
+        if i64::try_from(rows).map_or(true, |n| n >= max_rows) { return Err(STATUS_LIMIT); }
+        rows = rows.checked_add(1).ok_or(STATUS_LIMIT)?;
+    }
+}
+
+/// Write the rows which [`count_rows`] has checked. `None` where a row is not as it was then.
+///
+/// # Safety
+/// `base` begins the columns of `column_layout` for `rows` rows, whose places are `offsets` for a
+/// source with a header. `text` begins the place for the texts with doubled quotes and ends it.
+#[inline(never)]
+unsafe fn fill_rows(mut parser: Parser, source: &Source, offsets: &[usize], rows: usize, base: *mut u8, mut text: (*mut u8, *mut u8)) -> Option<()> {
+    let src = parser.src;
+    for row in 0..rows {
+        // The columns of a source without a header come in order. The sums are those of
+        // `column_layout`.
+        let mut absent_off = 0usize;
+        let columns = parser.record(|parser, ordinal, start| {
+            let Some((index, field)) = source.field(ordinal)? else { return Ok(parser.cell(start)?.1) };
+            let shape = known_shape(field.tag);
+            let width = shape.2;
+            let col = if source.selected.is_some() {
+                *offsets.get(index).ok_or(STATUS_BAD_ABI)?
+            } else {
+                let current = soa_column_start(absent_off, width, ordinal == 0).ok_or(STATUS_BAD_ABI)?;
+                absent_off = current + rows * width;
+                current
+            };
+            let dst = unsafe { base.add(col + row * width) };
+            if let Some(end) = unsafe { read_number(src, start, shape, dst) } {
+                return Ok(end);
+            }
+            let (cell, end) = parser.cell(start)?;
+            unsafe { write_cell(cell, src, field, dst, &mut text) }.ok_or(STATUS_BAD_ABI)?;
+            Ok(end)
+        });
+        if columns != Ok(Some(source.columns)) {
+            return None;
+        }
+    }
+    (parser.pos == src.len() && text.0 == text.1).then_some(())
+}
+
 /// Typed RFC-4180 CSV direct-fill entry point. Validation and counting complete before the sole
 /// arena allocation; pass two only writes values already proven valid.
 ///
@@ -538,141 +749,103 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
     if input_len > 0 && input.is_null() { return STATUS_BAD_ABI; }
     if input.addr().checked_add(input_len).is_none() { return STATUS_BAD_ABI; }
     let src = if input_len == 0 { &[][..] } else { unsafe { slice::from_raw_parts(input, input_len) } };
-    if str::from_utf8(src).is_err() { return STATUS_BAD_ABI; }
+    if !validate_utf8(src) { return STATUS_BAD_ABI; }
 
-    let mut physical = [Cell::default(); HEADER_CAP];
-    let mut hashes = [0u64; HEADER_CAP];
-    let mut header_table = [0usize; HEADER_TABLE_CAP];
-    let mut selected = [usize::MAX; HEADER_CAP];
-    let mut parser = Parser::new(src, line_ending);
-    let mut header_count = 0usize;
+    // The tables are initialized for present columns only. Two of them hold a number plus one, which
+    // fits because it is at most `HEADER_CAP`; zero is a free entry.
+    let mut physical = [const { mem::MaybeUninit::<Cell>::uninit() }; HEADER_CAP];
+    let mut hashes = [const { mem::MaybeUninit::<u64>::uninit() }; HEADER_CAP];
+    let mut header_table = [const { mem::MaybeUninit::<u16>::uninit() }; HEADER_TABLE_CAP];
+    let mut selected = [const { mem::MaybeUninit::<u16>::uninit() }; HEADER_CAP];
+    let mut offsets = [const { mem::MaybeUninit::<usize>::uninit() }; HEADER_CAP];
+    let mut source = Source { fields, selected: None, columns: fields.len() };
+    let mut parser = Parser::new(src, line_ending == EOL_CRLF);
     if header == HEADER_PRESENT {
-        header_count = match parser.record(Some((HEADER_CAP, STATUS_LIMIT)), |ordinal, cell| {
-            physical[ordinal] = cell;
-            Ok(())
+        let header_count = match parser.record(|parser, ordinal, start| {
+            let slot = physical.get_mut(ordinal).ok_or(STATUS_LIMIT)?;
+            let (cell, end) = parser.cell(start)?;
+            slot.write(cell);
+            Ok(end)
         }) {
             Ok(Some(n)) => n,
             Ok(None) => return STATUS_INVALID,
             Err(e) => return e,
         };
+        // SAFETY: a successful record visits the ordinals below its column count in order.
+        let physical = unsafe { physical[..header_count].assume_init_ref() };
+        // At most half of it is used, so each search ends at a free entry.
+        let header_table = zeroed(&mut header_table, (2 * header_count).next_power_of_two());
         for i in 0..header_count {
-            if physical[i].decoded_len(src) == Some(0) { return STATUS_INVALID; }
-            hashes[i] = match physical[i].hash(src) { Some(h) => h, None => return STATUS_INVALID };
-            let mut slot = header_slot(hashes[i]);
+            if physical[i].decoded_len() == 0 { return STATUS_INVALID; }
+            let hash = match physical[i].hash(src) { Some(h) => h, None => return STATUS_INVALID };
+            hashes[i].write(hash);
+            let mut slot = header_slot(hash, header_table);
             loop {
-                let stored = header_table[slot];
-                if stored == 0 {
-                    header_table[slot] = i + 1;
+                let Some(prior) = usize::from(header_table[slot]).checked_sub(1) else {
+                    header_table[slot] = u16::try_from(i + 1).unwrap_or_else(|_| align_rt_alloc_size_fail());
                     break;
-                }
-                let prior = stored - 1;
-                if hashes[i] == hashes[prior] {
+                };
+                // SAFETY: the table holds only ordinals whose hash was written before.
+                if hash == unsafe { hashes[prior].assume_init() } {
                     #[cfg(test)]
                     probe_update(|probe| probe.header_comparisons += 1);
                     if physical[i].equals_cell(src, physical[prior]) {
                         return STATUS_INVALID;
                     }
                 }
-                slot = (slot + 1) & (HEADER_TABLE_CAP - 1);
+                slot = (slot + 1) & (header_table.len() - 1);
             }
         }
         if fields.len() > HEADER_CAP { return STATUS_INVALID; }
+        let selected = zeroed(&mut selected, header_count);
         for (field_index, field) in fields.iter().enumerate() {
             let name = match descriptor_name(field) { Ok(v) => v, Err(e) => return e };
-            let mut slot = header_slot(field.name_hash);
+            let mut slot = header_slot(field.name_hash, header_table);
             let found = loop {
-                let stored = header_table[slot];
-                if stored == 0 {
+                let Some(candidate) = usize::from(header_table[slot]).checked_sub(1) else {
                     break None;
-                }
-                let candidate = stored - 1;
-                if hashes[candidate] == field.name_hash {
+                };
+                // SAFETY: the table holds only ordinals whose hash was written before.
+                if unsafe { hashes[candidate].assume_init() } == field.name_hash {
                     #[cfg(test)]
                     probe_update(|probe| probe.header_comparisons += 1);
                     if physical[candidate].equals(src, name) {
                         break Some(candidate);
                     }
                 }
-                slot = (slot + 1) & (HEADER_TABLE_CAP - 1);
+                slot = (slot + 1) & (header_table.len() - 1);
             };
             let Some(found) = found else {
                 return STATUS_INVALID;
             };
-            selected[found] = field_index;
+            selected[found] = u16::try_from(field_index + 1).unwrap_or_else(|_| align_rt_alloc_size_fail());
         }
+        source = Source { fields, selected: Some(selected), columns: header_count };
     }
 
     let data_start = parser.pos;
-    let mut rows = 0usize;
-    let mut normalized = 0usize;
-    loop {
-        let record = parser.record(None, |ordinal, cell| {
-            if header == HEADER_ABSENT {
-                let Some(field) = fields.get(ordinal) else { return Err(STATUS_INVALID) };
-                if !validate_cell(cell, src, field) { return Err(STATUS_INVALID); }
-                if field_shape(field.tag).is_some_and(|(kind, _, _)| kind == KIND_STR) && cell.escaped {
-                    normalized = normalized.checked_add(cell.decoded_len(src).ok_or(STATUS_INVALID)?).ok_or(STATUS_LIMIT)?;
-                }
-            } else if let Some(&field_index) = selected.get(ordinal).filter(|index| **index != usize::MAX) {
-                let field = &fields[field_index];
-                if !validate_cell(cell, src, field) { return Err(STATUS_INVALID); }
-                if field_shape(field.tag).is_some_and(|(kind, _, _)| kind == KIND_STR) && cell.escaped {
-                    normalized = normalized.checked_add(cell.decoded_len(src).ok_or(STATUS_INVALID)?).ok_or(STATUS_LIMIT)?;
-                }
-            }
-            Ok(())
-        });
-        let columns = match record { Ok(Some(n)) => n, Ok(None) => break, Err(e) => return e };
-        let expected = if header == HEADER_PRESENT { header_count } else { fields.len() };
-        if columns != expected { return STATUS_INVALID; }
-        if i64::try_from(rows).map_or(true, |n| n >= max_rows) { return STATUS_LIMIT; }
-        rows = match rows.checked_add(1) { Some(n) => n, None => return STATUS_LIMIT };
-    }
+    let (rows, normalized) = match count_rows(parser, &source, max_rows) { Ok(counts) => counts, Err(e) => return e };
     let (columns_bytes, align) = match column_layout(fields, rows) { Some(v) => v, None => return STATUS_LIMIT };
     let total = match columns_bytes.checked_add(normalized) { Some(n) if n <= isize::MAX.unsigned_abs() => n, _ => return STATUS_LIMIT };
     if rows == 0 { return STATUS_OK; }
     #[cfg(test)]
     probe_update(|probe| probe.allocations += 1);
     let base = unsafe { (&mut *arena).alloc_zeroed(total, align) };
-    let mut text = unsafe { base.add(columns_bytes) };
-    let mut present_offsets = [0usize; HEADER_CAP];
+    let offsets = zeroed(&mut offsets, if header == HEADER_PRESENT { fields.len() } else { 0 });
     if header == HEADER_PRESENT {
         let mut off = 0usize;
         for (index, field) in fields.iter().enumerate() {
             let width = field_width(field.tag).unwrap_or_else(|| align_rt_alloc_size_fail());
             off = soa_column_start(off, width, index == 0).unwrap_or_else(|| align_rt_alloc_size_fail());
-            present_offsets[index] = off;
+            offsets[index] = off;
             off = off.checked_add(rows.checked_mul(width).unwrap_or_else(|| align_rt_alloc_size_fail()))
                 .unwrap_or_else(|| align_rt_alloc_size_fail());
         }
     }
 
-    let mut fill = Parser { src, pos: data_start, eol: line_ending };
-    for row in 0..rows {
-        let mut absent_off = 0usize;
-        let result = fill.record(None, |ordinal, cell| {
-            let field_index = if header == HEADER_ABSENT { ordinal } else {
-                match selected.get(ordinal).copied().filter(|index| *index != usize::MAX) { Some(i) => i, None => return Ok(()) }
-            };
-            let field = &fields[field_index];
-            let width = field_width(field.tag).ok_or(STATUS_BAD_ABI)?;
-            let col = if header == HEADER_PRESENT {
-                present_offsets[field_index]
-            } else {
-                absent_off = soa_column_start(absent_off, width, ordinal == 0).ok_or(STATUS_BAD_ABI)?;
-                let current = absent_off;
-                absent_off = absent_off.checked_add(rows.checked_mul(width).ok_or(STATUS_BAD_ABI)?).ok_or(STATUS_BAD_ABI)?;
-                current
-            };
-            let dst = unsafe { base.add(col + row * width) };
-            unsafe { write_cell(cell, src, field, dst, &mut text) }.ok_or(STATUS_BAD_ABI)
-        });
-        let expected = if header == HEADER_PRESENT { header_count } else { fields.len() };
-        if !matches!(result, Ok(Some(columns)) if columns == expected) {
-            align_rt_alloc_size_fail()
-        }
-    }
-    if fill.pos != src.len() || text != unsafe { base.add(total) } {
+    let fill = Parser { src, pos: data_start, crlf: line_ending == EOL_CRLF };
+    let text = unsafe { (base.add(columns_bytes), base.add(total)) };
+    if unsafe { fill_rows(fill, &source, offsets, rows, base, text) }.is_none() {
         align_rt_alloc_size_fail()
     }
     unsafe { ptr::write(out, AlignStr { ptr: base.cast_const(), len: rows as i64 }) };
@@ -719,10 +892,114 @@ mod tests {
     fn reset_probe() { PROBE.with(|probe| probe.set(Probe::default())) }
     fn probe() -> Probe { PROBE.with(std::cell::Cell::get) }
 
+    fn reference_shape(bytes: &[u8], float: bool) -> bool {
+        if bytes.is_empty() { return false; }
+        let mut p = usize::from(bytes[0] == b'-');
+        let int_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
+        if p == int_start { return false; }
+        if float && p < bytes.len() && bytes[p] == b'.' {
+            p += 1;
+            let frac = p;
+            while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
+            if p == frac { return false; }
+        }
+        if float && p < bytes.len() && matches!(bytes[p], b'e' | b'E') {
+            p += 1;
+            if p < bytes.len() && matches!(bytes[p], b'+' | b'-') { p += 1; }
+            let exp = p;
+            while p < bytes.len() && bytes[p].is_ascii_digit() { p += 1; }
+            if p == exp { return false; }
+        }
+        p == bytes.len()
+    }
+
+    fn reference_integer(bytes: &[u8], signed: bool, width: usize) -> Option<u64> {
+        if !reference_shape(bytes, false) { return None; }
+        let negative = bytes[0] == b'-';
+        if negative && !signed { return None; }
+        let start = usize::from(bytes[0] == b'-');
+        let mut magnitude = 0u128;
+        for &b in &bytes[start..] {
+            magnitude = magnitude.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+        }
+        let bits = width * 8;
+        if signed {
+            let max = (1u128 << (bits - 1)) - 1;
+            if negative {
+                if magnitude > max + 1 { return None; }
+                let value = (0u128.wrapping_sub(magnitude)) & ((1u128 << bits) - 1);
+                u64::try_from(value).ok()
+            } else {
+                (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
+            }
+        } else {
+            let max = (1u128 << bits) - 1;
+            (magnitude <= max).then(|| u64::try_from(magnitude).ok()).flatten()
+        }
+    }
+
+    #[test]
+    fn numeric_cells_match_the_scalar_grammar_and_ranges() {
+        fn check(text: &[u8]) {
+            for width in [1, 2, 4, 8] {
+                for signed in [false, true] {
+                    assert_eq!(parse_integer(text, signed, width), reference_integer(text, signed, width),
+                        "{:?} {signed} {width}", text.escape_ascii().to_string());
+                }
+            }
+            assert_eq!(float_shape(text), reference_shape(text, true), "{:?}", text.escape_ascii().to_string());
+            if float_shape(text) {
+                let text = str::from_utf8(text).unwrap();
+                assert_eq!(json_number::rounded::<f64>(text.as_bytes()).to_bits(), text.parse::<f64>().unwrap().to_bits(), "{text}");
+                assert_eq!(json_number::rounded::<f32>(text.as_bytes()).to_bits(), text.parse::<f32>().unwrap().to_bits(), "{text}");
+            }
+        }
+        const ALPHABET: [u8; 8] = *b"-+.eE07:";
+        for length in 0..=6 {
+            for mut code in 0..8usize.pow(length) {
+                let mut text = vec![0; usize::try_from(length).unwrap()];
+                for byte in &mut text {
+                    *byte = ALPHABET[code % 8];
+                    code /= 8;
+                }
+                check(&text);
+            }
+        }
+        for power in 0..=64 {
+            for offset in -2i128..=2 {
+                let value = (1i128 << power) + offset;
+                for zeros in ["", "0", "0000000", "0000000000000000000000"] {
+                    check(format!("{zeros}{value}").as_bytes());
+                    check(format!("-{zeros}{value}").as_bytes());
+                }
+            }
+        }
+        // One other byte at each place of each length, with neighbours of the digits and high bytes.
+        for length in 1..=22 {
+            for position in 0..length {
+                for byte in [b'/', b':', b' ', 0, 0x80, 0xb0, 0xff] {
+                    let mut text = vec![b'1'; length];
+                    text[position] = byte;
+                    check(&text);
+                }
+            }
+        }
+        for text in ["1e400", "-1e400", "007.50", "-0.0", "1e-400", "00000000000000000000001.5e3", "340282350000000000000000000000000000001"] {
+            check(text.as_bytes());
+        }
+    }
+
     #[test]
     fn quote_search_matches_scalar_offsets() {
         // Bytes other than a quote are all field data here, including separators and NUL.
         const ALPHABET: [u8; 4] = [b'"', b'a', b'\n', 0];
+        fn check(input: &[u8]) {
+            for at in 0..=input.len().min(9) {
+                let found = input[at..].iter().position(|&byte| byte == b'"');
+                assert_eq!(next_quote(input, at), found.map_or(input.len(), |index| at + index), "{at} {input:?}");
+            }
+        }
         for length in 0..=7 {
             for mut code in 0..4usize.pow(length) {
                 let mut input = vec![0; usize::try_from(length).unwrap()];
@@ -730,15 +1007,15 @@ mod tests {
                     *byte = ALPHABET[code % 4];
                     code /= 4;
                 }
-                assert_eq!(next_quote(&input), input.iter().position(|&byte| byte == b'"'), "{input:?}");
+                check(&input);
             }
         }
-        for length in [15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 65536] {
+        for length in [7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 143, 144, 145, 146, 255, 65536] {
             let mut input = vec![b'x'; length];
-            assert_eq!(next_quote(&input), None);
+            assert_eq!(next_quote(&input, 0), length);
             for offset in [0, 1, length / 2, length - 1] {
                 input[offset] = b'"';
-                assert_eq!(next_quote(&input), Some(offset));
+                assert_eq!(next_quote(&input, 0), offset);
                 input[offset] = b'x';
             }
         }
@@ -755,68 +1032,70 @@ mod tests {
                     *byte = ALPHABET[code % 6];
                     code /= 6;
                 }
-                assert_eq!(next_unquoted_boundary(&input), input.iter().position(special), "{input:?}");
+                for at in 0..=input.len() {
+                    let found = input[at..].iter().position(special);
+                    assert_eq!(next_unquoted_boundary(&input, at), found.map_or(input.len(), |index| at + index), "{at} {input:?}");
+                }
             }
         }
-        let offsets = [0, 1, 15, 16, 17, 255, 256, 271, 272, 273, 511, 512, 65535];
+        let offsets = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 143, 144, 145, 255, 256, 399, 400, 401, 511, 512, 65535];
         let mut input = vec![b'x'; 65536];
-        assert_eq!(next_unquoted_boundary(&input), None);
+        assert_eq!(next_unquoted_boundary(&input, 0), input.len());
         for &left in &offsets {
             for &first in &ALPHABET[..4] {
                 input[left] = first;
-                assert_eq!(next_unquoted_boundary(&input), Some(left));
+                assert_eq!(next_unquoted_boundary(&input, 0), left);
                 for &right in offsets.iter().filter(|&&right| right > left) {
                     for &second in &ALPHABET[..4] {
                         input[right] = second;
-                        assert_eq!(next_unquoted_boundary(&input), Some(left));
+                        assert_eq!(next_unquoted_boundary(&input, 0), left);
                     }
                     input[right] = b'x';
                 }
                 input[left] = b'x';
             }
         }
-        for length in [15, 16, 17, 255, 256, 271, 272, 273, 65536] {
-            assert_eq!(next_unquoted_boundary(&input[..length]), None);
+        for length in [7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 143, 144, 145, 399, 400, 401, 65536] {
+            assert_eq!(next_unquoted_boundary(&input[..length], 0), length);
         }
+    }
+
+    /// What a cell visitor has seen of one record: number, start, end and doubled quotes.
+    type Cells = Vec<(usize, usize, usize, usize)>;
+
+    fn record_cells(parser: &mut Parser) -> (Result<Option<usize>, i32>, Cells) {
+        let mut cells = Vec::new();
+        let status = parser.record(|parser, ordinal, start| {
+            let (cell, end) = parser.cell(start)?;
+            cells.push((ordinal, cell.start, cell.end, cell.doubled));
+            Ok(end)
+        });
+        (status, cells)
     }
 
     #[test]
     fn unquoted_record_spans_and_refusals_cross_search_boundaries() {
         for length in [1, 15, 16, 17, 255, 256, 271, 272, 273, 65536] {
-            for eol in [EOL_LF, EOL_CRLF] {
-                let ending = if eol == EOL_LF { b"\n".as_slice() } else { b"\r\n".as_slice() };
+            for crlf in [false, true] {
+                let ending = if crlf { b"\r\n".as_slice() } else { b"\n".as_slice() };
                 for suffix in [b"".as_slice(), b",", b",tail", ending] {
                     let mut input = vec![b'x'; length];
                     input[length / 2] = 0;
                     input.extend_from_slice(suffix);
-                    let mut parser = Parser::new(&input, eol);
-                    let mut cells = Vec::new();
-                    let status = parser.record(None, |ordinal, cell| {
-                        cells.push((ordinal, cell.start, cell.end, cell.escaped));
-                        Ok(())
-                    });
-                    let mut expected = vec![(0, 0, length, false)];
-                    if suffix.starts_with(b",") { expected.push((1, length + 1, input.len(), false)); }
-                    assert_eq!(status, Ok(Some(expected.len())));
-                    assert_eq!(cells, expected);
+                    let mut parser = Parser::new(&input, crlf);
+                    let mut expected = vec![(0, 0, length, 0)];
+                    if suffix.starts_with(b",") { expected.push((1, length + 1, input.len(), 0)); }
+                    assert_eq!(record_cells(&mut parser), (Ok(Some(expected.len())), expected));
                     assert_eq!(parser.pos, input.len());
-                    assert_eq!(parser.record(None, |_, _| panic!("no phantom final record")), Ok(None));
+                    assert_eq!(record_cells(&mut parser), (Ok(None), vec![]), "no phantom final record");
                 }
-                let wrong_ending = if eol == EOL_LF { b"\r\n".as_slice() } else { b"\n".as_slice() };
-                for suffix in [b"\"tail\n".as_slice(), b"\r", b"\rx", wrong_ending] {
+                let wrong_ending = if crlf { b"\n".as_slice() } else { b"\r\n".as_slice() };
+                for (suffix, visited) in [(b"\"tail\n".as_slice(), false), (b"\r", true), (b"\rx", true), (wrong_ending, true)] {
                     let mut input = vec![b'x'; length];
                     input.extend_from_slice(suffix);
-                    let mut parser = Parser::new(&input, eol);
-                    assert_eq!(parser.record(None, |_, _| panic!("invalid field must not be visited")), Err(STATUS_INVALID));
-                    assert_eq!(parser.pos, length);
-                    let mut limited = Parser::new(&input, eol);
-                    assert_eq!(limited.record(Some((0, STATUS_LIMIT)), |_, _| panic!("limit precedes discovery")), Err(STATUS_LIMIT));
-                    assert_eq!(limited.pos, 0);
+                    let cells = if visited { vec![(0, 0, length, 0)] } else { vec![] };
+                    assert_eq!(record_cells(&mut Parser::new(&input, crlf)), (Err(STATUS_INVALID), cells));
                 }
-                let input = vec![b'x'; length];
-                let mut malformed = Parser::new(&input, -1);
-                assert_eq!(malformed.record(None, |_, _| panic!("bad mode precedes discovery")), Err(STATUS_INVALID));
-                assert_eq!(malformed.pos, 0);
             }
         }
     }
@@ -824,86 +1103,269 @@ mod tests {
     #[test]
     fn quoted_record_spans_and_refusals_cross_search_boundaries() {
         for length in [0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 65536] {
-            for eol in [EOL_LF, EOL_CRLF] {
-                let ending = if eol == EOL_LF { b"\n".as_slice() } else { b"\r\n".as_slice() };
-                for escaped in [false, true] {
+            for crlf in [false, true] {
+                let ending = if crlf { b"\r\n".as_slice() } else { b"\n".as_slice() };
+                for doubled in 0..3 {
                     let mut input = vec![b'"'];
                     input.extend(std::iter::repeat_n(b'x', length));
-                    if escaped { input.extend_from_slice(b"\"\"\r\n,\0"); }
+                    for _ in 0..doubled { input.extend_from_slice(b"\"\"\r\n,\0"); }
                     let end = input.len();
                     input.extend_from_slice(b"\",tail");
                     input.extend_from_slice(ending);
-                    let mut parser = Parser::new(&input, eol);
-                    let mut cells = Vec::new();
-                    let status = parser.record(None, |ordinal, cell| {
-                        cells.push((ordinal, cell.start, cell.end, cell.escaped));
-                        Ok(())
-                    });
-                    assert_eq!(status, Ok(Some(2)), "length={length}, escaped={escaped}, eol={eol}");
-                    assert_eq!(cells, [(0, 1, end, escaped), (1, end + 2, end + 6, false)]);
+                    let mut parser = Parser::new(&input, crlf);
+                    let expected = vec![(0, 1, end, doubled), (1, end + 2, end + 6, 0)];
+                    assert_eq!(record_cells(&mut parser), (Ok(Some(2)), expected), "length={length}, crlf={crlf}");
                     assert_eq!(parser.pos, input.len());
-                    assert_eq!(parser.record(None, |_, _| panic!("no record after final EOL")), Ok(None));
+                    assert_eq!(record_cells(&mut parser), (Ok(None), vec![]), "no record after final EOL");
 
-                    for suffix in [b"".as_slice(), b"\"\"", b"\"x"] {
+                    for (suffix, visited) in [(b"".as_slice(), false), (b"\"\"", false), (b"\"x", true)] {
                         let mut invalid = input[..end].to_vec();
                         invalid.extend_from_slice(suffix);
-                        let mut parser = Parser::new(&invalid, eol);
-                        let mut visited = Vec::new();
-                        let status = parser.record(None, |ordinal, cell| {
-                            visited.push((ordinal, cell.start, cell.end, cell.escaped));
-                            Ok(())
-                        });
-                        assert_eq!(status, Err(STATUS_INVALID));
-                        if suffix == b"\"x" {
-                            assert_eq!(visited, [(0, 1, end, escaped)]);
-                            assert_eq!(parser.pos, end + 1);
-                        } else {
-                            assert!(visited.is_empty());
-                            assert_eq!(parser.pos, invalid.len());
-                        }
+                        let cells = if visited { vec![(0, 1, end, doubled)] } else { vec![] };
+                        assert_eq!(record_cells(&mut Parser::new(&invalid, crlf)), (Err(STATUS_INVALID), cells));
                     }
                 }
             }
         }
     }
 
+    /// What is read in place is what the scalar grammar gives, whatever ends the cell and wherever
+    /// the text ends. Common spellings are read in place.
+    #[test]
+    fn cells_read_in_place_match_the_scalar_grammar() {
+        let shapes = [1, 2, 4, 8].into_iter().flat_map(|width| [(KIND_INT, false, width), (KIND_INT, true, width)]);
+        let shapes: Vec<_> = shapes.chain([(KIND_FLOAT, false, 4), (KIND_FLOAT, false, 8), (KIND_BOOL, false, 1)]).collect();
+        let check = |text: &[u8]| {
+            let mut read = 0;
+            for (index, behind) in [b",12345678901234567890".as_slice(), b"\n1234567890.1234567890", b"\r\n-5,\"x\"          ", b",", b"", b"x,111111111111111111111", b"\",111111111111111111111", b" ,111111111111111111111"].into_iter().enumerate() {
+                let mut src = b"1,".to_vec();
+                src.extend_from_slice(text);
+                src.extend_from_slice(behind);
+                let end = 2 + text.len();
+                for &(kind, signed, width) in &shapes {
+                    let want = match kind {
+                        KIND_INT => reference_integer(text, signed, width),
+                        KIND_BOOL => matches!(text, b"true" | b"false").then(|| u64::from(text == b"true")),
+                        _ if !reference_shape(text, true) => None,
+                        _ if width == 4 => str::from_utf8(text).ok().and_then(|text| text.parse::<f32>().ok()).map(|value| u64::from(value.to_bits())),
+                        _ => str::from_utf8(text).ok().and_then(|text| text.parse::<f64>().ok()).map(f64::to_bits),
+                    };
+                    let label = || format!("{:?} {kind} {signed} {width}", src.escape_ascii().to_string());
+                    // Only the first five end the cell.
+                    let ends = want.is_some() && index < 5;
+                    let found = number_end(&src, 2, (kind, signed, width));
+                    assert!(found.is_none_or(|found| ends && found == end), "{} {found:?}", label());
+                    let mut value = [0; 8];
+                    let written = unsafe { read_number(&src, 2, (kind, signed, width), value.as_mut_ptr()) };
+                    assert!(written.is_none_or(|found| ends && found == end), "{} {written:?}", label());
+                    if written.is_some() {
+                        assert_eq!(Some(u64::from_le_bytes(value)), want, "{}", label());
+                    }
+                    if index < 3 { read += usize::from(found.is_some()) + usize::from(written.is_some()); }
+                    // The same number in quotes, one of them, and an ending behind the quote.
+                    let mut src = b"1,\"".to_vec();
+                    src.extend_from_slice(text);
+                    for (quoted, end) in [(false, end + 1), (true, end + 2)] {
+                        if !quoted && behind.starts_with(b"\"") { continue; }
+                        src.truncate(3 + text.len());
+                        if quoted { src.push(b'"'); }
+                        src.extend_from_slice(behind);
+                        let label = || format!("{:?} {kind} {signed} {width}", src.escape_ascii().to_string());
+                        let found = number_end(&src, 2, (kind, signed, width));
+                        assert!(found.is_none_or(|found| quoted && ends && found == end), "{} {found:?}", label());
+                        let mut value = [0; 8];
+                        let written = unsafe { read_number(&src, 2, (kind, signed, width), value.as_mut_ptr()) };
+                        assert!(written.is_none_or(|found| quoted && ends && found == end), "{} {written:?}", label());
+                        if written.is_some() {
+                            assert_eq!(Some(u64::from_le_bytes(value)), want, "{}", label());
+                        }
+                        if index < 3 { read += usize::from(found.is_some()) + usize::from(written.is_some()); }
+                    }
+                }
+            }
+            read
+        };
+        const ALPHABET: [u8; 7] = *b"-.e05:/";
+        for length in 0..=5 {
+            for mut code in 0..7usize.pow(length) {
+                let mut text = vec![0; usize::try_from(length).unwrap()];
+                for byte in &mut text { *byte = ALPHABET[code % 7]; code /= 7; }
+                check(&text);
+            }
+        }
+        for power in 0..=64 {
+            for offset in -2i128..=2 {
+                for zeros in ["", "0", "00000000"] {
+                    check(format!("{zeros}{}", (1i128 << power) + offset).as_bytes());
+                    check(format!("-{zeros}{}", (1i128 << power) + offset).as_bytes());
+                }
+            }
+        }
+        // One other byte at each place, and a point there, for every length across three words.
+        for length in 1..=26 {
+            for position in 0..length {
+                for byte in *b"/:. -+e,\"\0\x80\xb0\xb9\xff" {
+                    for lead in ["", "-"] {
+                        let mut text = lead.as_bytes().to_vec();
+                        text.extend((0..length).map(|at| b'1' + at % 9));
+                        text[lead.len() + usize::from(position)] = byte;
+                        if !text.contains(&b',') && !text.contains(&b'"') { check(&text); }
+                    }
+                }
+            }
+        }
+        // Three endings, a look and a value each, without quotes and with them. A float of sixteen
+        // digits before the point has the value only.
+        for (text, shapes) in [("true", 1), ("false", 1), ("7", 10), ("-7", 6), ("200", 9), ("-31000", 5), ("123456789", 6), ("12345678901234567", 3), ("0.5", 2), ("-73.985428", 2), ("0.12345678901234567", 2), ("1234567.125", 2), ("123456789.25", 2), ("-12345678901234.5", 2)] {
+            assert_eq!(check(text.as_bytes()), 12 * shapes, "{text}");
+        }
+        for text in ["truf", "tru", "True", "falsf", "fals", "true ", "false0", "t", ""] {
+            assert_eq!(check(text.as_bytes()), 0, "{text}");
+        }
+    }
+
+    /// Tables of cells whose texts and values are known, quoted or not, with and without a header,
+    /// against the values the scalar readers give.
+    #[test]
+    fn tables_of_every_type_match_the_scalar_readers() {
+        const TAGS: [i32; 13] = [0x0001, 0x10001, 0x0002, 0x10002, 0x0004, 0x10004, 0x0008, 0x10008, 0x0204, 0x0208, 0x0101, 0x0404, 0x0310];
+        const NAMES: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
+        const TEXTS: [&str; 26] = [
+            "0", "7", "42", "-3", "-0", "127", "200", "007", "-128", "65535", "-32768", "2147483647", "4294967295", "9223372036854775807",
+            "true", "false", "0.5", "-73.985428", "1.5e3", "0.12345678901234567", "x", "\"", "Smith, J", "say \"hi\" to \"all\"\r\n", "", "a text of more than sixteen bytes",
+        ];
+        fn value(tag: i32, text: &str) -> Option<Vec<u8>> {
+            let width = usize::try_from(tag & 0xff).ok()?;
+            Some(match (tag >> 8) & 0xff {
+                0 => reference_integer(text.as_bytes(), tag >> 16 != 0, width)?.to_le_bytes()[..width].to_vec(),
+                1 => vec![u8::from(match text { "true" => true, "false" => false, _ => return None })],
+                2 if !reference_shape(text.as_bytes(), true) => return None,
+                2 if width == 4 => text.parse::<f32>().ok()?.to_le_bytes().to_vec(),
+                2 => text.parse::<f64>().ok()?.to_le_bytes().to_vec(),
+                4 if text.chars().count() == 1 => u32::from(text.chars().next()?).to_le_bytes().to_vec(),
+                4 => return None,
+                _ => text.as_bytes().to_vec(),
+            })
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(below).unwrap()).unwrap()
+        };
+        let (mut accepted, mut refused) = (0, 0);
+        for round in 0..20_000 {
+            let columns = 1 + random(NAMES.len());
+            let tags: Vec<i32> = (0..columns).map(|_| TAGS[random(TAGS.len())]).collect();
+            let fields: Vec<CsvField> = NAMES.iter().zip(&tags).map(|(name, &tag)| field(name, tag)).collect();
+            let (present, crlf) = (random(2) == 0, random(2) == 0);
+            let ending = if crlf { "\r\n" } else { "\n" };
+            // The physical order of the fields, with columns of no field between them.
+            let mut order: Vec<Option<usize>> = (0..columns).map(Some).collect();
+            let mut input = String::new();
+            if present {
+                for at in (1..columns).rev() { order.swap(at, random(at + 1)); }
+                for _ in 0..random(3) { order.insert(random(order.len() + 1), None); }
+                let names = order.iter().enumerate().map(|(at, column)| match column {
+                    Some(column) => str::from_utf8(NAMES[*column]).unwrap().to_string(),
+                    None => format!("other{at}"),
+                });
+                input = names.collect::<Vec<_>>().join(",") + ending;
+            }
+            let rows = random(4);
+            let mut want = Some(vec![Vec::new(); columns]);
+            for row in 0..rows {
+                let mut cells: Vec<String> = order.iter().map(|&column| {
+                    // Mostly a text which fits the field.
+                    let mut text = TEXTS[random(TEXTS.len())];
+                    for _ in 0..60 {
+                        let Some(column) = column else { break };
+                        if value(tags[column], text).is_some() || (round % 8 == 0 && random(40) == 0) { break; }
+                        text = TEXTS[random(TEXTS.len())];
+                    }
+                    if let Some(column) = column {
+                        match (value(tags[column], text), &mut want) {
+                            (Some(bytes), Some(want)) => want[column].push(bytes),
+                            _ => want = None,
+                        }
+                    }
+                    if text.contains(['"', ',', '\n']) || random(4) == 0 { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.to_string() }
+                }).collect();
+                // One cell too few or too many.
+                if round % 8 == 1 && random(8) == 0 {
+                    want = None;
+                    if cells.len() > 1 && random(2) == 0 { cells.pop(); } else { cells.push(String::new()); }
+                }
+                input += &cells.join(",");
+                // An empty last record would be none.
+                if row + 1 < rows || random(2) == 0 || cells == [""] { input += ending; }
+            }
+            let header = if present { HEADER_PRESENT } else { HEADER_ABSENT };
+            let eol = if crlf { EOL_CRLF } else { EOL_LF };
+            let (status, out, _arena) = unsafe { decode(input.as_bytes(), &fields, header, eol, 10) };
+            let Some(want) = want else {
+                assert_eq!((status, out.ptr), (STATUS_INVALID, ptr::null()), "{input:?} {tags:x?}");
+                refused += 1;
+                continue;
+            };
+            accepted += 1;
+            assert_eq!((status, out.len), (STATUS_OK, i64::try_from(rows).unwrap()), "{input:?} {tags:x?}");
+            let mut off = 0usize;
+            for (column, &tag) in tags.iter().enumerate() {
+                let width = usize::try_from(tag & 0xff).unwrap();
+                off = off.next_multiple_of(if column == 0 { 1 } else { width });
+                for (row, want) in want[column].iter().enumerate() {
+                    let cell = unsafe { out.ptr.add(off + row * width) };
+                    let got = if tag == 0x0310 {
+                        let text = unsafe { *cell.cast::<AlignStr>() };
+                        unsafe { slice::from_raw_parts(text.ptr, usize::try_from(text.len).unwrap()) }
+                    } else {
+                        unsafe { slice::from_raw_parts(cell, width) }
+                    };
+                    assert_eq!(got, want, "{input:?} {tags:x?} {column} {row}");
+                }
+                off += rows * width;
+            }
+        }
+        assert!(accepted > 10_000 && refused > 500, "{accepted} {refused}");
+    }
+
     #[test]
     fn normalized_cells_match_scalar_chunks_and_lengths() {
         fn check(raw: &[u8]) {
-            // Independent byte walk, including callbacks emitted before malformed suffixes.
-            let mut expected = Vec::new();
+            // Independent byte walk. The parser makes no cell of a text with a single quote.
+            let mut decoded = Vec::new();
             let mut p = 0;
-            let mut run = 0;
-            let mut valid = true;
             while p < raw.len() {
-                if raw[p] != b'"' { p += 1; continue; }
-                if raw.get(p + 1) != Some(&b'"') { valid = false; break; }
-                expected.push(raw[run..p].to_vec());
-                expected.push(vec![b'"']);
-                p += 2;
-                run = p;
+                decoded.push(raw[p]);
+                p += if raw[p] != b'"' { 1 } else if raw.get(p + 1) == Some(&b'"') { 2 } else { return };
             }
-            if valid { expected.push(raw[run..].to_vec()); }
             // Quotes outside the selected extent must never participate in discovery.
-            let mut src = vec![b'"', b'!'];
-            src.extend_from_slice(raw);
-            src.extend_from_slice(b"!\"");
-            let cell = Cell { start: 2, end: 2 + raw.len(), escaped: true };
-            let mut actual = Vec::new();
-            assert_eq!(cell.chunks(&src, |chunk| actual.push(chunk.to_vec())), valid.then_some(()));
-            assert_eq!(actual, expected, "raw={raw:?}");
-            let decoded: Vec<u8> = expected.concat();
-            assert_eq!(cell.decoded_len(&src), valid.then_some(decoded.len()));
-            if valid {
+            for (lead, tail) in [("\"!", "!\""), ("\"!", "\""), ("\"!", "\",\"\",\"\",\"\",\"\",\"\",")] {
+                let src = [lead.as_bytes(), raw, tail.as_bytes()].concat();
+                let cell = Cell { start: 2, end: 2 + raw.len(), doubled: raw.len() - decoded.len() };
+                let mut actual = Vec::new();
+                cell.chunks(&src, |chunk| actual.extend_from_slice(chunk));
+                assert_eq!(actual, decoded, "raw={raw:?}");
+                assert_eq!(cell.decoded_len(), decoded.len());
                 assert_eq!(cell.hash(&src), Some(wyhash(&decoded, 0)));
                 assert!(cell.equals(&src, &decoded));
                 let mut different = decoded.clone();
                 different.push(b'!');
                 assert!(!cell.equals(&src, &different));
-                let mut copied = vec![0xa5; decoded.len() + 2];
-                assert_eq!(unsafe { cell.copy_decoded(&src, copied.as_mut_ptr().add(1)) }, Some(decoded.len()));
-                assert_eq!(&copied[1..1 + decoded.len()], decoded);
-                assert_eq!((copied[0], copied[copied.len() - 1]), (0xa5, 0xa5));
+                different.remove(0);
+                assert!(different == decoded || !cell.equals(&src, &different));
+                assert!(cell.equals_cell(&src, cell));
+                // Without room behind the text, and with some.
+                for room in [0, 1, 15, 16, 40] {
+                    let mut copied = vec![0xa5; 1 + decoded.len() + room + 1];
+                    let begin = unsafe { copied.as_mut_ptr().add(1) };
+                    let end = unsafe { cell.copy_decoded(&src, begin, begin.add(decoded.len() + room)) };
+                    assert_eq!(end.addr() - begin.addr(), decoded.len());
+                    assert_eq!(&copied[1..=decoded.len()], decoded);
+                    assert_eq!((copied[0], copied[copied.len() - 1]), (0xa5, 0xa5));
+                }
             }
         }
         const ALPHABET: [u8; 4] = [b'"', b'x', b'\n', 0];
@@ -1151,6 +1613,68 @@ mod tests {
         for _ in 1..HEADER_CAP { at_cap.extend_from_slice(b",ignored"); }
         assert_eq!(unsafe { decode(&at_cap, &numeric, HEADER_PRESENT, EOL_LF, 1) }.0, STATUS_OK);
         assert_eq!(unsafe { decode(&header(HEADER_CAP + 1), &numeric, HEADER_PRESENT, EOL_LF, 0) }.0, STATUS_LIMIT);
+
+        // The limit of a header comes before what is wrong in the first cell above it. That of the
+        // rows comes after everything in the first row above it, and before the next one.
+        for tail in [&b",\"x"[..], &b",a\"b"[..]] {
+            let input = [header(HEADER_CAP), tail.to_vec()].concat();
+            assert_eq!(unsafe { decode(&input, &numeric, HEADER_PRESENT, EOL_LF, 0) }.0, STATUS_LIMIT);
+        }
+        let two = [field(b"x", 0x0008), field(b"y", 0x0008)];
+        for (input, fields, mode, expected) in [
+            (&b"x\n1\n2,3"[..], &numeric[..], HEADER_PRESENT, STATUS_INVALID),
+            (&b"x\n1\n2\n3,4"[..], &numeric[..], HEADER_PRESENT, STATUS_LIMIT),
+            (&b"1,2\n3"[..], &two[..], HEADER_ABSENT, STATUS_INVALID),
+            (&b"1,2\n3,4"[..], &two[..], HEADER_ABSENT, STATUS_LIMIT),
+            (&b"1\nx"[..], &numeric[..], HEADER_ABSENT, STATUS_INVALID),
+            (&b"1\n2\nx"[..], &numeric[..], HEADER_ABSENT, STATUS_LIMIT),
+        ] {
+            assert_eq!(unsafe { decode(input, fields, mode, EOL_LF, 1) }.0, expected, "{input:?}");
+        }
+
+        // Quoted names, a comma and a doubled quote in one of them.
+        let quoted = [field(b"note", 0x0310), field(b"symbol", 0x0310)];
+        let input = b"\"symbol\",\"a,\"\"b\"\"\",\"note\"\r\n\"A,B\",1,\"say \"\"hi\"\"\r\nnow\"";
+        let (status, out, _arena) = unsafe { decode(input, &quoted, HEADER_PRESENT, EOL_CRLF, 1) };
+        assert_eq!((status, out.len), (STATUS_OK, 1));
+        let texts = unsafe { slice::from_raw_parts(out.ptr.cast::<AlignStr>(), 2) };
+        let texts = texts.iter().map(|text| unsafe { slice::from_raw_parts(text.ptr, usize::try_from(text.len).unwrap()) });
+        assert!(texts.eq([&b"say \"hi\"\r\nnow"[..], &b"A,B"[..]]));
+        let input = b"\"no\"\"te\",symbol,\"no\"\"te\"\r\n1,2,3";
+        assert_eq!(unsafe { decode(input, &quoted[1..], HEADER_PRESENT, EOL_CRLF, 1) }.0, STATUS_INVALID);
+    }
+
+    /// The tables of a header have the size of its columns. Whatever that is, each name is found, a
+    /// second one is refused, and so is a field without a column.
+    #[test]
+    fn headers_of_every_size_find_their_fields() {
+        for count in (1..=70).chain([127, 128, 129, 1023, 1024]) {
+            let names: Vec<String> = (0..count).map(|index| format!("name_{index}")).collect();
+            let values: Vec<String> = (0..count).map(|index| (index * 7).to_string()).collect();
+            let run = |names: &[String], fields: &[CsvField]| {
+                let input = format!("{}\n{}\n{}", names.join(","), values.join(","), values.join(","));
+                unsafe { decode(input.as_bytes(), fields, HEADER_PRESENT, EOL_LF, 2) }
+            };
+            let all: Vec<CsvField> = names.iter().rev().map(|name| CsvField {
+                name_ptr: name.as_ptr(),
+                name_len: i64::try_from(name.len()).unwrap(),
+                name_hash: wyhash(name.as_bytes(), 0),
+                tag: 0x0004,
+                reserved: 0,
+            }).collect();
+            let (status, out, _arena) = run(&names, &all);
+            assert_eq!((status, out.len), (STATUS_OK, 2), "{count}");
+            let got = unsafe { slice::from_raw_parts(out.ptr.cast::<u32>(), 2 * count) };
+            assert!(got.iter().copied().eq((0..count).rev().flat_map(|index| [u32::try_from(index * 7).unwrap(); 2])), "{count}");
+            for (first, second) in [(0, count - 1), (count / 2, count - 1), (0, count / 3)] {
+                if first == second { continue; }
+                let mut twice = names.clone();
+                twice[second].clone_from(&names[first]);
+                assert_eq!(run(&twice, &all[count - 1 - first..count - first]).0, STATUS_INVALID, "{count} {first} {second}");
+                assert_eq!(run(&twice, &[field(b"other", 0x0004)]).0, STATUS_INVALID);
+            }
+            assert_eq!(run(&names, &[field(b"other", 0x0004)]).0, STATUS_INVALID, "{count}");
+        }
     }
 
     #[test]
@@ -1213,6 +1737,6 @@ mod tests {
         };
         assert_eq!(status, STATUS_INVALID);
         assert_eq!(probe().allocations, 0);
-        assert!(unsafe { (*arena.0).chunks.is_empty() });
+        assert_eq!(unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off) }, (0, 0));
     }
 }

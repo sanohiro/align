@@ -836,7 +836,7 @@ fn fault_sources() -> (String, String) {
     let root_source = fixture("apps/kv/pkg/kv.align");
     assert_eq!(
         (root_source.len(), source_fingerprint(root_source)),
-        (22_746, 0x74e773c2a60f0e68),
+        (24_857, 0xc8af_e409_0e17_7b59),
         "pkg.kv source changed; refresh the fault rewrite inventory",
     );
     let native = [
@@ -998,11 +998,11 @@ fn fault_sources() -> (String, String) {
   }
 }"#;
     let refill_start = declared_function_start(&root, "refill");
-    let next_byte_start = declared_function_start(&root, "next_byte");
-    let refill_end = next_byte_start
+    let unread_start = declared_function_start(&root, "unread_bytes");
+    let refill_end = unread_start
         .checked_sub(2)
-        .expect("refill precedes next_byte separator");
-    assert_eq!(&root[refill_end..next_byte_start], "\n\n");
+        .expect("refill precedes unread_bytes separator");
+    assert_eq!(&root[refill_end..unread_start], "\n\n");
     assert_eq!(
         &root[refill_start..refill_end],
         PRODUCTION_REFILL,
@@ -1010,11 +1010,11 @@ fn fault_sources() -> (String, String) {
     );
     root.replace_range(refill_start..refill_end, GUARDED_PRODUCTION_REFILL);
     let refill_start = declared_function_start(&root, "refill");
-    let next_byte_start = declared_function_start(&root, "next_byte");
-    let refill_end = next_byte_start
+    let unread_start = declared_function_start(&root, "unread_bytes");
+    let refill_end = unread_start
         .checked_sub(2)
-        .expect("guarded refill precedes next_byte separator");
-    assert_eq!(&root[refill_end..next_byte_start], "\n\n");
+        .expect("guarded refill precedes unread_bytes separator");
+    assert_eq!(&root[refill_end..unread_start], "\n\n");
     let refill = &root[refill_start..refill_end];
     assert_eq!(
         refill, GUARDED_PRODUCTION_REFILL,
@@ -1022,6 +1022,7 @@ fn fault_sources() -> (String, String) {
     );
     for forbidden in [
         "resource.view_from_raw(",
+        "unread_bytes(",
         "next_byte(",
         "required_byte(",
         "bulk_length(",
@@ -1061,7 +1062,7 @@ fn fault_sources() -> (String, String) {
     assert_eq!(
         root.matches(REFILL_PUBLICATION_BEFORE_TYPED_VIEW).count(),
         1,
-        "next_byte must construct its sole typed view only after successful refill publication",
+        "unread_bytes must construct its sole typed view only after successful refill publication",
     );
     root.push_str(ROOT_FAULT_HOOKS);
 
@@ -1896,7 +1897,7 @@ fn run_regular_case(name: str) -> i32 {
   }
   if name == "normal-drop" {
     configure(40)
-    if normal_cycle() && cycle_snapshot(3, 1, 1, 1) { return 0 }
+    if normal_cycle() && cycle_snapshot(1, 1, 1, 1) { return 0 }
     return 40
   }
   if name == "state-golden" {
@@ -1907,12 +1908,12 @@ fn run_regular_case(name: str) -> i32 {
   }
   if name == "server-reuse" {
     configure(41)
-    if server_cycle() && cycle_snapshot(6, 2, 2, 2) { return 0 }
+    if server_cycle() && cycle_snapshot(2, 2, 2, 2) { return 0 }
     return 41
   }
   if name == "decode-reuse" {
     configure(42)
-    if decode_cycle() && cycle_snapshot(6, 2, 2, 2) { return 0 }
+    if decode_cycle() && cycle_snapshot(2, 2, 2, 2) { return 0 }
     return 42
   }
   if name == "writer-retire" {
@@ -1922,12 +1923,12 @@ fn run_regular_case(name: str) -> i32 {
   }
   if name == "reader-retire" {
     configure(44)
-    if reader_terminal_cycle() && cycle_snapshot(3, 1, 1, 1) { return 0 }
+    if reader_terminal_cycle() && cycle_snapshot(1, 1, 1, 1) { return 0 }
     return 44
   }
   if name == "protocol-retire" {
     configure(45)
-    if protocol_terminal_cycle() && cycle_snapshot(3, 1, 1, 1) { return 0 }
+    if protocol_terminal_cycle() && cycle_snapshot(1, 1, 1, 1) { return 0 }
     return 45
   }
   if name == "writer-retire-invalid" {

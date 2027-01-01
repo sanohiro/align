@@ -2,7 +2,8 @@
 use super::{Block, Const, Function, Operand, Rvalue, Slot, Stmt, Term, ValueId};
 use crate::operand_inputs::OperandInputs;
 use crate::producer::ProducerError;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use align_hash::{HashMap, HashSet};
+use std::collections::{BTreeSet, VecDeque};
 
 fn borrowed_root(operand: &Operand) -> Option<Slot> {
     match operand {
@@ -60,11 +61,11 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
             function.name
         ))
     };
-    let mut outputs = HashSet::new();
-    let mut publications = HashSet::new();
+    let mut outputs = HashSet::default();
+    let mut publications = HashSet::default();
     let mut branches = Vec::new();
-    let mut success_blocks = HashMap::new();
-    let mut sources = HashMap::new();
+    let mut success_blocks = HashMap::default();
+    let mut sources = HashMap::default();
     let mut tracked = BTreeSet::new();
     for block in &function.blocks {
         for (position, stmt) in block.stmts.iter().enumerate() {
@@ -135,18 +136,18 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
     if outputs.is_empty() {
         return Ok(());
     }
-    let mut parameters = HashSet::new();
-    let mut used = HashSet::new();
+    let mut parameters = HashSet::default();
+    let mut used = HashSet::default();
     let mut private = |op: &Operand| match op {
         Operand::Value(id) if publications.contains(id) => used.insert(*id),
         // Native arguments enter tracked locals only via the prologue store below.
         Operand::Arg(i) => function.params.get(*i as usize).is_some_and(|s| !tracked.contains(s)),
         _ => borrowed_root(op).is_none_or(|slot| !outputs.contains(&slot)),
     };
-    let mut aliases = HashMap::<ValueId, Vec<ValueId>>::new();
-    let mut loads = HashMap::<ValueId, Slot>::new();
-    let mut transferred = HashSet::new();
-    let mut predecessors = HashMap::<_, BTreeSet<_>>::new();
+    let mut aliases = HashMap::<ValueId, Vec<ValueId>>::default();
+    let mut loads = HashMap::<ValueId, Slot>::default();
+    let mut transferred = HashSet::default();
+    let mut predecessors = HashMap::<_, BTreeSet<_>>::default();
     for block in &function.blocks {
         for next in crate::byte_ranges::successors(&block.term) {
             predecessors.entry(next).or_default().insert(block.id);
@@ -244,7 +245,7 @@ pub(super) fn validate(function: &Function) -> Result<(), ProducerError> {
     let mut entries = vec![None; function.blocks.len()];
     *entries.get_mut(function.entry as usize).ok_or_else(&fail)? = Some(entry);
     let mut pending = VecDeque::from([function.entry]);
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(id) = pending.pop_front() {
         let block = function
             .blocks

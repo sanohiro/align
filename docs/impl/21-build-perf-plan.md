@@ -3318,6 +3318,7 @@ IR shape, interface or ABI changes. K1/plan61 remain deferred.
 
 | Axis | Implementation and owner |
 | --- | --- |
+| Current form | [Plan 452](452-tables-shared-until-changed.md) replaced both helpers below by `Shared::join_from`. The law on hash capacity is retired: `extend` reserves by its own rule. That on equal values holds, and its owner is named there. |
 | Hash capacity | `EscapeState::reserve_join` admits only the union-size lower bound before insertion. `escape_join_reserves_union_lower_bound` covers empty, smaller, equal and larger inputs and pre-existing capacity while comparing complete contents; disabling reservation fails it. The state-join owner covers overlapping, disjoint and one-sided actual map keys. |
 | Equal and unequal values | `EscapeState::join_value` bypasses construction only for exact equality. `escape_join_skips_only_equal_construction` observes zero calls for equal values and one call for unequal changed/unchanged outcomes, retaining unchanged backing identity; disabling the guard fails it. |
 | Idempotence and facts | `escape_state_join_preserves_facts_changes_and_storage` invokes the original joins directly on projected, unknown, empty, descriptor, lifetime, release and must/may combinations, independently of the optimized helper. Existing explicit expected states cover every field, both operand orders, repeated inputs, one-sided/disjoint keys and all fields together. |
@@ -3470,6 +3471,10 @@ and hashes. Map copying, reference counts and repeated traversal remain;
 consumer acceptance and K1/plan61 remain deferred.
 
 ## Item 23: hash internal escape-map identities with the canonical hash
+
+Replaced by [plan 400](400-compiler-table-hash.md): every table of the compiler uses one
+hasher, whose owner is `table_hash_spreads_small_keys_and_separates_fields`. The private
+hasher of this item and its two `escape_fact_hash_*` tests are gone.
 
 The post-item22 bounded profile still reaches SipHash inside fact-map joins and
 rehashing. A shared-table candidate was rejected after its alternating pilot:

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+align_hash = { path = "../align_hash" }
 align_span = { path = "../align_span" }
 align_sema = { path = "../align_sema" }
 align_ast = { path = "../align_ast" }

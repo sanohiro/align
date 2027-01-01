@@ -975,11 +975,10 @@ layout, so a field-wise pipeline reads contiguous values from the selected colum
 view supports scalar/`str` field stores and whole-row replacement. Stored `str` descriptors retain
 their input lifetime; a shorter-lived view cannot be stored into longer-lived columns.
 Build one with `.to_soa()` (transpose an `array<Struct>`) or decode JSON into one
-(`s: soa<User> := json.decode(d)?` counts the rows, allocates the columns, and fills them directly
-without an AoS intermediate or transpose), both arena-allocated. `json.decode`'s field contract is strict and
+(`s: soa<User> := json.decode(d)?` fills the columns directly, without an AoS intermediate or
+transpose), both arena-allocated. `json.decode`'s field contract is strict and
 exactly-once (a missing or duplicated declared field is an `Err`; undeclared keys are skipped),
-enforced on both the strict fallback and the Mison speculative fast path (a duplicate at an unqueried
-position is re-checked against the declared set and rejected). A struct field may itself be a
+whatever the order of the keys in the rows before. A struct field may itself be a
 `Struct` — `decode` recurses into the nested object and `encode` renders it back (a nested record
 round-trips; the strict contract recurses; clean nested `str` fields stay zero-copy views into the input; selected escaped strings materialize in the enclosing arena).
 Every JSON string token, including ignored keys and values, follows the RFC 8259 escape grammar:
@@ -1287,10 +1286,10 @@ This replaces earlier mixed-view exclusions and JSON transport versions below.
 `Result<array<R>, Error>` for the same closed V4 graph used by record decoding and
 embedded arrays. Every reachable owner is individually allocated, including inside
 arenas; fully owned results allow input to expire after the call, while mixed
-results retain the text lifetimes above. Empty arrays allocate nothing. Full JSON
-array syntax precedes decoded allocation; schema failure frees completed rows and
-the partial row before `Error.Code(1)`. Element views remain bounded by the array
-owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
+results retain the text lifetimes above. Empty arrays allocate nothing. Rows are
+allocated as they are read; malformed text and schema failure alike free completed
+rows and the partial row before `Error.Code(1)`. Element views remain bounded by the
+array owner and any borrowed text. Plan188 owns root admission and cleanup; Plan193
 supersedes its mixed-view exclusion and graph version. SoA/scanner stay unchanged.
 
 **Owned string-array decoding (V005).** The inferred target of `json.decode(input)`
@@ -2599,8 +2598,8 @@ nullable/composite/bool/f64 key, outer join, parallelism, or spill. Exact contra
 `Argon2Policy { m_cost, t_cost, parallelism }`; `encode_hs256(claims_json, key)`;
 `verify_hs256(token, key, now_ns)`; `password_hash(password, policy)`;
 `password_verify(password, phc, maximum)`; and `session_token()`. Keys are at least 32 bytes.
-JWT claims are bounded strict RFC 8259 unique-key JSON objects. A package lexical precheck rejects
-raw C0 string bytes and leading-zero integers before the shipped parser. Verification authenticates the original compact
+JWT claims are bounded strict RFC 8259 unique-key JSON objects. `json.doc`
+rejects raw C0 string bytes and leading zeros. Verification authenticates the original compact
 input before JSON parsing, pins HS256, and checks optional integer-form `exp`/`nbf` seconds against
 the required nonnegative caller-supplied Unix nanoseconds. Password hashes use a fresh 16-byte salt,
 a fixed 32-byte Argon2id v19 tag, canonical PHC text, and caller-explicit work parameters/verify
@@ -2817,8 +2816,8 @@ Text/Close UTF-8, and returns owned complete messages. Protocol/text/either-limi
 1002/1007/1009 when transport permits. Peer Close is echoed except that client-only code 1010 gets
 an empty acknowledgment while its original value is returned. The exact 64-bit producer-requested
 live-heap ceiling for scratch, shells, simultaneous growth, and Text staging/result is 1073774720
-bytes, excluding allocator metadata. Server sends borrow
-payload without copying. A server Close uses one explicit cumulative deadline to complete the peer
+bytes, excluding allocator metadata. Server sends copy a
+payload up to 16384 bytes behind its header for one write and borrow a longer one without copying. A server Close uses one explicit cumulative deadline to complete the peer
 handshake without Ping/data resetting its budget before closing TCP. Eleven active runtime keys reuse
 existing ABI shapes and their empty curated LLVM function-attribute sets, leaving A124 unused; no
 declaration-side `nounwind` or shared shape fingerprint change is added.

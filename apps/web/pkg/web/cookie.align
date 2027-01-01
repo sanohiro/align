@@ -32,19 +32,18 @@ pub fn get(header: str, name: str) -> str {
       if hb[start] as i64 != SP { break }
       start = start + 1
     }
-    // The end of this `name=value` pair.
-    mut end := start
-    loop {
-      if end >= n { break }
-      if hb[end] as i64 == SEMI { break }
-      end = end + 1
-    }
-    // Split at the first '='.
+    // The end of the name: the first '=' of this pair, or the end of the pair.
     mut eq := start
     loop {
-      if eq >= end { break }
-      if hb[eq] as i64 == EQ { break }
+      if eq >= n { break }
+      c := hb[eq] as i64
+      if c == EQ || c == SEMI { break }
       eq = eq + 1
+    }
+    // Names are short, but a value can be a whole token.
+    end := match header[eq..n].find(";") {
+      Some(i) => eq + i
+      None => n
     }
     if header[start..eq] == name {
       if eq >= end {

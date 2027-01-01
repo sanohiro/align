@@ -222,7 +222,7 @@ fn allocation_sources() -> (String, String) {
     let root_source = fixture("apps/kv/pkg/kv.align");
     assert_eq!(
         (root_source.len(), source_fingerprint(root_source)),
-        (22_746, 0x74e773c2a60f0e68),
+        (24_857, 0xc8af_e409_0e17_7b59),
         "pkg.kv source changed; refresh the allocation rewrite inventory",
     );
     let native = [
@@ -1454,7 +1454,7 @@ int32_t align_kv_alloc_snapshot_valid(void) {
         && timeout_calls == 1
         && reader_ctor_calls == 1
         && writer_ctor_calls == 1
-        && writer_calls == 3
+        && writer_calls == 1
         && reader_calls == 1
         && header_calls == 1
         && buffer_new_calls == 1

@@ -234,3 +234,40 @@ fn str_key_through_merge() {
     let out = build_and_run("sortm-strkey", &src);
     assert_eq!(code(&out), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A named array which `sort` consumes keeps its storage. The checker of owned results must find the
+/// elements in the consumed array: here they reach arguments of calls which return owned values.
+#[test]
+fn elements_of_a_consumed_array_reach_owned_results() {
+    if !backend_available() {
+        return;
+    }
+    let src = "
+fn tagged(text: str, value: i64) -> string {
+  out := builder()
+  out.write(text)
+  out.write_int(value)
+  return out.to_string()
+}
+fn smallest(n: i64) -> string {
+  mut column: array_builder<i64> := array_builder()
+  mut i := 0
+  loop {
+    if i >= n { break }
+    column.push((i * 7 + 3) % 11)
+    i = i + 1
+  }
+  raw := column.build()
+  sorted := raw.sort()
+  return tagged(\"least \", sorted[0])
+}
+fn main() -> Result<(), Error> {
+  print(smallest(5))
+  print(smallest(200))
+  return Ok(())
+}
+";
+    let out = build_and_run("sortm-owned-result", src);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "least 2\nleast 0\n");
+}

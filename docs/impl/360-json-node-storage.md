@@ -1,5 +1,8 @@
 # Large JSON document node storage
 
+**Current staging:** the vector which the arena takes over is filled as
+[plan 433](433-small-json-documents.md) says. Its rules of adoption are the ones below.
+
 [simd-json's parser](https://github.com/simd-lite/simd-json/blob/v0.15.1/src/lib.rs#L741-L746)
 keeps a [typed vector in its tape](https://github.com/simd-lite/simd-json/blob/v0.15.1/src/value/tape.rs#L9-L19).
 Compare retaining Align's completed staging vector with copying it into

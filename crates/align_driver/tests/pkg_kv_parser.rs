@@ -82,10 +82,12 @@ fn continuation_statement_start(lines: &[&str], mut index: usize) -> usize {
 
 fn instrument_parser_work(source: String) -> (String, ParserWorkInventory) {
     const REGION_START: &str = "fn new_read_input(";
-    const EXPECTED_FUNCTIONS: [&str; 22] = [
+    const EXPECTED_FUNCTIONS: [&str; 24] = [
         "new_read_input",
         "free_read_input",
         "refill",
+        "unread_bytes",
+        "advance",
         "next_byte",
         "required_byte",
         "trailing_in_current_read",
@@ -117,7 +119,7 @@ fn instrument_parser_work(source: String) -> (String, ParserWorkInventory) {
     let region = &source[start..];
     let fingerprint = normalized_source_fingerprint(region);
     assert_eq!(
-        fingerprint, 9_603_090_764_391_692_185,
+        fingerprint, 2_478_737_515_734_733_376,
         "pkg.kv parser source shape changed; audit every reachable scan and refresh the inventory",
     );
 
@@ -170,12 +172,12 @@ fn instrument_parser_work(source: String) -> (String, ParserWorkInventory) {
     assert_eq!(
         inventory,
         ParserWorkInventory {
-            functions: 22,
+            functions: 24,
             loops: 4,
-            index_sites: 3,
-            comparison_operators: 79,
-            comparison_statements: 66,
-            match_sites: 15,
+            index_sites: 5,
+            comparison_operators: 81,
+            comparison_statements: 68,
+            match_sites: 17,
             runtime_hooks: 4,
         },
         "pkg.kv parser work inventory changed; audit and instrument every new work site",
@@ -465,26 +467,26 @@ fn parser_sources() -> (String, String, ParserWorkInventory) {
         },
     ];
     let root_source = fixture("apps/kv/pkg/kv.align");
-    assert_source_fingerprint("pkg.kv", root_source, 8423828907866656360);
+    assert_source_fingerprint("pkg.kv", root_source, 14461027656052210521);
     let root = replace_required(root_source, "pkg.kv", &native);
-    assert_source_fingerprint("rewritten pkg.kv", &root, 13773884386557459882);
+    assert_source_fingerprint("rewritten pkg.kv", &root, 1547291179453702471);
 
     // Keep byte advancement exact and independent of the exhaustive parser-work hooks. The source
     // inventory below makes a new loop, index, comparison, match, helper, or call-site change an
     // explicit audit event and then instruments every admitted work site mechanically.
     let (mut root, inventory) = instrument_parser_work(root);
-    const ADVANCE: &str = "    raw.store(input, 32, input_index + 1)";
+    const ADVANCE: &str = "    raw.store(input, 32, input_index + count)";
     assert_eq!(root.lines().filter(|line| *line == ADVANCE).count(), 1);
     root = root.replacen(
         ADVANCE,
-        "    align_kv_parser_stub_byte_advance()\n    raw.store(input, 32, input_index + 1)",
+        "    align_kv_parser_stub_byte_advance(count)\n    raw.store(input, 32, input_index + count)",
         1,
     );
     root.push_str(
         r#"
 
 extern "C" {
-  fn align_kv_parser_stub_byte_advance()
+  fn align_kv_parser_stub_byte_advance(count: i64)
   fn align_kv_parser_stub_work_increment(site: i64)
 }
 "#,
@@ -713,8 +715,14 @@ impl Case {
         // one static loop site, each visit either consumes the next byte, performs one
         // command-level transition, or observes the final decision/EOF edge. The bound is therefore
         // per site, not multiplied by the source inventory: a nested rescan makes its loop site
-        // exceed this linear allowance at either the 256- or 8192-byte witness.
-        self.expected_steps() + self.expected_wire_operations() + 1
+        // exceed this linear allowance at either the 256- or 8192-byte witness. The payload of a
+        // successful GET is taken in one visit for each read, not for each byte.
+        let payload = if matches!(self.operation, Operation::Get) && !self.expected.reusable_error() {
+            self.expected.expected_text().len()
+        } else {
+            0
+        };
+        self.expected_steps() - payload + self.expected_reads() + self.expected_wire_operations() + 1
     }
 
     fn expected_writes(&self, index: usize) -> Vec<u8> {
@@ -1757,7 +1765,7 @@ static int64_t buffer_new_calls;
 static int64_t buffer_free_calls;
 static int64_t reader_read_calls;
 static int64_t writer_write_calls;
-static int64_t byte_advance_calls;
+static int64_t bytes_advanced;
 static int64_t work_calls;
 static int64_t work_site_calls[WORK_SITE_COUNT];
 static int64_t checkpoint_reads;
@@ -1803,7 +1811,7 @@ void align_kv_parser_stub_configure(int64_t case_index) {
     buffer_free_calls = 0;
     reader_read_calls = 0;
     writer_write_calls = 0;
-    byte_advance_calls = 0;
+    bytes_advanced = 0;
     work_calls = 0;
     memset(work_site_calls, 0, sizeof(work_site_calls));
     checkpoint_reads = 0;
@@ -1996,8 +2004,11 @@ int32_t align_kv_parser_stub_writer_write(
     return 0;
 }
 
-void align_kv_parser_stub_byte_advance(void) {
-    byte_advance_calls += 1;
+void align_kv_parser_stub_byte_advance(int64_t count) {
+    if (count <= 0) {
+        protocol_errors += 1;
+    }
+    bytes_advanced += count;
 }
 
 void align_kv_parser_stub_work_increment(int64_t site) {
@@ -2012,7 +2023,7 @@ void align_kv_parser_stub_work_increment(int64_t site) {
 void align_kv_parser_stub_checkpoint_io(void) {
     checkpoint_reads = reader_read_calls;
     checkpoint_writes = writer_write_calls;
-    checkpoint_byte_advances = byte_advance_calls;
+    checkpoint_byte_advances = bytes_advanced;
     checkpoint_work = work_calls;
     checkpoint_set = 1;
 }
@@ -2021,7 +2032,7 @@ int32_t align_kv_parser_stub_io_unchanged(void) {
     return checkpoint_set
         && checkpoint_reads == reader_read_calls
         && checkpoint_writes == writer_write_calls
-        && checkpoint_byte_advances == byte_advance_calls
+        && checkpoint_byte_advances == bytes_advanced
         && checkpoint_work == work_calls;
 }
 
@@ -2038,7 +2049,7 @@ int32_t align_kv_parser_stub_case_valid(void) {
         || connect_calls != 1 || timeout_calls != 1
         || conn_reader_calls != 1 || conn_writer_calls != 1
         || reader_read_calls != current->expected_reads
-        || byte_advance_calls != current->expected_steps
+        || bytes_advanced != current->expected_steps
         || buffer_new_calls != current->expected_wire_operations
         || buffer_free_calls != current->expected_wire_operations
         || next_chunk != current->chunk_count
@@ -2853,7 +2864,7 @@ fn resp_grammar_precedence_fragmentation_eof_and_linear_work_matrix() {
         assert_eq!(case.expected_steps(), expected_steps);
         assert_eq!(
             case.parser_site_visit_bound(),
-            expected_steps + case.expected_wire_operations() + 1,
+            expected_steps - length + case.expected_reads() + case.expected_wire_operations() + 1,
         );
         assert!(matches!(case.expected, Expected::TextLength(value) if value == length as i64));
     }

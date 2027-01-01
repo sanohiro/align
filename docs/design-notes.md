@@ -1153,8 +1153,7 @@ Decode is **strict and exactly-once**: every declared field must appear once; a 
 declared field is an `Err`, never a serde-style silent last-wins (undeclared keys are the only thing
 skipped). The reason is the one error model: decoding into a fixed struct, a duplicate key is a data
 error, and surfacing it as a value beats a silent partial decode — "nothing hidden". This is the
-contract of both the fallback and speculative paths. The speculative duplicate-key gap was closed
-on 2026-07-02; `open-questions.md` retains the fix and regression record. (Settled 2026-06-29.)
+contract of every decode target. (Settled 2026-06-29.)
 
 **Completeness has three tiers, not one type (settled 2026-07-18).** "Complete JSON" is typed
 decode/encode over the full type matrix (schema known), a lazy `json.doc` view (schema unknown),
@@ -1164,7 +1163,7 @@ and a `json.scan` streaming source (larger than memory). Each serves a different
 - **No serde-style value tree.** A recursive `JsonValue` heap tree is per-node allocation and
   pointer-chasing — the exact cost model Align exists to avoid ("nothing hidden", data-oriented) —
   and would drag recursive enums and a map type into the language. The simdjson-style on-demand
-  view gets the same capability from the machinery Align already has: the SIMD structural index,
+  view gets the same capability from the machinery Align already has: the SIMD string scan,
   arenas, and region-tied borrowed views. Objects-as-data (dynamic keys) are covered by ordered
   member iteration on the view, so **no map type enters the language** for JSON's sake.
 - **Unions discriminate by shape, restricted until deterministic.** A JSON `oneOf` maps to a sum
@@ -1800,11 +1799,8 @@ there is deliberately no recommended default hidden in library code. The session
 fixed at 256 random bits because allowing a caller to select a weaker token length adds no useful
 authentication policy.
 
-The shared `json.doc` parser currently has two documented RFC 8259 leniencies: unescaped C0 bytes
-inside strings and leading-zero numbers. Auth cannot sign or return those spellings as valid JSON.
-One allocation-free package lexical pass rejects exactly those forms before the shared parser owns
-the remaining grammar; changing only auth does not fork JSON semantics or silently tighten every
-existing JSON consumer.
+The shared `json.doc` parser rejects unescaped C0 bytes inside strings and leading-zero numbers, so
+auth has no scan of its own and does not fork JSON semantics.
 
 Claims remain bounded JSON text and a verified token returns those exact bytes. The package does
 not infer issuer, audience, roles, cookies, storage, rotation, or revocation. Likewise, canonical
@@ -1985,7 +1981,9 @@ private accept-proof helper rather than a new public crypto algorithm. Receive h
 frames inside one call until it can return a complete owned Text/Binary message or Close, avoiding a
 hidden sidecar or connection registry. A client-only 1010 Close receives an empty acknowledgment;
 all other accepted peer Close payloads are echoed. The allocation contract counts scratch, shell
-budget, simultaneous growth, and Text staging/result rather than only retained payload. Sends borrow payload without copying; server Close takes an
+budget, simultaneous growth, and Text staging/result rather than only retained payload. Sends copy a payload up to 16384 bytes to
+write it together with its header, because the second system call and TCP segment cost more than the
+copy, and borrow a longer one; server Close takes an
 explicit cumulative deadline and waits for peer Close without resetting its budget rather than
 pretending an immediate TCP close completed the protocol. The exact contract and closure matrix are
 in `impl/pkg-design/ws.md`.
@@ -2094,7 +2092,8 @@ path.
 
 Opacity is also the native safety boundary. The resource owns a separately allocated shell and an
 optional disjoint allocator-compatible UTF-8 payload; exact-compatible calls hold exclusive shell
-access and reject detectable state, UTF-8, and input-alias defects before mutation. Canonical empty
+access and reject detectable state, input UTF-8, and input-alias defects before mutation, and the
+finisher validates the payload before publication. Canonical empty
 state has no retained capacity, so zero-copy finish has one unambiguous null/zero result. The
 existing recursive resource carrier is preserved, including source-formed fixed arrays of Move
 records and generic interface reconstruction, instead of creating a template-specific restriction.
@@ -2289,7 +2288,7 @@ Plan188 admits the existing inferred `json.decode` operation for `array<R>`;
 each row individually owns its reachable strings/arrays. Plan193 preserves borrowed
 text lifetimes for mixed rows; fully owned rows remain independent of input and arena.
 The explicit Record/Array IR kind authenticates the result and output storage.
-Full array grammar precedes decoded allocation, partial failures clean every owner,
+Rows are allocated as they are read, failures clean every owner,
 and indexed views retain the array and borrowed-text lifetimes. SoA/scanner admission
 remains unchanged.
 

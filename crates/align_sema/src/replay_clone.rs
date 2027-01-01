@@ -1911,7 +1911,7 @@ fn clone_function(function: &hir::Fn, erase_spans: bool) -> Option<(hir::Fn, Vec
     let mut frames = Vec::new();
     let mut root = None;
     let mut ownership = Vec::new();
-    let mut matched_ownership = std::collections::HashSet::new();
+    let mut matched_ownership = align_hash::HashSet::default();
     for event in events {
         match event {
             crate::hir_depth::CloneEvent::RecordEnter { id, record } => {
@@ -1982,7 +1982,7 @@ fn clone_function(function: &hir::Fn, erase_spans: bool) -> Option<(hir::Fn, Vec
         drop_locals: function.drop_locals.clone(),
         drop_individual_locals: function.drop_individual_locals.clone(),
         drop_individual_exprs: if erase_spans {
-                std::collections::HashMap::new()
+                align_hash::HashMap::default()
             } else {
                 function.drop_individual_exprs.clone()
             },

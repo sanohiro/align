@@ -1,5 +1,8 @@
 # Keep the first task arena descriptor inline
 
+**Current descriptors:** [plan 442](442-arena-blocks-in-a-list.md) has none. Each block names the one
+before it, for task groups and arenas alike.
+
 [LLVM's bump allocator](https://github.com/llvm/llvm-project/blob/llvmorg-22.1.8/llvm/include/llvm/Support/Allocator.h#L292-L294)
 uses a SmallVector of slab handles. The first [task arena](326-task-arena.md)
 slot used a vector allocation just for chunk metadata. Task groups

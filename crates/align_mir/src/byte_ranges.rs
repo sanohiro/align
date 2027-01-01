@@ -422,9 +422,11 @@ impl<'a> Facts<'a> {
                     elem: Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char,
                     region: None,
                     ..
-                }) => {
+                })
+                | Some(Rvalue::HeapAllocBuf { elem: Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char, .. }) => {
                     return true;
                 }
+                Some(Rvalue::MakeDynArray { ptr, .. }) => current = ptr,
                 Some(Rvalue::ArrayBuilderBuild { builder }) => current = builder,
                 Some(Rvalue::SlicePtr(source)) => current = source,
                 _ => return false,
@@ -465,7 +467,8 @@ impl<'a> Facts<'a> {
                         | Rvalue::SliceIndex(..)
                         | Rvalue::BytesRead { .. } => true,
                         Rvalue::MathOp { fn_, .. } if fn_.is_float_inspection() => true,
-                        Rvalue::ArrayBuilderNew { region: None, .. } => true,
+                        Rvalue::ArrayBuilderNew { region: None, .. } | Rvalue::HeapAllocBuf { .. } => true,
+                        Rvalue::MakeDynArray { ptr, .. } => self.fresh(ptr),
                         Rvalue::ArrayBuilderPush {
                             builder, scalar, ..
                         } => {

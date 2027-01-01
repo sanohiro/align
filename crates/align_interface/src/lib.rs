@@ -72,7 +72,7 @@ pub use static_artifact::{
     REWRITE_FORMAT_VERSION, STATIC_ARTIFACT_FORMAT_VERSION,
 };
 
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 pub use align_ast::ParamMode;
 pub use align_sema::hir::{ReturnBorrowSummary, ReturnRegionSummary};
@@ -522,7 +522,7 @@ pub fn build_summaries(
         program,
         mir,
         sources,
-        &HashMap::new(),
+        &HashMap::default(),
         producer_certifications,
         target,
     )
@@ -1088,7 +1088,7 @@ fn partition_capabilities(
     mir: &align_mir::Program,
 ) -> HashMap<String, Vec<String>> {
     // base canonical fn name -> owning unit path.
-    let mut base_to_unit: HashMap<String, String> = HashMap::new();
+    let mut base_to_unit: HashMap<String, String> = HashMap::default();
     let mut entry_unit: Option<String> = None;
     for m in modules {
         if m.is_entry {
@@ -1115,7 +1115,7 @@ fn partition_capabilities(
         best.map(|(u, _)| u)
     };
 
-    let mut caps_by_unit: HashMap<String, Vec<String>> = HashMap::new();
+    let mut caps_by_unit: HashMap<String, Vec<String>> = HashMap::default();
     for f in &mir.fns {
         let caps = align_mir::function_capabilities(
             f,
@@ -1153,7 +1153,7 @@ fn partition_impl_hashes(
     modules: &[align_sema::Module],
     mir: &align_mir::Program,
 ) -> HashMap<String, Hash128> {
-    let mut base_to_unit: HashMap<String, String> = HashMap::new();
+    let mut base_to_unit: HashMap<String, String> = HashMap::default();
     let mut entry_unit: Option<String> = None;
     for m in modules {
         if m.is_entry {
@@ -1180,13 +1180,13 @@ fn partition_impl_hashes(
     };
 
     // Bucket each MIR function's index by owning unit.
-    let mut fns_by_unit: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut fns_by_unit: HashMap<String, Vec<usize>> = HashMap::default();
     for (i, f) in mir.fns.iter().enumerate() {
         let Some(unit) = owning_unit(f.name.as_str()).or(entry_unit.as_ref()) else { continue };
         fns_by_unit.entry(unit.clone()).or_default().push(i);
     }
 
-    let mut out: HashMap<String, Hash128> = HashMap::new();
+    let mut out: HashMap<String, Hash128> = HashMap::default();
     for (unit, mut idxs) in fns_by_unit {
         idxs.sort_by(|&a, &b| mir.fns[a].name.cmp(&mir.fns[b].name));
         // Stable, location-free text of just this unit's functions, printed by reference one
@@ -1538,7 +1538,7 @@ impl<'a> LocalDefinitionIndex<'a> {
         let mut definitions = Vec::with_capacity(
             summary.structs.len() + summary.enums.len() + summary.resources.len(),
         );
-        let mut by_name = HashMap::new();
+        let mut by_name = HashMap::default();
         for definition in &summary.structs {
             if by_name
                 .insert(definition.name.as_str(), definitions.len())
@@ -2345,7 +2345,7 @@ fn validate_type_params(
     type_params: &[ITypeParam],
     index: &LocalDefinitionIndex<'_>,
 ) -> Result<(), ImportCompatibilityError> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for parameter in type_params {
         if !seen.insert(parameter.name.as_str()) {
             return Err(ImportCompatibilityError::DuplicateTypeParameter(
@@ -2628,7 +2628,7 @@ fn validate_generic_function(function: &IFnSig) -> Result<(), ImportCompatibilit
                         >= (pair[1].link.as_deref(), pair[1].name.as_str())
                 })
                 || {
-                    let mut symbols = std::collections::HashSet::new();
+                    let mut symbols = align_hash::HashSet::default();
                     externs
                         .iter()
                         .any(|external| !symbols.insert(external.name.as_str()))
@@ -3340,7 +3340,7 @@ pub fn summary_effects(
     summary: &InterfaceSummary,
     is_entry: bool,
 ) -> HashMap<String, align_sema::FnEffect> {
-    let mut m = HashMap::new();
+    let mut m = HashMap::default();
     for f in &summary.fns {
         if matches!(f.body, IFnBody::GenericTemplate(_)) {
             continue;
@@ -3363,7 +3363,7 @@ pub fn summary_return_provenance(
     summary: &InterfaceSummary,
     is_entry: bool,
 ) -> align_sema::ExternalReturnProvenance {
-    let mut facts = HashMap::new();
+    let mut facts = HashMap::default();
     for function in &summary.fns {
         if matches!(function.body, IFnBody::GenericTemplate(_)) {
             continue;

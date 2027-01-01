@@ -8,7 +8,8 @@
 //! loads, writes are stores; `if` is conditional branches; comparisons are `icmp`;
 //! calls are `call`. The generated `main` is the C entry (crt0 calls it).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[cfg(test)]
@@ -159,6 +160,62 @@ fn finish_union_value<'c>(
         Ok(completed)
     } else {
         Ok(value)
+    }
+}
+
+/// Whether a value has more than `*budget` parts, counting every scalar and every
+/// aggregate visited. An aggregate freeze costs one operation per scalar, and
+/// counting the aggregates bounds the walk over repeated empty types.
+fn exceeds_parts(ty: BasicTypeEnum<'_>, budget: &mut u32) -> bool {
+    let Some(rest) = budget.checked_sub(1) else {
+        return true;
+    };
+    *budget = rest;
+    match ty {
+        BasicTypeEnum::StructType(ty) => ty.get_field_types().into_iter().any(|field| exceeds_parts(field, budget)),
+        BasicTypeEnum::ArrayType(ty) => (0..ty.len()).any(|_| exceeds_parts(ty.get_element_type(), budget)),
+        _ => false,
+    }
+}
+
+/// Whether the payloads of one variant are frozen before their store. The store
+/// then leaves only defined bytes in a frozen base. Padding would be undefined
+/// again, and long payloads are cheaper to freeze in groups after it.
+fn freezes_before_store(target_data: &inkwell::targets::TargetData, mapping: &[PhysicalPayload<'_>]) -> bool {
+    let mut parts = 24;
+    mapping.iter().all(|entry| match entry {
+        PhysicalPayload::Stored { llvm_type, .. } => {
+            !exceeds_parts(*llvm_type, &mut parts) && covers_every_byte(target_data, *llvm_type)
+        }
+        PhysicalPayload::OmittedUnit | PhysicalPayload::OmittedZero { .. } => true,
+    })
+}
+
+/// Whether storing a value of this type writes every byte of its allocation.
+fn covers_every_byte(target_data: &inkwell::targets::TargetData, ty: BasicTypeEnum<'_>) -> bool {
+    match ty {
+        BasicTypeEnum::IntType(ty) => matches!(ty.get_bit_width(), 8 | 16 | 32 | 64),
+        // The x87 format stores ten bytes of a wider slot.
+        BasicTypeEnum::FloatType(ty) => target_data.get_bit_size(&ty) == 8 * target_data.get_abi_size(&ty),
+        BasicTypeEnum::PointerType(_) => true,
+        BasicTypeEnum::ArrayType(ty) => ty.is_empty() || covers_every_byte(target_data, ty.get_element_type()),
+        BasicTypeEnum::StructType(ty) => {
+            let mut end = 0;
+            for (index, field) in ty.get_field_types().into_iter().enumerate() {
+                let offset = u32::try_from(index).ok().and_then(|index| target_data.offset_of_element(&ty, index));
+                if offset != Some(end) || !covers_every_byte(target_data, field) {
+                    return false;
+                }
+                end += target_data.get_abi_size(&field);
+            }
+            end == target_data.get_abi_size(&ty)
+        }
+        BasicTypeEnum::VectorType(ty) => {
+            ty.get_element_type().is_int_type()
+                && ty.get_element_type().into_int_type().get_bit_width() == 8
+                && target_data.get_store_size(&ty) == target_data.get_abi_size(&ty)
+        }
+        BasicTypeEnum::ScalableVectorType(_) => false,
     }
 }
 
@@ -670,8 +727,8 @@ fn test_root_map(roots: &[TestRoot]) -> Result<HashMap<ProgramCall, String>, Cod
             "test root count exceeds 65,535".to_owned(),
         ));
     }
-    let mut mapped = HashMap::with_capacity(roots.len());
-    let mut symbols = HashSet::with_capacity(roots.len());
+    let mut mapped = HashMap::with_capacity_and_hasher(roots.len(), Default::default());
+    let mut symbols = HashSet::with_capacity_and_hasher(roots.len(), Default::default());
     for root in roots {
         let valid_symbol = root
             .symbol
@@ -1257,8 +1314,8 @@ fn validate_support_partition(thunks: &[SupportThunkRecord]) -> Result<(), Codeg
         .collect::<HashSet<_>>();
     let mut previous = None::<&[u8]>;
     let mut has_owned = false;
-    let mut hooks = HashMap::<&ProgramCall, &ThinPeerDeclaration>::new();
-    let mut hook_symbols = HashMap::<&str, &ProgramCall>::new();
+    let mut hooks = HashMap::<&ProgramCall, &ThinPeerDeclaration>::default();
+    let mut hook_symbols = HashMap::<&str, &ProgramCall>::default();
     for record in thunks {
         let symbol = record.drop_thunk.as_bytes();
         if !valid_thin_symbol(&record.drop_thunk)
@@ -1341,7 +1398,7 @@ pub fn emit_function_prelink_bc(
         ));
     }
     let mut previous_peer = None::<&[u8]>;
-    let mut symbols = HashMap::<&str, &ProgramCall>::new();
+    let mut symbols = HashMap::<&str, &ProgramCall>::default();
     symbols.insert(&definition.symbol, &definition.logical);
     for (peer, function) in peers.iter().zip(peer_functions) {
         let logical = peer.logical.as_bytes();
@@ -1448,7 +1505,7 @@ pub fn emit_support_prelink_bc(
     let thunk_ty = ctx
         .void_type()
         .fn_type(&[ctx.ptr_type(AddressSpace::default()).into()], false);
-    let mut hooks = HashMap::<ProgramCall, FunctionValue<'_>>::new();
+    let mut hooks = HashMap::<ProgramCall, FunctionValue<'_>>::default();
 
     for record in thunks {
         let thunk = module.add_function(&record.drop_thunk, thunk_ty, None);
@@ -1653,7 +1710,7 @@ fn classify_math_visibility(
     records: Vec<MathVisibilityRecord>,
 ) -> Result<Vec<MathVisibilityRecord>, CodegenError> {
     let kind = ctx.get_kind_id("align.math.visibility");
-    let mut shapes = HashMap::<String, (bool, bool)>::new();
+    let mut shapes = HashMap::<String, (bool, bool)>::default();
     for function in module.get_functions() {
         for block in function.get_basic_blocks() {
             for instruction in block.get_instructions() {
@@ -3621,12 +3678,21 @@ fn build_module<'c>(
     rt_lto_skip_guarded: bool,
     scope: ModuleScope<'_>,
 ) -> Result<RuntimeDeclarations, CodegenError> {
+    runtime_abi::validate_registry().map_err(CodegenError::Lowering)?;
     validate_module_program(program, scope)?;
     let defined = scope_defined(program, scope);
     let prepared = align_mir::byte_prepare::prepare(program, &defined);
+    // A program which preparation rewrote is generated MIR and has to pass on its own.
+    if matches!(prepared, std::borrow::Cow::Owned(_)) {
+        validate_module_program(&prepared, scope)?;
+    }
     lower_prepared_module(ctx, module, &prepared, tm, debug, exports, rt_lto_skip_guarded, scope)
 }
 
+/// The longest literal which `==` compares in place: two words of eight bytes.
+const STR_EQUAL_INLINE: u64 = 16;
+
+/// Lower a program which [`build_module`] has validated in exactly this form.
 #[allow(clippy::too_many_arguments)]
 fn lower_prepared_module<'c>(
     ctx: &'c Context,
@@ -3638,8 +3704,6 @@ fn lower_prepared_module<'c>(
     rt_lto_skip_guarded: bool,
     scope: ModuleScope<'_>,
 ) -> Result<RuntimeDeclarations, CodegenError> {
-    runtime_abi::validate_registry().map_err(CodegenError::Lowering)?;
-    validate_module_program(program, scope)?;
     let callable_declarations = callable_declarations(program)?;
     // Target layout (for struct field offsets in `json.decode`); also pin the module's data
     // layout so offsets match the emitted object.
@@ -3703,7 +3767,7 @@ fn lower_prepared_module<'c>(
     // Struct layouts → LLVM struct types, indexed by struct id. Origin-specific generic instances
     // share one source-visible nominal LLVM type: their function fields have the same closure ABI,
     // while keeping distinct HIR ids preserves precise effect analysis.
-    let mut struct_types_by_source = HashMap::new();
+    let mut struct_types_by_source = HashMap::default();
     let struct_types: Vec<StructType<'c>> = program
         .structs
         .iter()
@@ -3717,7 +3781,7 @@ fn lower_prepared_module<'c>(
     // Create every enum opaque first, then set the bodies, mirroring structs. This lets the closed
     // builtin `Error` enum be a payload of pkg.web's middleware verdict without admitting general
     // recursive enum graphs in sema.
-    let mut enum_types_by_source = HashMap::new();
+    let mut enum_types_by_source = HashMap::default();
     let enum_types: Vec<StructType<'c>> = program
         .enums
         .iter()
@@ -3729,7 +3793,7 @@ fn lower_prepared_module<'c>(
         .collect();
     // Tuple elements use the existing flat scalar/header grammar, so their complete
     // literal layouts precede every enclosing record/enum/tagged body.
-    let tuple_shapes = HashMap::new();
+    let tuple_shapes = HashMap::default();
     let tuple_payloads = TaggedTypes {
         shells: &[], by_shape: &tuple_shapes, tuples: &[], target_data: &target_data,
     };
@@ -3777,7 +3841,7 @@ fn lower_prepared_module<'c>(
     // Resolve every aggregate body child-first across the combined struct/enum/tagged DAG. LLVM
     // reports an opaque nominal as size zero, so measuring before this dependency is complete would
     // silently classify a real payload as OmittedZero.
-    let mut tagged_shapes = HashMap::new();
+    let mut tagged_shapes = HashMap::default();
     loop {
         let mut progress = false;
 
@@ -3991,7 +4055,7 @@ fn lower_prepared_module<'c>(
         })
         .collect::<Result<_, CodegenError>>()?;
     let mut extern_fn_types: HashMap<String, FunctionType<'c>> =
-        HashMap::with_capacity(program.externs.len());
+        HashMap::with_capacity_and_hasher(program.externs.len(), Default::default());
     for ext in &program.externs {
         let abi = extern_abi.get_mut(&ext.name)
             .ok_or_else(|| callable_target_error(&ext.name))?;
@@ -4096,8 +4160,8 @@ fn lower_prepared_module<'c>(
 
     // Pass 1: declare all functions so calls resolve regardless of order. A wrapped `main` body
     // uses its ordinary encoded Align identity; the external C `main` wrapper is emitted later.
-    let mut program_funcs: HashMap<ProgramCall, FunctionValue<'c>> = HashMap::new();
-    let mut generated_funcs: HashMap<GeneratedId, FunctionValue<'c>> = HashMap::new();
+    let mut program_funcs: HashMap<ProgramCall, FunctionValue<'c>> = HashMap::default();
+    let mut generated_funcs: HashMap<GeneratedId, FunctionValue<'c>> = HashMap::default();
     let mut export_cores = Vec::new();
     for f in program.fns.iter().filter(|function| scope.declares(function)) {
         let (mut symbol, partition_linkage) = scope.symbol(f, exports)?;
@@ -4288,9 +4352,9 @@ fn lower_prepared_module<'c>(
     // rows are then emitted in alphabetical RuntimeKey::ALL order into the typed runtime registry.
     let ptr = ctx.ptr_type(AddressSpace::default());
     let mut runtime_funcs: HashMap<RuntimeKey, FunctionValue<'c>> =
-        HashMap::with_capacity(RuntimeKey::ALL.len());
+        HashMap::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
     let mut runtime_physical_names: HashMap<RuntimeKey, String> =
-        HashMap::with_capacity(RuntimeKey::ALL.len());
+        HashMap::with_capacity_and_hasher(RuntimeKey::ALL.len(), Default::default());
     for abi in runtime_abi::keyed_runtime_abis() {
         let key = abi
             .runtime_key()
@@ -4856,7 +4920,7 @@ fn lower_prepared_module<'c>(
     let byte_calls = align_mir::byte_storage::CallEscapeSummary::new(
         program.fns.iter().filter(|function| scope.defines(function)),
     );
-    let drop_helpers = std::cell::RefCell::new(HashMap::new());
+    let drop_helpers = std::cell::RefCell::new(HashMap::default());
     for f in program.fns.iter().filter(|function| scope.defines(function)) {
         let builder = ctx.create_builder();
         let stack_headers = stack_header_plan(f);
@@ -4918,28 +4982,32 @@ fn lower_prepared_module<'c>(
             counted_loops,
             borrowed_element_validation: &borrowed_element_validation,
             func,
-            slots: HashMap::new(),
-            borrow_mut_cleanup_ptrs: HashMap::new(),
-            values: HashMap::new(),
-            integer_options: HashMap::new(),
+            slots: HashMap::default(),
+            borrow_mut_cleanup_ptrs: HashMap::default(),
+            values: HashMap::default(),
+            integer_options: HashMap::default(),
             has_index_checks: None,
             byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
-            byte_storage: HashMap::new(),
+            byte_storage: HashMap::default(),
             stack_header_slots: stack_headers.slots,
+            stack_header_storage: stack_headers.storage,
+            str_equal_inline: if rt_lto_skip_guarded { STR_EQUAL_INLINE } else { 0 },
             stack_header_new_values: stack_headers.new_values,
             stack_header_load_values: stack_headers.load_values,
-            stack_headers: HashMap::new(),
+            stack_headers: HashMap::default(),
             stack_template_values: stack_headers.template_values,
-            stack_template_headers: HashMap::new(),
+            template_header: None,
+            template_live: false,
+            arena_frames: HashMap::default(),
             blocks: Vec::new(),
             current_mir_block: None,
             current_mir_statement: None,
             math_visibility_ordinal: 0,
-            alias_scopes: HashMap::new(),
+            alias_scopes: HashMap::default(),
             view_header_slots: view_facts.headers,
             view_facts: view_facts.enabled,
-            view_parts: HashMap::new(),
-            view_headers: HashMap::new(),
+            view_parts: HashMap::default(),
+            view_headers: HashMap::default(),
             view_tbaa: view_facts.enabled.then(|| view_tbaa_tags(ctx)),
             view_len_range: nonnegative_i64_range(ctx),
             dibuilder: debug_ctx.as_ref().map(|dc| &dc.dib),
@@ -4953,10 +5021,9 @@ fn lower_prepared_module<'c>(
     if let Some(dc) = &debug_ctx {
         dc.dib.finalize();
     }
-    // Aggregate transport publishes a verified clone into the stable Module
-    // object. Dispose the finalized DIBuilder first: its native handle still
-    // points at the pre-publication module internals even though no more debug
-    // records will be emitted.
+    // Aggregate transport replaces functions of the module and their debug records.
+    // Dispose the finalized DIBuilder first: it still refers to those before that,
+    // even though it will emit no more.
     drop(debug_ctx);
     // A `Result`- or `Unit`-returning main needs a C `main` wrapper: `Result` maps Ok/Err to an
     // exit code (and, when `main(args: array<str>)`, marshals argv into the `array<str>`
@@ -5763,7 +5830,7 @@ fn probe_generated_name(
 fn callable_declarations(
     program: &Program,
 ) -> Result<HashMap<ProgramCall, ProgramDeclaration>, CodegenError> {
-    let mut declarations = HashMap::new();
+    let mut declarations = HashMap::default();
     for function in &program.fns {
         register_program_declaration(
             &mut declarations,
@@ -5913,7 +5980,7 @@ fn callable_preflight(
 ) -> Result<CallablePreflight, CodegenError> {
     let mut generated = Vec::new();
     let sum_bodies = std::cell::OnceCell::new();
-    let mut chunk_sums = HashSet::new();
+    let mut chunk_sums = HashSet::default();
     for function in program.fns.iter().filter(|function| scope.defines(function)) {
         for block in &function.blocks {
             for statement in &block.stmts {
@@ -6367,7 +6434,7 @@ fn callable_preflight(
         }
     }
 
-    let mut reserved = HashMap::new();
+    let mut reserved = HashMap::default();
     for abi in runtime_abi::runtime_abis() {
         reserve_external_identity(
             &mut reserved,
@@ -6423,17 +6490,17 @@ fn callable_preflight(
         reserve_external_identity(&mut reserved, "main".to_owned(), "entry:main".to_owned())?;
     }
 
-    let mut encountered = HashSet::new();
+    let mut encountered = HashSet::default();
     generated.retain(|id| encountered.insert(id.clone()));
     validate_generated_pairs(&generated)?;
-    let mut unique = HashMap::<GeneratedId, Box<[u8]>>::new();
+    let mut unique = HashMap::<GeneratedId, Box<[u8]>>::default();
     for id in generated {
         let bytes = canonical_metadata(id.to_canonical_bytes())?;
         unique.entry(id).or_insert(bytes);
     }
     let mut ordered = unique.into_iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| left.1.cmp(&right.1));
-    let mut generated_names = HashMap::with_capacity(ordered.len());
+    let mut generated_names = HashMap::with_capacity_and_hasher(ordered.len(), Default::default());
     for (id, _) in ordered {
         let stem = generated_stem(&id)?;
         let candidate = probe_generated_name(&stem, &mut reserved, 0)?;
@@ -7443,7 +7510,7 @@ fn result_struct_type<'c>(
     .unwrap_or(body)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum PhysicalPayload<'c> {
     OmittedUnit,
     OmittedZero { llvm_type: BasicTypeEnum<'c> },
@@ -7532,10 +7599,22 @@ fn union_shape<'c>(
         let anchor = anchor.unwrap_or_else(|| payload_structs[0]);
         let bytes = u32::try_from(maximum_size)
             .map_err(|_| CodegenError::Lowering("tagged payload storage exceeds LLVM array limits".into()))?;
-        // Large scalar byte arrays become thousands of independent results
-        // in SelectionDAG. Keep byte-wise freeze semantics (including padding)
-        // but let LLVM move naturally aligned groups together. Plan288.
-        let carrier = if bytes >= 64 && bytes.is_multiple_of(8) && maximum_align >= 8 {
+        // Separate byte lanes cost one scalar operation each: thousands in a
+        // large carrier, and a split and rebuild per element of a hot loop in a
+        // small one. Integer lanes avoid that, but one undefined byte would
+        // spoil its whole lane, so they need payloads that define every byte.
+        // Vectors of bytes keep each byte apart for the rest. Plans 288, 376.
+        let lane = maximum_align.min(8);
+        let defined = physical.iter().all(|mapping| freezes_before_store(target_data, mapping));
+        let carrier = if defined && bytes.is_multiple_of(lane) {
+            let word = match lane {
+                8 => ctx.i64_type(),
+                4 => ctx.i32_type(),
+                2 => ctx.i16_type(),
+                _ => ctx.i8_type(),
+            };
+            word.array_type(bytes / lane)
+        } else if bytes >= 8 && bytes.is_multiple_of(8) && maximum_align >= 8 {
             let group = ctx.i8_type().vec_type(8);
             if target_data.get_store_size(&group) == 8 && target_data.get_abi_size(&group) == 8
                 && target_data.get_abi_alignment(&group) <= maximum_align
@@ -7796,19 +7875,19 @@ fn predeclare_tagged_types<'c>(
         )
     };
     // A tagged payload is resolved from the tables built here, so this bundle is never indexed.
-    let no_tagged_shapes = HashMap::new();
+    let no_tagged_shapes = HashMap::default();
     let no_tagged = TaggedTypes { tuples: ux, shells: &[], by_shape: &no_tagged_shapes, target_data };
 
     // (1) The logical identity of every entry, children first. Leaf LLVM identities preserve the
     // existing Str/String and origin-specific nominal equivalences; Unit has its own storage class.
     let mut identities: Vec<Option<TaggedLogicalKey>> = vec![None; defs.len()];
     let mut classes: Vec<Option<u32>> = vec![None; defs.len()];
-    let mut class_ids: HashMap<TaggedLogicalKey, u32> = HashMap::new();
+    let mut class_ids: HashMap<TaggedLogicalKey, u32> = HashMap::default();
     for root in 0..defs.len() {
         if identities[root].is_some() {
             continue;
         }
-        let mut active = HashSet::new();
+        let mut active = HashSet::default();
         let mut work = vec![(root, false)];
         while let Some((id, children_done)) = work.pop() {
             if identities.get(id).ok_or_else(malformed)?.is_some() {
@@ -7875,7 +7954,7 @@ fn predeclare_tagged_types<'c>(
         .collect::<Result<Vec<_>, _>>()?;
 
     // (2) One identified struct per logical-shape class, named for the lowest id in that class.
-    let mut representative: HashMap<TaggedLogicalKey, u32> = HashMap::new();
+    let mut representative: HashMap<TaggedLogicalKey, u32> = HashMap::default();
     let mut shells: Vec<StructType<'c>> = Vec::with_capacity(defs.len());
     for (id, identity) in identities.iter().enumerate() {
         let owner = *representative
@@ -7902,11 +7981,11 @@ fn build_tagged_types<'c>(
     let malformed = || CodegenError::Lowering("nested tagged type table is missing an entry or is recursive".to_string());
     let PredeclaredTaggedTypes { shells, identities, representative } =
         predeclare_tagged_types(ctx, defs, sx, ex, &[], target_data)?;
-    let no_tagged_shapes = HashMap::new();
+    let no_tagged_shapes = HashMap::default();
     let no_tagged = TaggedTypes { tuples: &[], shells: &shells, by_shape: &no_tagged_shapes, target_data };
     // Assign each representative its physical union body over the final child structs, and index
     // its semantic shape independently of that body's layout.
-    let mut by_shape: HashMap<TaggedShapeKey, StructType<'c>> = HashMap::new();
+    let mut by_shape: HashMap<TaggedShapeKey, StructType<'c>> = HashMap::default();
     for (id, identity) in identities.iter().enumerate() {
         if *representative
             .get(identity)
@@ -9796,16 +9875,16 @@ impl BorrowedElementValidationIndex {
                 dominators: Vec::new(),
                 successors: Vec::new(),
                 predecessors: Vec::new(),
-                value_definitions: HashMap::new(),
-                reservations: HashMap::new(),
+                value_definitions: HashMap::default(),
+                reservations: HashMap::default(),
             };
         }
         let count = function.blocks.len();
         let mut valid_cfg = (function.entry as usize) < count;
         let mut successors = vec![Vec::new(); count];
         let mut predecessors = vec![Vec::new(); count];
-        let mut value_definitions: HashMap<ValueId, Vec<MirStatementPosition>> = HashMap::new();
-        let mut reservations: HashMap<u32, Vec<BorrowedElementReservationPosition>> = HashMap::new();
+        let mut value_definitions: HashMap<ValueId, Vec<MirStatementPosition>> = HashMap::default();
+        let mut reservations: HashMap<u32, Vec<BorrowedElementReservationPosition>> = HashMap::default();
         for (expected, block) in function.blocks.iter().enumerate() {
             if block.id as usize != expected {
                 valid_cfg = false;
@@ -9873,12 +9952,12 @@ impl BorrowedElementValidationIndex {
                 if reachable.get(id).copied().unwrap_or(false) {
                     reachable_set.clone()
                 } else {
-                    HashSet::from([id as u32])
+                    HashSet::from_iter([id as u32])
                 }
             })
             .collect::<Vec<_>>();
         if valid_cfg {
-            dominators[function.entry as usize] = HashSet::from([function.entry]);
+            dominators[function.entry as usize] = HashSet::from_iter([function.entry]);
             let mut changed = true;
             while changed {
                 changed = false;
@@ -9892,7 +9971,7 @@ impl BorrowedElementValidationIndex {
                         .filter(|predecessor| reachable[*predecessor as usize]);
                     let mut next = incoming
                         .next()
-                        .map_or_else(HashSet::new, |first| dominators[first as usize].clone());
+                        .map_or_else(HashSet::default, |first| dominators[first as usize].clone());
                     for predecessor in incoming {
                         next.retain(|candidate| {
                             dominators[predecessor as usize].contains(candidate)
@@ -9951,7 +10030,7 @@ impl BorrowedElementValidationIndex {
         {
             return None;
         }
-        let mut forward = HashSet::new();
+        let mut forward = HashSet::default();
         let mut work = vec![start];
         while let Some(block) = work.pop() {
             if forward.insert(block) && block != action {
@@ -9961,7 +10040,7 @@ impl BorrowedElementValidationIndex {
         if !forward.contains(&action) {
             return None;
         }
-        let mut reverse = HashSet::new();
+        let mut reverse = HashSet::default();
         let mut work = vec![action];
         while let Some(block) = work.pop() {
             if reverse.insert(block) {
@@ -10038,13 +10117,23 @@ struct FnGen<'c, 'a> {
     /// function/local. Each selected local gets one reusable 64-byte entry alloca; new/load value
     /// maps choose the stack init and consuming runtime entry points.
     stack_header_slots: HashSet<Slot>,
+    stack_header_storage: HashSet<Slot>,
+    /// The longest literal which `==` compares in place, 0 without the bodies of the runtime.
+    str_equal_inline: u64,
     stack_header_new_values: HashMap<ValueId, Slot>,
     stack_header_load_values: HashMap<ValueId, Slot>,
     stack_headers: HashMap<Slot, inkwell::values::PointerValue<'c>>,
     /// Template builders are compiler-internal and unconditionally consumed before their result
-    /// value is published, so each dynamic template expression gets its own reusable entry buffer.
+    /// value is published, and nothing but their own writes runs in between. No two of a function
+    /// are therefore live at once: they share one entry buffer, which holds the header and the
+    /// first [`BUILDER_STORAGE_BYTES`] of the text.
     stack_template_values: HashSet<ValueId>,
-    stack_template_headers: HashMap<ValueId, inkwell::values::PointerValue<'c>>,
+    template_header: Option<inkwell::values::PointerValue<'c>>,
+    /// Set from the initialization of a template to its finish. Beginning another meanwhile
+    /// would initialize the buffer over a live builder, so it is a compile error.
+    template_live: bool,
+    /// The arenas of this function whose header and first block are in its frame.
+    arena_frames: HashMap<ValueId, inkwell::values::PointerValue<'c>>,
     blocks: Vec<BasicBlock<'c>>,
     /// MIR block currently being emitted. Bounds-guarded borrowed element descriptors validate
     /// their successful guard against this action block before codegen forms any pointer.
@@ -10381,9 +10470,47 @@ fn nonnegative_i64_range(ctx: &Context) -> inkwell::values::MetadataValue<'_> {
     ])
 }
 
+/// The bytes which the runtime needs for the header of a builder that does not escape.
+const BUILDER_HEADER_BYTES: u32 = 64;
+
+/// The bytes after the header of a template, or of a local builder which names no capacity,
+/// which hold its text until it outgrows them. A text that fits is never allocated before it is
+/// finished.
+const BUILDER_STORAGE_BYTES: u32 = 256;
+
+/// How many local builders of a function have such storage: each has a slot of its own in the
+/// frame, so without a bound their count would decide how deep a recursion reaches.
+const MAX_BUILDERS_WITH_STORAGE: usize = 8;
+
+/// The bytes which the frame of a function holds for one of its arenas: the header, and the
+/// rest as the first block. An arena is lexical: its handle cannot be returned, stored in a
+/// value which outlives the block, cross FFI or reach another thread, and a closure which
+/// captures it is local to the block as well, so the frame outlives the arena.
+const ARENA_FRAME_BYTES: u32 = 256;
+
+/// How many arenas of a function are in its frame. Each has a slot of its own, so without a
+/// bound their count would decide how deep a recursion reaches.
+const MAX_ARENAS_IN_FRAME: usize = 8;
+
+/// The arenas of `f` which get a slot in its frame, in the order of their values.
+fn arenas_in_frame(f: &Function) -> Vec<ValueId> {
+    let mut arenas: Vec<ValueId> = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| if let Stmt::Let(value, Rvalue::ArenaBegin) = stmt { Some(*value) } else { None })
+        .collect();
+    arenas.sort_unstable();
+    arenas.dedup();
+    arenas.truncate(MAX_ARENAS_IN_FRAME);
+    arenas
+}
+
 #[derive(Default)]
 struct StackHeaderPlan {
     slots: HashSet<Slot>,
+    /// Those of `slots` whose text begins in the slot, after the header.
+    storage: HashSet<Slot>,
     new_values: HashMap<ValueId, Slot>,
     load_values: HashMap<ValueId, Slot>,
     template_values: HashSet<ValueId>,
@@ -10394,9 +10521,9 @@ struct StackHeaderPlan {
 /// value. False negatives retain the boxed ABI; a false positive would return a stack pointer, so
 /// the proof stays intentionally small and auditable.
 fn stack_header_plan(f: &Function) -> StackHeaderPlan {
-    let mut new_defs = HashMap::<ValueId, Ty>::new();
-    let mut load_defs = HashMap::<ValueId, Slot>::new();
-    let mut template_values = HashSet::<ValueId>::new();
+    let mut new_defs = HashMap::<ValueId, Ty>::default();
+    let mut load_defs = HashMap::<ValueId, Slot>::default();
+    let mut template_values = HashSet::<ValueId>::default();
     for block in &f.blocks {
         for stmt in &block.stmts {
             if let Stmt::Let(v, rv) = stmt {
@@ -10419,8 +10546,8 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
         }
     }
 
-    let mut stores = HashMap::<Slot, Vec<ValueId>>::new();
-    let mut bad = HashSet::<Slot>::new();
+    let mut stores = HashMap::<Slot, Vec<ValueId>>::default();
+    let mut bad = HashSet::<Slot>::default();
     for block in &f.blocks {
         for stmt in &block.stmts {
             if let Stmt::Store(slot, op) = stmt
@@ -10442,10 +10569,12 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
     slots.retain(|slot| !bad.contains(slot));
     // One freshly-created pointer may initialize exactly one local exactly once. Re-storing or
     // aliasing it rejects every destination rather than trying to prove mutually-exclusive lives.
-    let mut owner = HashMap::<ValueId, Slot>::new();
+    let mut owner = HashMap::<ValueId, Slot>::default();
     for (&slot, values) in &stores {
         // Assignment constructs the replacement before dropping the old
-        // value. One stack header per slot cannot hold both at once.
+        // value. One stack header per slot cannot hold both at once. A
+        // single store must therefore be the declaration: a lowering that
+        // elides a declaration's store has to reject later assignments.
         if values.len() != 1 {
             bad.insert(slot);
         }
@@ -10499,13 +10628,13 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
             }
         }
     }
-    let mut allowed_loads = HashSet::<ValueId>::new();
+    let mut allowed_loads = HashSet::<ValueId>::default();
 
     for block in &f.blocks {
         for stmt in &block.stmts {
-            match stmt {
-                Stmt::Store(slot, Operand::Value(value)) if owner.get(value) == Some(slot) => {}
-                Stmt::Store(_, op) => reject_header_operand(op, &load_defs, &owner, &mut bad),
+            // The one operand of this statement at which a header may stand.
+            let place = match stmt {
+                Stmt::Store(slot, header @ Operand::Value(value)) if owner.get(value) == Some(slot) => Some(header),
                 Stmt::Let(v, rv) => {
                     // Any builder-typed transform other than a direct new/load can carry a pointer
                     // across a call/branch/return boundary. Reject every candidate of that type.
@@ -10517,117 +10646,44 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                             bad.insert(slot);
                         }
                     }
-                    match rv {
-                        Rvalue::BuilderWriteStr(b, _)
-                        | Rvalue::BuilderWriteInt(b, _)
-                        | Rvalue::BuilderWriteBool(b, _)
-                        | Rvalue::BuilderWriteChar(b, _)
-                        | Rvalue::BuilderWriteFloat(b, _)
-                        | Rvalue::BuilderToString(b) | Rvalue::BuilderLen(b) | Rvalue::BuilderBytes(b) => {
-                            allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
-                        }
-                        Rvalue::BuilderWritePair(b, ..) | Rvalue::BuilderWriteStrIntStr(b, _, _, _) => {
-                            allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad)
-                        }
-                        Rvalue::WriterWriteBuilder(_, b) | Rvalue::FsWriteFileBuilder { builder: b, .. } => {
-                            allow_loaded(b, &load_defs, &owner, &mut allowed_loads, &mut bad);
-                        }
-                        Rvalue::ArrayBuilderPush { builder, .. }
+                    // The operations whose runtime entry uses the header and does not retain it.
+                    let builder = match rv {
+                        Rvalue::BuilderWriteStr(builder, _)
+                        | Rvalue::BuilderWriteInt(builder, _)
+                        | Rvalue::BuilderWriteBool(builder, _)
+                        | Rvalue::BuilderWriteChar(builder, _)
+                        | Rvalue::BuilderWriteFloat(builder, _)
+                        | Rvalue::BuilderWritePair(builder, ..)
+                        | Rvalue::BuilderWriteStrIntStr(builder, ..)
+                        | Rvalue::BuilderToString(builder)
+                        | Rvalue::BuilderLen(builder)
+                        | Rvalue::BuilderBytes(builder)
+                        | Rvalue::WriterWriteBuilder(_, builder)
+                        | Rvalue::FsWriteFileBuilder { builder, .. }
+                        | Rvalue::LogLineBuilder(_, _, builder)
+                        | Rvalue::ArrayBuilderPush { builder, .. }
                         | Rvalue::ArrayBuilderPushStr { builder, .. }
                         | Rvalue::ArrayBuilderAppend { builder, .. }
-                        | Rvalue::ArrayBuilderBuild { builder } | Rvalue::ArrayBuilderLen(builder)
-                        | Rvalue::ArrayBuilderRead { builder, .. } => {
-                            allow_loaded(builder, &load_defs, &owner, &mut allowed_loads, &mut bad);
-                        }
-                        Rvalue::Call(_, args) => {
-                            for op in args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::CallWithCleanup(call) => {
-                            for op in &call.args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        // A hoisted `str_finder` plan (doc-13 §6.6) never holds a builder header; its
-                        // needle/plan/haystack operands are `str` views / an opaque plan pointer.
-                        // Audit them anyway (a header can never be one, so this only ever passes) so
-                        // these do not hit the fail-closed wildcard and needlessly reject unrelated
-                        // stack-header candidates in the same function.
-                        Rvalue::StrFinderNew { needle } => {
-                            reject_header_operand(needle, &load_defs, &owner, &mut bad);
-                        }
-                        Rvalue::StrFinderFind { plan, haystack } => {
-                            reject_header_operand(plan, &load_defs, &owner, &mut bad);
-                            reject_header_operand(haystack, &load_defs, &owner, &mut bad);
-                        }
-                        Rvalue::CallIndirect { callee, args, .. } => {
-                            reject_header_operand(callee, &load_defs, &owner, &mut bad);
-                            for op in args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::CallIndirectWithCleanup(call) => {
-                            reject_header_operand(&call.callee, &load_defs, &owner, &mut bad);
-                            for op in &call.args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::RawCall { callee, args, .. } => {
-                            reject_header_operand(callee, &load_defs, &owner, &mut bad);
-                            for op in args {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::RawPointerLoad { ptr, offset } => {
-                            reject_header_operand(ptr, &load_defs, &owner, &mut bad);
-                            reject_header_operand(offset, &load_defs, &owner, &mut bad);
-                        }
-                        Rvalue::StaticDescriptorView { ptr, .. } => {
-                            reject_header_operand(ptr, &load_defs, &owner, &mut bad);
-                        }
-                        Rvalue::Closure { captures, .. } | Rvalue::SpawnTask { captures, .. } => {
-                            for op in captures {
-                                reject_header_operand(op, &load_defs, &owner, &mut bad);
-                            }
-                        }
-                        Rvalue::Use(op) => reject_header_operand(op, &load_defs, &owner, &mut bad),
-                        Rvalue::BuilderNew { .. }
-                        | Rvalue::ArrayBuilderNew { .. }
-                        | Rvalue::Load(_)
-                        | Rvalue::RawNull
-                        | Rvalue::StrLit(_)
-                        | Rvalue::ConstArray { .. }
-                        | Rvalue::StrClone(_)
-                        | Rvalue::SliceLen(_)
-                        | Rvalue::Bin(..)
-                        | Rvalue::FloatBin { .. }
-                        | Rvalue::FloatFma { .. }
-                        | Rvalue::Cast { .. } => {}
-                        // This is intentionally fail-closed. A new or unaudited rvalue might retain
-                        // a builder operand inside an aggregate even when its result is not itself
-                        // builder-typed. Rejecting every candidate in the function is a harmless
-                        // optimization false negative; silently accepting it could make a stack
-                        // header escape. Add a narrower arm above only after auditing all operands.
-                        _ => bad.extend(slots.iter().copied()),
+                        | Rvalue::ArrayBuilderBuild { builder }
+                        | Rvalue::ArrayBuilderLen(builder)
+                        | Rvalue::ArrayBuilderRead { builder, .. } => Some(builder),
+                        _ => None,
+                    };
+                    if let Some(builder) = builder {
+                        allow_loaded(builder, &load_defs, &owner, &mut allowed_loads, &mut bad);
                     }
+                    builder
                 }
-                _ => {}
-            }
+                _ => None,
+            };
+            // Any other use may retain it, also inside an aggregate whose type is not a builder's.
+            stmt.visit_operands(|op| {
+                if !place.is_some_and(|place| std::ptr::eq(place, op)) {
+                    reject_header_operand(op, &load_defs, &owner, &mut bad);
+                }
+            });
         }
-        match &block.term {
-            Term::Return(Some(op)) => {
-                reject_header_operand(op, &load_defs, &owner, &mut bad);
-            }
-            Term::ReturnWithCleanup(returned) => {
-                reject_header_operand(&returned.0, &load_defs, &owner, &mut bad);
-                reject_header_operand(&returned.1, &load_defs, &owner, &mut bad);
-            }
-            Term::StrMatch { scrutinee, .. } => {
-                reject_header_operand(scrutinee, &load_defs, &owner, &mut bad);
-            }
-            _ => {}
-        }
+        block.term.visit_operands(|op| reject_header_operand(op, &load_defs, &owner, &mut bad));
     }
 
     // A load not consumed by one of the audited non-retaining operations above is an unknown use.
@@ -10651,6 +10707,20 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
             plan.load_values.insert(value, slot);
         }
     }
+    // A capacity which the source names is a buffer that a text of about its size becomes without
+    // a copy, so only a builder without one begins in the slot.
+    let mut storage: Vec<Slot> = f
+        .blocks
+        .iter()
+        .flat_map(|block| &block.stmts)
+        .filter_map(|stmt| match stmt {
+            Stmt::Let(value, Rvalue::BuilderNew { capacity: Operand::Const(Const::Int(0, _)) }) => plan.new_values.get(value).copied(),
+            _ => None,
+        })
+        .collect();
+    storage.sort_unstable();
+    storage.truncate(MAX_BUILDERS_WITH_STORAGE);
+    plan.storage = storage.into_iter().collect();
     plan
 }
 
@@ -10671,6 +10741,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn runtime(&self, key: RuntimeKey) -> FunctionValue<'c> {
         self.runtime_funcs[&key]
+    }
+
+    /// The bytes which the frame holds after the header of the local builder in `slot`.
+    fn header_storage(&self, slot: Slot) -> u32 {
+        if self.stack_header_storage.contains(&slot) { BUILDER_STORAGE_BYTES } else { 0 }
     }
 
     fn apply_native_call_attributes(&self, key: RuntimeKey, call: CallSiteValue<'c>) {
@@ -10779,38 +10854,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         mapping: &[PhysicalPayload<'c>],
         operands: &[Operand],
     ) -> Result<StructValue<'c>, CodegenError> {
-        if mapping.len() != operands.len() {
-            return Err(self.err("tagged payload map arity mismatch"));
-        }
-        let base = self
-            .builder
-            .build_insert_value(aggregate_type.get_poison(), tag, 0, "union.tag")
-            .map_err(|e| self.err(e))?
-            .into_struct_value();
-        let base = finish_union_value(self.builder, base, "union.base.frozen")?;
-        if !mapping.iter().any(|entry| matches!(entry, PhysicalPayload::Stored { .. })) {
-            for operand in operands {
-                let _ = self.operand(operand)?;
-            }
-            return Ok(base);
-        }
-        let scratch = self.alloca_at_entry(aggregate_type.into(), "union.write")?;
-        self.builder.build_store(scratch, base).map_err(|e| self.err(e))?;
-        for (&entry, operand) in mapping.iter().zip(operands) {
-            let value = self.operand(operand)?;
-            if let Some(pointer) = self.union_payload_ptr(aggregate_type, scratch, entry, "union.payload")? {
-                self.builder.build_store(pointer, value).map_err(|e| self.err(e))?;
-            }
-        }
-        finish_union_value(
-            self.builder,
-            self
-            .builder
-            .build_load(aggregate_type, scratch, "union.value")
-            .map_err(|e| self.err(e))?
-            .into_struct_value(),
-            "union.frozen",
-        )
+        let values = operands.iter().map(|operand| self.operand(operand)).collect::<Result<Vec<_>, _>>()?;
+        self.build_union_from_values(aggregate_type, tag, mapping, &values)
     }
 
     fn build_union_from_values(
@@ -10832,18 +10877,28 @@ impl<'c, 'a> FnGen<'c, 'a> {
         if !mapping.iter().any(|entry| matches!(entry, PhysicalPayload::Stored { .. })) {
             return Ok(base);
         }
+        // The base is frozen, so the finished storage is defined once the active
+        // payloads are. Freezing them before the store leaves a value SROA can
+        // forward whole. Integer lanes require it.
+        let defined = freezes_before_store(self.target_data, mapping);
         let scratch = self.alloca_at_entry(aggregate_type.into(), "union.write")?;
         self.builder.build_store(scratch, base).map_err(|e| self.err(e))?;
         for (&entry, &value) in mapping.iter().zip(values) {
             if let Some(pointer) = self.union_payload_ptr(aggregate_type, scratch, entry, "union.payload")? {
+                let value = if defined {
+                    freeze_basic_value(self.builder, value, "union.payload.frozen")?
+                } else {
+                    value
+                };
                 self.builder.build_store(pointer, value).map_err(|e| self.err(e))?;
             }
         }
-        finish_union_value(
-            self.builder,
-            self.builder.build_load(aggregate_type, scratch, "union.value").map_err(|e| self.err(e))?.into_struct_value(),
-            "union.frozen",
-        )
+        let completed = self
+            .builder
+            .build_load(aggregate_type, scratch, "union.value")
+            .map_err(|e| self.err(e))?
+            .into_struct_value();
+        if defined { Ok(completed) } else { finish_union_value(self.builder, completed, "union.frozen") }
     }
 
     fn option_none_value(&self, payload: Scalar) -> Result<StructValue<'c>, CodegenError> {
@@ -13677,13 +13732,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
         // Runtime-owned payloads keep their existing representation. Only a proven-nonescaping
         // header uses caller storage: one conservative 64-byte/16-aligned buffer per local, reused
-        // across reassignments after the previous header has been consumed or dropped.
+        // across reassignments after the previous header has been consumed or dropped. The first
+        // bytes of a text without a capacity follow its header in the same buffer.
         let mut header_slots: Vec<Slot> = self.stack_header_slots.iter().copied().collect();
         header_slots.sort_unstable(); // deterministic IR/object bytes
         for slot in header_slots {
             let ptr = self
                 .builder
-                .build_alloca(self.ctx.i8_type().array_type(64), &format!("header_{slot}"))
+                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES + self.header_storage(slot)), &format!("header_{slot}"))
                 .map_err(|e| self.err(e))?;
             let inst = ptr
                 .as_instruction()
@@ -13691,18 +13747,27 @@ impl<'c, 'a> FnGen<'c, 'a> {
             inst.set_alignment(16).map_err(|e| self.err(e))?;
             self.stack_headers.insert(slot, ptr);
         }
-        let mut template_values: Vec<ValueId> = self.stack_template_values.iter().copied().collect();
-        template_values.sort_unstable();
-        for value in template_values {
+        if !self.stack_template_values.is_empty() {
             let ptr = self
                 .builder
-                .build_alloca(self.ctx.i8_type().array_type(64), &format!("template_header_{value}"))
+                .build_alloca(self.ctx.i8_type().array_type(BUILDER_HEADER_BYTES + BUILDER_STORAGE_BYTES), "template_header")
                 .map_err(|e| self.err(e))?;
             let inst = ptr
                 .as_instruction()
                 .ok_or_else(|| self.err("template header alloca did not yield an instruction"))?;
             inst.set_alignment(16).map_err(|e| self.err(e))?;
-            self.stack_template_headers.insert(value, ptr);
+            self.template_header = Some(ptr);
+        }
+        for value in arenas_in_frame(self.f) {
+            let ptr = self
+                .builder
+                .build_alloca(self.ctx.i8_type().array_type(ARENA_FRAME_BYTES), &format!("arena_{value}"))
+                .map_err(|e| self.err(e))?;
+            let inst = ptr
+                .as_instruction()
+                .ok_or_else(|| self.err("arena alloca did not yield an instruction"))?;
+            inst.set_alignment(16).map_err(|e| self.err(e))?;
+            self.arena_frames.insert(value, ptr);
         }
 
         // One `{ptr,len}` materialization per borrowed header parameter, still in the entry block
@@ -13726,6 +13791,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     fn gen_block(&mut self, b: &Block) -> Result<(), CodegenError> {
+        // A block which lowering made up, or which several exits share, has no line. The one before it
+        // in this list is another path.
+        if b.stmt_lines.first().is_some_and(|&(line, _)| line == 0) {
+            self.set_line(self.fn_line, 0);
+        }
         for (i, s) in b.stmts.iter().enumerate() {
             self.current_mir_statement = Some(i);
             // Anchor this statement's instructions to its source line (opt-in debug info). Keep the
@@ -13968,8 +14038,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let tagged_needs_drop = matches!(
                         ty,
                         Ty::Option(_) | Ty::Result(..) | Ty::Tagged(_)
-                    ) && drop_plan(ty, self.structs, self.tuples, self.enums, self.tagged_defs)
-                        .needs_drop();
+                    ) && align_sema::ty_is_move(ty, self.structs, self.tuples, self.enums, self.tagged_defs);
                     let z: BasicValueEnum = match slot_zero_shape(ty, tagged_needs_drop) {
                         // A builder / writer / reader / buffer / cli / socket / resource handle slot
                         // holds a bare (nullable) handle pointer.
@@ -14154,7 +14223,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                             .build_call(self.runtime(free_key), &[p.into()], "")
                             .map_err(|e| self.err(e))?;
                     } else if matches!(ty, Ty::Option(_) | Ty::Result(..) | Ty::Tagged(_))
-                        && drop_plan(ty, self.structs, self.tuples, self.enums, self.tagged_defs).needs_drop()
+                        && align_sema::ty_is_move(ty, self.structs, self.tuples, self.enums, self.tagged_defs)
                     {
                         // Tagged Drop is tag-switched and recursive. Only the active payload is
                         // inspected, and that payload uses the same destructor as a standalone value.
@@ -15093,10 +15162,13 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .ok_or_else(|| self.err("enum payload did not produce a value"))?
             }
             Rvalue::ArenaBegin => {
-                let cs = self
-                    .builder
-                    .build_call(self.runtime(RuntimeKey::ArenaBegin), &[], "arena")
-                    .map_err(|e| self.err(e))?;
+                let cs = if let Some(storage) = self.arena_frames.get(&result_id).copied() {
+                    let bytes = self.ctx.i64_type().const_int(u64::from(ARENA_FRAME_BYTES), false);
+                    self.builder.build_call(self.runtime(RuntimeKey::ArenaBeginFrame), &[storage.into(), bytes.into()], "arena")
+                } else {
+                    self.builder.build_call(self.runtime(RuntimeKey::ArenaBegin), &[], "arena")
+                }
+                .map_err(|e| self.err(e))?;
                 cs.try_as_basic_value().basic().expect("arena_begin returns a pointer")
             }
             Rvalue::TgBegin => {
@@ -16727,12 +16799,17 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let agg = self.operand_by_value(op)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(agg, 0, "srcptr").map_err(|e| self.err(e))?;
                 let len = self.builder.build_extract_value(agg, 1, "srclen").map_err(|e| self.err(e))?;
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::StrClone), &[ptr.into(), len.into()], "strclone")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("str_clone returns a {ptr,len}")
+                if len.is_int_value() && len.into_int_value().get_zero_extended_constant() == Some(0) {
+                    // The runtime answers an empty text without a buffer: a literal needs no call.
+                    slice_struct_type(self.ctx).const_zero().into()
+                } else {
+                    self.builder
+                        .build_call(self.runtime(RuntimeKey::StrClone), &[ptr.into(), len.into()], "strclone")
+                        .map_err(|e| self.err(e))?
+                        .try_as_basic_value()
+                        .basic()
+                        .expect("str_clone returns a {ptr,len}")
+                }
             }
             Rvalue::CloneIn { value, handle } => {
                 let ty = self.f.operand_ty(value);
@@ -16852,7 +16929,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         self.builder
                             .build_call(
                                 self.runtime(RuntimeKey::BuilderInitStack),
-                                &[header.into(), null.into(), cap.into()],
+                                &[header.into(), null.into(), cap.into(), self.ctx.i64_type().const_int(self.header_storage(slot).into(), false).into()],
                                 "builder.stack",
                             )
                             .map_err(|e| self.err(e))?
@@ -21305,13 +21382,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.build_unreachable().map_err(|e| self.err(e))?;
 
         self.builder.position_at_end(ok_bb);
-        let needs_drop = drop_plan(
+        let needs_drop = align_sema::ty_is_move(
             elem_ty,
             self.structs, self.tuples,
             self.enums,
             self.tagged_defs,
-        )
-        .needs_drop();
+        );
 
         if needs_drop {
             let head = self.ctx.append_basic_block(self.func, "trunc.drop.head");
@@ -21778,7 +21854,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn gen_bin(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         if self.f.operand_ty(a) == Ty::Str {
-            // `==`/`!=` use the length-fast-path `str_eq`; the four ordering ops use the
+            // `==`/`!=` use the length-fast-path `str_equal`; the four ordering ops use the
             // byte-lexicographic `str_cmp` (`Ord(str)`).
             return match op {
                 BinOp::Eq | BinOp::Ne => self.gen_str_eq(op, a, b),
@@ -22417,8 +22493,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
         &mut self,
         plan: &hir::OwnedJsonGraphPlanV4,
     ) -> Result<DescTable<'c>, CodegenError> {
-        let mut subtables = HashMap::new();
-        let mut tables = HashMap::new();
+        let mut subtables = HashMap::default();
+        let mut tables = HashMap::default();
         while tables.len() < plan.records.len() {
             let mut progressed = false;
             for record in plan.records.iter().rev() {
@@ -22881,8 +22957,8 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     /// `json.decode` directly into a `soa<Struct>` (the direct-fill rail): zero the out `{ptr,len}`
-    /// soa-view slot, then call the runtime that counts rows, arena-allocates the columns, and fills
-    /// them — same field table as the AoS path, but it passes the arena handle (the column buffer is
+    /// soa-view slot, then call the runtime that reads the rows once and copies their columns into the
+    /// arena — same field table as the AoS path, but it passes the arena handle (the column buffer is
     /// region-tied) instead of an element stride. The returned soa view is arena-tied (no `Drop`).
     /// Returns the i32 status.
     fn gen_json_decode_soa(&mut self, struct_id: u32, input: &Operand, out: Slot, arena: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
@@ -25038,10 +25114,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Some(op) => self.operand(op)?,
             None => self.ctx.ptr_type(AddressSpace::default()).const_null().into(),
         };
-        // A template/json.encode builder uses the default capacity (0) — static-part presizing is a
-        // separate future opt; the user-facing `builder(capacity)` is the capacity surface.
+        // A template/json.encode builder asks for no capacity: its text begins in the bytes after
+        // its header. The user-facing `builder(capacity)` is the capacity surface.
         let zero = self.ctx.i64_type().const_zero();
-        let header = self.stack_template_headers[&result_id];
+        let storage = self.ctx.i64_type().const_int(u64::from(BUILDER_STORAGE_BYTES), false);
+        let header = self.template_header.filter(|_| self.stack_template_values.contains(&result_id))
+            .ok_or_else(|| self.err("a template without its entry buffer"))?;
+        if std::mem::replace(&mut self.template_live, true) {
+            return Err(self.err("a template begun while another holds the entry buffer"));
+        }
         let limit = json
             .and_then(|(max_bytes, _, _)| max_bytes).map(|max_bytes| self.operand(max_bytes))
             .transpose()?;
@@ -25061,12 +25142,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let (init, init_args) = if let Some((cap, _, _)) = json {
             (
                 RuntimeKey::JsonBuilderInit,
-                vec![header.into(), self.ctx.i32_type().const_int(u64::from(cap.is_some()), false).into(), limit.unwrap_or(zero.into()).into()],
+                vec![header.into(), self.ctx.i32_type().const_int(u64::from(cap.is_some()), false).into(), limit.unwrap_or(zero.into()).into(), storage.into()],
             )
         } else {
             (
                 RuntimeKey::BuilderInitStack,
-                vec![header.into(), arena_ptr.into(), zero.into()],
+                vec![header.into(), arena_ptr.into(), zero.into(), storage.into()],
             )
         };
         let bptr = self
@@ -25448,6 +25529,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .try_as_basic_value()
                 .basic()
                 .ok_or_else(|| self.err("JSON builder finish returned no status value"))?;
+            self.template_live = false;
             return Ok(status);
         }
         let finish = if arena.is_some() {
@@ -25455,13 +25537,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
         } else {
             RuntimeKey::BuilderIntoStringStack
         };
-        Ok(self
+        let text = self
             .builder
             .build_call(self.runtime(finish), &[bptr.into()], "s")
             .map_err(|e| self.err(e))?
             .try_as_basic_value()
             .basic()
-            .expect("builder finish returns a string descriptor"))
+            .expect("builder finish returns a string descriptor");
+        self.template_live = false;
+        Ok(text)
     }
 
     fn array_builder_field_ptr(
@@ -25757,7 +25841,73 @@ impl<'c, 'a> FnGen<'c, 'a> {
         }
     }
 
-    /// `str == str` / `str != str` via the runtime `align_rt_str_eq`.
+    /// Whether two texts are equal. Where the runtime comparison would be inlined, a short literal is
+    /// compared here instead: first the length, then one or two words which may overlap. All others go
+    /// to the runtime.
+    fn str_equal(
+        &mut self,
+        (pa, la): (PointerValue<'c>, IntValue<'c>),
+        (pb, lb): (PointerValue<'c>, IntValue<'c>),
+    ) -> Result<IntValue<'c>, CodegenError> {
+        let known = |len: IntValue<'c>| len.get_zero_extended_constant();
+        let Some(len) = known(lb).or_else(|| known(la)).filter(|&len| len <= self.str_equal_inline) else {
+            let equal = self
+                .builder
+                .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
+                .map_err(|e| self.err(e))?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| self.err("str_eq returned no value"))?
+                .into_int_value();
+            // Not zero: equal.
+            return self
+                .builder
+                .build_int_compare(IntPredicate::NE, equal, self.ctx.i32_type().const_zero(), "eq")
+                .map_err(|e| self.err(e));
+        };
+        let same_length = self.builder.build_int_compare(IntPredicate::EQ, la, lb, "eq.length").map_err(|e| self.err(e))?;
+        if len == 0 {
+            return Ok(same_length);
+        }
+        let start = self.builder.get_insert_block().ok_or_else(|| self.err("no block for a comparison of texts"))?;
+        let bytes = self.ctx.append_basic_block(self.func, "eq.bytes");
+        let done = self.ctx.append_basic_block(self.func, "eq.done");
+        self.builder.build_conditional_branch(same_length, bytes, done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(bytes);
+        // The greatest word which is not longer than the text, at its beginning and at its end.
+        let (word, ty) = match len {
+            1 => (1, self.ctx.i8_type()),
+            2..=3 => (2, self.ctx.i16_type()),
+            4..=7 => (4, self.ctx.i32_type()),
+            _ => (8, self.ctx.i64_type()),
+        };
+        let mut differs: Option<IntValue<'c>> = None;
+        for at in [Some(0), Some(len - word).filter(|&at| at > 0)].into_iter().flatten() {
+            let mut words = [pa, pb].into_iter().map(|text| {
+                let at = self.codec_byte_ptr(text, self.ctx.i64_type().const_int(at, false), "eq.at")?;
+                let load = self.builder.build_load(ty, at, "eq.word").map_err(|e| self.err(e))?;
+                if let Some(load) = load.as_instruction_value() {
+                    load.set_alignment(1).map_err(|e| self.err(e))?;
+                }
+                Ok::<_, CodegenError>(load.into_int_value())
+            });
+            let (Some(a), Some(b)) = (words.next(), words.next()) else { continue };
+            let word = self.builder.build_xor(a?, b?, "eq.xor").map_err(|e| self.err(e))?;
+            differs = Some(match differs {
+                Some(first) => self.builder.build_or(first, word, "eq.or").map_err(|e| self.err(e))?,
+                None => word,
+            });
+        }
+        let differs = differs.ok_or_else(|| self.err("a text without a word"))?;
+        let same = self.builder.build_int_compare(IntPredicate::EQ, differs, ty.const_zero(), "eq.same").map_err(|e| self.err(e))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let equal = self.builder.build_phi(self.ctx.bool_type(), "eq").map_err(|e| self.err(e))?;
+        equal.add_incoming(&[(&self.ctx.bool_type().const_zero(), start), (&same, bytes)]);
+        Ok(equal.as_basic_value().into_int_value())
+    }
+
+    /// `str == str` / `str != str`.
     fn gen_str_eq(&mut self, op: BinOp, a: &Operand, b: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
         let sa = self.operand(a)?.into_struct_value();
         let sb = self.operand(b)?.into_struct_value();
@@ -25768,20 +25918,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let la = ext(self.builder, sa, 1, "la").map_err(|e| self.err(e))?;
         let pb = ext(self.builder, sb, 0, "pb").map_err(|e| self.err(e))?;
         let lb = ext(self.builder, sb, 1, "lb").map_err(|e| self.err(e))?;
-        let r = self
-            .builder
-            .build_call(self.runtime(RuntimeKey::StrEq), &[pa.into(), la.into(), pb.into(), lb.into()], "streq")
-            .map_err(|e| self.err(e))?
-            .try_as_basic_value()
-            .basic()
-            .expect("str_eq returns i32")
-            .into_int_value();
-        let zero = self.ctx.i32_type().const_zero();
-        // r != 0  ⇒  equal.
-        let eq = self
-            .builder
-            .build_int_compare(IntPredicate::NE, r, zero, "eq")
-            .map_err(|e| self.err(e))?;
+        let eq = self.str_equal((pa.into_pointer_value(), la.into_int_value()), (pb.into_pointer_value(), lb.into_int_value()))?;
         let v = match op {
             BinOp::Eq => eq,
             BinOp::Ne => self.builder.build_not(eq, "ne").map_err(|e| self.err(e))?,
@@ -26392,7 +26529,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
     }
 
     fn mir_operand_derives_root(&self, operand: &Operand, root: Slot) -> bool {
-        self.mir_operand_derives_root_inner(operand, root, &mut HashSet::new())
+        self.mir_operand_derives_root_inner(operand, root, &mut HashSet::default())
     }
 
     fn mir_call_invalidates_root(
@@ -27520,7 +27657,7 @@ mod tests {
             math_visibility_record(3, hir::MathFn::Log),
             math_visibility_record(4, hir::MathFn::Log2),
         ];
-        let mut shapes = HashMap::new();
+        let mut shapes = HashMap::default();
         shapes.insert(
             math_visibility_tag(&records[1].function, 2, records[1].operation, records[1].ty),
             (true, false),
@@ -27562,16 +27699,16 @@ mod tests {
 
         let mut malformed = records.clone();
         malformed[1].operation_ordinal = 3;
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         let mut malformed = records.clone();
         malformed[0].operation = hir::MathFn::Sqrt;
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         let mut malformed = records.clone();
         malformed[0].ty = Ty::Vec(Scalar::Float(FloatTy { bits: 16 }), 4);
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         let mut malformed = records;
         malformed[0].source = Some((0, 1));
-        assert!(resolve_math_visibility(malformed, HashMap::new()).is_err());
+        assert!(resolve_math_visibility(malformed, HashMap::default()).is_err());
         Ok(())
     }
 
@@ -30695,6 +30832,33 @@ fn main() -> i32 = 0
             "the negative control must expose LLVM's loaded-pointer exclusion:\n{false_argmem}",
         );
         assert!(!false_argmem.contains("load i32, ptr %payload"));
+    }
+
+    #[test]
+    fn empty_texts_need_no_call_and_nothing_is_freed_for_them() -> Result<(), CodegenError> {
+        // (body, clones in the IR as it is written, clones and frees after the optimization)
+        let cases = [
+            ("a := \"\".clone()\n  return a.len() + n", 0, 0, 0),
+            ("a := (if n > 3 { \"\" } else { \"\" }).clone()\n  return a.len() + n", 1, 1, 1),
+            ("a := \"x\".clone()\n  return a.len() + n", 1, 1, 1),
+            ("a := s.clone()\n  return a.len() + n", 1, 1, 1),
+            ("mut a := \"\".clone()\n  if n > 3 { a = s.clone() }\n  return a.len() + n", 1, 1, 1),
+        ];
+        for (body, written, clones, frees) in cases {
+            let program = mir(&format!("pub fn probe(s: str, n: i64) -> i64 {{\n  {body}\n}}\nfn main() -> i32 = 0\n"));
+            let roots = ["probe".to_string()];
+            let text = |optimized| emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &roots, None);
+            let calls = |text: &str, name: &str| text.lines().filter(|line| line.contains("call ") && line.contains(name)).count();
+            assert_eq!(calls(&text(false)?, "@align_rt_str_clone("), written, "{body}");
+            let after = text(true)?;
+            assert_eq!((calls(&after, "@align_rt_str_clone("), calls(&after, "@align_rt_free(")), (clones, frees), "{body}: {after}");
+        }
+        // A write which only the free follows is dropped, also one of the source: it does not erase.
+        let program = mir("pub fn probe(n: i64) -> i64 {\n  unsafe {\n    p := raw.alloc(8)\n    raw.store(p, 0, n)\n    kept(p)\n    raw.store(p, 0, 0 as i64)\n    raw.free(p)\n  }\n  return n\n}\nextern \"C\" { fn kept(p: raw) -> () }\nfn main() -> i32 = 0\n");
+        let text = |optimized| emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, optimized, &["probe".to_string()], None);
+        let stores = |text: String| text.lines().filter(|line| line.contains(" store i64 ")).count();
+        assert_eq!((stores(text(false)?), stores(text(true)?)), (3, 1), "{}", text(true)?);
+        Ok(())
     }
 
     #[test]
@@ -39399,6 +39563,33 @@ fn main() -> i32 = 0
     }
 
     #[test]
+    fn variants_which_own_the_same_share_one_block_of_their_drop() -> Result<(), CodegenError> {
+        // (variants, those with something to free, the blocks which free it, their frees)
+        let cases = [
+            ("A(string), B(string), C, D(i64), E(string)", 3, 1, 1),
+            ("A(Two), B(Two), C(One), D(One), E", 4, 2, 3),
+            ("A(i64, string), B(f64, string), C(string, i64)", 3, 2, 2),
+            ("A(string, string), B(string)", 2, 2, 3),
+            ("A(array<i64>), B(string)", 2, 2, 2),
+            ("A(Option<string>), B(Option<string>)", 2, 1, 1),
+            // Both are a pointer, and each has a function of its own to free it.
+            ("A(crypto.digest), B(log.logger), C(crypto.digest)", 3, 2, 0),
+        ];
+        for (variants, owned, blocks, frees) in cases {
+            let program = mir(&format!(
+                "import std.crypto\nimport std.log\nOne {{ a: string }}\nTwo {{ a: string, n: i64, b: string }}\nSum {{ {variants} }}\n\
+                 fn probe(value: Sum) -> i32 = 0\nfn main() -> i32 = 0\n"
+            ));
+            let ir = emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &["probe".to_string()], None)?;
+            let count = |part: &str| ir.lines().filter(|line| line.contains(part)).count();
+            let switched = ir.lines().filter(|line| line.contains("label %drop.enum.v") && line.contains("i32 ")).count();
+            let labels = ir.lines().filter(|line| line.starts_with("drop.enum.v")).count();
+            assert_eq!((switched, labels, count("call void @align_rt_free(")), (owned, blocks, frees), "{variants}: {ir}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_tagged_slot_uses_its_recursive_drop_plan() {
         let i32_ty = Ty::Int(IntTy { bits: 32, signed: true });
         let mut program = Program::default();
@@ -41225,8 +41416,14 @@ fn main() -> i32 = 0
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default)
             .map_err(|e| e.to_string())?;
         let data = tm.get_target_data();
-        for (size, anchor, grouped) in [(56, true, false), (64, false, false), (65, true, false),
-                                        (64, true, true), (80, true, true), (5184, true, true)] {
+        let (byte_type, word_type) = (ctx.i8_type(), ctx.i64_type());
+        let group = byte_type.vec_type(8);
+        for (size, anchor, lane) in [
+            (8, false, byte_type.into()), (64, false, byte_type.into()), (12, true, byte_type.into()),
+            (65, true, byte_type.into()), (8, true, word_type.into()), (16, true, word_type.into()),
+            (24, true, group.into()), (64, true, group.into()), (80, true, group.into()), (5184, true, group.into()),
+        ] {
+            let lane: BasicTypeEnum = lane;
             let byte = Scalar::Int(IntTy { bits: 8, signed: false });
             let word = Scalar::Int(IntTy { bits: 64, signed: false });
             let aligned = if anchor { vec![(word, ctx.i64_type().into())] } else { Vec::new() };
@@ -41238,7 +41435,7 @@ fn main() -> i32 = 0
             let storage = fields[1].into_struct_type();
             let payload = storage.get_field_types()[1].into_array_type();
             let align = if anchor { 8 } else { 1 };
-            assert_eq!(payload.get_element_type().is_vector_type(), grouped);
+            assert_eq!(payload.get_element_type(), lane);
             assert_eq!(data.get_abi_size(&payload), u64::from(size));
             assert_eq!(data.get_abi_alignment(&storage), align);
             assert_eq!(data.offset_of_element(&storage, 1), Some(0));
@@ -41277,8 +41474,8 @@ fn main() -> i32 = 0
         let storage = shape.body.get_field_types()[1].into_struct_type();
         assert_eq!(
             storage.print_to_string().to_string(),
-            "{ [0 x { i8, i64 }], [16 x i8] }",
-            "the leading zero-length anchor must align the following byte array without occupying storage"
+            "{ [0 x { i8, i64 }], [2 x i64] }",
+            "the leading zero-length anchor must align the following words without occupying storage"
         );
         assert_eq!((data.get_abi_size(&shape.body), data.get_abi_alignment(&shape.body)), (24, 8));
 
@@ -41322,10 +41519,9 @@ fn main() -> i32 = 0
                     assert!(!body.contains("getelementptr i8, ptr %union.bytes, i64 8"), "the inactive second payload must not be addressed:\n{body}");
                 }
                 if optimized {
-                    assert_eq!(
-                        body.lines().filter(|line| line.trim_start().starts_with("store %Choice ")).count(),
-                        1,
-                        "optimized code may write the returned aggregate once:\n{body}"
+                    assert!(
+                        !body.contains("store ") && !body.contains("alloca ") && !body.contains("bitcast"),
+                        "optimized code must return the value without memory or repacking:\n{body}"
                     );
                 } else {
                     assert_eq!(
@@ -41356,7 +41552,8 @@ fn main() -> i32 = 0
         )
         .unwrap_or_else(|error| panic!("joined Option<string> must lower: {error}"));
         let body = function_body(&llvm, "selected");
-        assert!(body.contains("union.frozen.freeze.1 = freeze"), "Some must freeze inactive payload bytes before the join:\n{body}");
+        assert!(body.contains("union.base.frozen.freeze.1 = freeze"), "Some must freeze inactive payload bytes before the join:\n{body}");
+        assert!(body.contains("union.payload.frozen = freeze"), "Some must freeze its active payload before the store:\n{body}");
         assert!(body.contains("option.none.frozen.freeze.1 = freeze"), "None must use the same frozen construction boundary:\n{body}");
     }
 
@@ -41387,8 +41584,8 @@ fn main() -> i32 = 0
             let body = function_body(&llvm, name);
             assert_eq!(
                 body.matches(" = freeze ").count(),
-                6,
-                "both arms must freeze tag and storage and the stored arm must finalize them in {name}:\n{body}"
+                5,
+                "both arms must freeze tag and storage and the stored arm its payload in {name}:\n{body}"
             );
             let base_freeze = body.find("union.base.frozen.freeze.1 = freeze").unwrap_or_else(|| {
                 panic!("{name} must define inactive bytes before scratch initialization:\n{body}")
@@ -41407,6 +41604,70 @@ fn main() -> i32 = 0
             0,
             "tag-only unions have no inactive storage to freeze:\n{tag_only}"
         );
+    }
+
+    #[test]
+    fn padded_and_long_payloads_freeze_the_completed_union() {
+        let source = "Dense { a: i64, b: i64 }\n\
+            Tail { a: i64, b: i8 }\n\
+            fn dense(v: Dense) -> Option<Dense> = Some(v)\n\
+            fn tail(v: Tail) -> Option<Tail> = Some(v)\n\
+            fn flag(v: bool) -> Option<bool> = Some(v)\n\
+            fn nested(v: Option<i32>) -> Result<Option<i32>, i64> = Ok(v)\n\
+            Packet { id: i64, bytes: [u8; 5184] }\n\
+            fn long(v: Packet) -> Option<Packet> = Some(v)\n\
+            fn main() -> i32 = 0\n";
+        let program = mir(source);
+        let exports = ["dense", "tail", "flag", "nested", "long"].map(String::from);
+        let llvm = emit_llvm_ir(&program, &BuildTarget::Baseline, Profile::Release, false, &exports, None)
+            .unwrap_or_else(|error| panic!("optional payloads must lower: {error}"));
+        for (name, padded) in [("dense", false), ("tail", true), ("flag", true), ("nested", true), ("long", true)] {
+            let body = function_body(&llvm, name);
+            // A long value goes from memory to the result and needs no defined padding.
+            let copied = name == "long";
+            assert_eq!(body.contains("union.frozen.freeze.1 = freeze"), padded && !copied, "{name}:\n{body}");
+            assert_eq!(body.contains("@llvm.memmove.p0.p0.i64(ptr align 8 %union.payload, ptr align 8 %0"), copied, "{name}:\n{body}");
+            assert_eq!(body.contains("%union.write = alloca"), !copied, "{name}:\n{body}");
+            assert_eq!(body.contains("union.payload.frozen = freeze"), !padded, "{name}:\n{body}");
+        }
+    }
+
+    #[test]
+    fn every_byte_coverage_rejects_padding() {
+        let ctx = Context::create();
+        let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default)
+            .unwrap_or_else(|error| panic!("target machine: {error}"));
+        let data = tm.get_target_data();
+        let (byte, half, word) = (ctx.i8_type(), ctx.i32_type(), ctx.i64_type());
+        let pointer = ctx.ptr_type(AddressSpace::default());
+        let tail = ctx.struct_type(&[word.into(), byte.into()], false);
+        let covered: [BasicTypeEnum; 9] = [
+            byte.into(), half.into(), ctx.f32_type().into(), ctx.f64_type().into(), pointer.into(),
+            byte.vec_type(8).into(),
+            ctx.struct_type(&[pointer.into(), word.into()], false).into(),
+            ctx.struct_type(&[half.into(), byte.array_type(4).into()], false).into(),
+            tail.array_type(0).into(),
+        ];
+        let padded: [BasicTypeEnum; 7] = [
+            ctx.bool_type().into(), ctx.i128_type().into(),
+            tail.into(), ctx.struct_type(&[byte.into(), word.into()], false).into(), tail.array_type(2).into(),
+            ctx.struct_type(&[word.into(), tail.into()], false).into(),
+            ctx.bool_type().vec_type(8).into(),
+        ];
+        // Doubling an empty struct thirty times must not be walked in full.
+        let mut empty = ctx.struct_type(&[], false);
+        for _ in 0..30 {
+            empty = ctx.struct_type(&[empty.into(), empty.into()], false);
+        }
+        assert!(exceeds_parts(empty.into(), &mut 16));
+        assert!(exceeds_parts(word.array_type(u32::MAX).into(), &mut 16));
+        assert!(!exceeds_parts(word.array_type(15).into(), &mut 16));
+        for ty in covered {
+            assert!(covers_every_byte(&data, ty), "{ty}");
+        }
+        for ty in padded {
+            assert!(!covers_every_byte(&data, ty), "{ty}");
+        }
     }
 
     #[test]
@@ -41984,7 +42245,7 @@ fn main() -> i32 = 0
         // Build the LLVM struct types exactly as `codegen` does (opaque, then body via the shared
         // `set_struct_body` — the same size-padding path production uses). Enum types are built first
         // (as literal `{ i32, payloads }` structs) so a struct field of enum type resolves.
-        let no_tagged_shapes = HashMap::new();
+        let no_tagged_shapes = HashMap::default();
         let no_tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &no_tagged_shapes, target_data: &td };
         let struct_types: Vec<StructType> = structs.iter().map(|s| ctx.opaque_struct_type(&s.name)).collect();
         let enum_types: Vec<StructType> = enums.iter().map(|e| ctx.opaque_struct_type(&e.name)).collect();
@@ -42083,7 +42344,7 @@ fn main() -> i32 = 0
                     .map(|structure| ctx.opaque_struct_type(&structure.name))
                     .collect::<Vec<_>>();
                 let mut layouts = align_sema::TypeLayoutCache::new(&structs, &[], &[], &[]);
-                let no_tagged_shapes = HashMap::new();
+                let no_tagged_shapes = HashMap::default();
                 let no_tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &no_tagged_shapes, target_data: &target_data };
                 for (structure, llvm_ty) in structs.iter().zip(&struct_types) {
                     let permutation = logical_to_physical(structure, &mut layouts);
@@ -42810,12 +43071,57 @@ fn main() -> i32 = 0
     }
 
     #[test]
-    fn unaudited_rvalue_wrapping_builder_rejects_stack_header() {
+    fn arenas_begin_in_the_frame_up_to_their_bound() {
+        // Plan 424. One arena inside another, one in a loop, and more than the frame holds.
+        let block = |i: usize| format!("  arena {{ b := heap.new({i})\n    sum = sum + b.get() }}\n");
+        let blocks: String = (0..MAX_ARENAS_IN_FRAME + 2).map(block).collect();
+        let source = format!(
+            "fn many() -> i64 {{\n  mut sum := 0\n{blocks}  return sum\n}}\n\
+             fn nested(n: i64) -> i64 {{\n  mut sum := 0\n  mut i := 0\n  loop {{\n    if i >= n {{ break }}\n    arena {{\n      a := heap.new(i)\n      arena {{ b := heap.new(a.get())\n        sum = sum + b.get() }}\n    }}\n    i = i + 1\n  }}\n  return sum\n}}\n\
+             fn main() -> i32 = (many() + nested(3)) as i32\n"
+        );
+        let out = ir(&source);
+        let slot = format!("= alloca [{ARENA_FRAME_BYTES} x i8], align 16");
+        let framed = format!(", i64 {ARENA_FRAME_BYTES})");
+        for (name, in_frame, of_their_own) in [("many", MAX_ARENAS_IN_FRAME, 2), ("nested", 2, 0)] {
+            let body = function_body(&out, name);
+            let begins: Vec<&str> = body.lines().filter(|line| line.contains("call ptr @align_rt_arena_begin_frame(ptr %arena_")).collect();
+            assert_eq!(body.matches(&slot).count(), in_frame, "{name}:\n{body}");
+            assert_eq!(begins.len(), in_frame, "{name}:\n{body}");
+            assert!(begins.iter().all(|line| line.ends_with(&framed)), "{name}:\n{body}");
+            // Each begins in a slot of its own.
+            let mut slots: Vec<&str> = begins.iter().filter_map(|line| line.split("(ptr ").nth(1)).collect();
+            slots.sort_unstable();
+            slots.dedup();
+            assert_eq!(slots.len(), in_frame, "{name}:\n{body}");
+            // Generated code names a slot where it is made and where its arena begins, and
+            // nowhere else: `noalias` on the allocations of the arena, which lie in the slot,
+            // holds only while no access of the function goes through the slot itself.
+            for slot in &slots {
+                let slot = slot.split(',').next().unwrap_or_default();
+                let uses = body.lines().filter(|line| line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '%')).any(|word| word == slot));
+                assert_eq!(uses.count(), 2, "{name} {slot}:\n{body}");
+            }
+            assert_eq!(body.matches("call ptr @align_rt_arena_begin()").count(), of_their_own, "{name}:\n{body}");
+            assert_eq!(body.matches("call void @align_rt_arena_end(").count(), in_frame + of_their_own, "{name}:\n{body}");
+            // The slots are in the entry block, so a loop does not grow the frame.
+            let entry = body.split("\n\n").next().unwrap_or_default();
+            assert_eq!(entry.matches(&slot).count(), in_frame, "{name}:\n{body}");
+        }
+        // The storage is written by the runtime, so its declaration claims nothing about it.
+        assert!(out.contains("declare ptr @align_rt_arena_begin_frame(ptr, i64) #"), "{out}");
+    }
+
+    #[test]
+    fn stack_header_audit_rejects_only_the_wrapped_builder() {
+        use align_mir::TemplatePiece;
         // Build deliberately invalid future-shaped MIR: sema currently forbids Builder inside an
-        // Option, but a newly-added aggregate rvalue must fail closed here until its operands are
-        // audited. This pins the safety property independently of today's surface type limits.
+        // Option. A header among the operands of anything but a builder operation rejects its own
+        // slot and no other. This pins the safety property independently of today's surface type
+        // limits. The traversal of the operands is emitted by the MIR declarations, so these cases
+        // stand for the ways an operand can lie in a statement, not for every variant.
         let i64_ty = Ty::Int(IntTy { bits: 64, signed: true });
-        let f = Function {
+        let mut f = Function {
             name: program_call("future_wrapper"),
             params: vec![],
             param_modes: vec![],
@@ -42824,18 +43130,23 @@ fn main() -> i32 = 0
             return_region: hir::ReturnRegionSummary::None,
             ret: Ty::Unit,
             return_cleanup: hir::ReturnCleanupAbi::None,
-            slots: vec![Ty::Builder],
-            slot_align: vec![None],
-            value_tys: vec![Ty::Builder, Ty::Builder, Ty::Unit],
+            slots: vec![Ty::Builder; 2],
+            slot_align: vec![None; 2],
+            value_tys: vec![Ty::Builder, Ty::Builder, Ty::Unit, Ty::Builder, i64_ty, i64_ty],
             blocks: vec![Block {
                 id: 0,
                 stmts: vec![
                     Stmt::Let(0, Rvalue::BuilderNew { capacity: Operand::Const(Const::Int(0, i64_ty)) }),
                     Stmt::Store(0, Operand::Value(0)),
+                    Stmt::Let(3, Rvalue::BuilderNew { capacity: Operand::Const(Const::Int(0, i64_ty)) }),
+                    Stmt::Store(1, Operand::Value(3)),
                     Stmt::Let(1, Rvalue::Load(0)),
-                    Stmt::Let(2, Rvalue::OptionSome(Operand::Value(1))),
+                    // The load is consumed, so only the operands of the last statement and of the
+                    // terminator can reject slot 0.
+                    Stmt::Let(2, Rvalue::BuilderWriteStr(Operand::Value(1), Operand::Const(Const::Unit))),
+                    Stmt::Let(4, Rvalue::TimeNow),
                 ],
-                stmt_lines: vec![(0, 0); 4],
+                stmt_lines: vec![(0, 0); 7],
                 term: Term::Return(None),
             }],
             entry: 0,
@@ -42844,7 +43155,165 @@ fn main() -> i32 = 0
             exportable: false,
             available_externally: false,
         };
-        assert!(stack_header_plan(&f).slots.is_empty(), "an unaudited wrapper must retain the boxed ABI");
+        let slots = |f: &Function| {
+            let mut slots: Vec<_> = stack_header_plan(f).slots.into_iter().collect();
+            slots.sort_unstable();
+            slots
+        };
+        // An operation without operands has no edge to either.
+        assert_eq!(slots(&f), [0, 1]);
+        let place = Operand::BorrowedPlace(Box::new(align_mir::BorrowedPlace {
+            slot: 0,
+            path: vec![],
+            ty: Ty::Builder,
+            cleanup: None,
+        }));
+        for header in [Operand::Value(1), Operand::Value(0), place] {
+            for at in 0..4 {
+                let op = |i| if i == at { header.clone() } else { Operand::Const(Const::Int(0, i64_ty)) };
+                let (scalar, elem, be, out) = (i64_ty, i64_ty, false, 0);
+                for (operands, wrap) in [
+                    (1, Rvalue::OptionSome(op(0))),
+                    (2, Rvalue::MakeTuple { tuple_id: 0, elems: vec![op(0), op(1)] }),
+                    (1, Rvalue::StrClone(op(0))),
+                    (1, Rvalue::BufferBytes(op(0))),
+                    (1, Rvalue::BufferLen(op(0))),
+                    (1, Rvalue::BufferCapacity(op(0))),
+                    (2, Rvalue::MakeError { enum_id: 0, tag: op(0), code: op(1) }),
+                    (2, Rvalue::StrPredicate { kind: hir::StrPredKind::Contains, haystack: op(0), needle: op(1) }),
+                    (1, Rvalue::StrTrim { kind: hir::StrTrimKind::Both, recv: op(0) }),
+                    (1, Rvalue::StrParseI64 { input: op(0), out }),
+                    (1, Rvalue::Utf8Valid { data: op(0) }),
+                    (1, Rvalue::BytesAsStr { bytes: op(0), out }),
+                    (3, Rvalue::BytesSet { bytes: op(0), offset: op(1), value: op(2), scalar, be }),
+                    (2, Rvalue::BytesFill { bytes: op(0), value: op(1), scalar, be }),
+                    (2, Rvalue::BytesCopyFrom { dst: op(0), src: op(1) }),
+                    (4, Rvalue::BufferNew { capacity: op(0), fill: Some(op(1)), alignment: op(2), pages: op(3) }),
+                    (4, Rvalue::BufferTryNew { capacity: op(0), fill: Some(op(1)), alignment: op(2), pages: op(3), out }),
+                    (2, Rvalue::BufferPut { buffer: op(0), value: op(1), scalar, be }),
+                    (2, Rvalue::BufferAppend { buffer: op(0), data: op(1) }),
+                    (3, Rvalue::BufferAppendFilled { buffer: op(0), length: op(1), value: op(2) }),
+                    (1, Rvalue::HeapAllocBuf { count: op(0), elem }),
+                    (2, Rvalue::ArenaAlloc { handle: op(0), count: op(1), elem }),
+                    (2, Rvalue::MakeDynArray { ptr: op(0), len: op(1) }),
+                    (2, Rvalue::IndexPtr { base: op(0), index: op(1), struct_id: 0 }),
+                    (2, Rvalue::JsonDoc { input: op(0), arena: op(1), out }),
+                    (1, Rvalue::JsonDocKind { doc: op(0) }),
+                    (1, Rvalue::JsonDocLen { doc: op(0) }),
+                    (2, Rvalue::JsonDocGet { doc: op(0), key: op(1), out }),
+                    (2, Rvalue::JsonDocAt { doc: op(0), index: op(1), out }),
+                    (2, Rvalue::JsonDocKey { doc: op(0), index: op(1), out }),
+                    (1, Rvalue::JsonDocAsStr { doc: op(0), out }),
+                    (1, Rvalue::JsonDocAsScalar { scalar, doc: op(0), out }),
+                    (2, Rvalue::JsonDocCollect { kind: hir::JsonDocCollection::Values, doc: op(0), arena: op(1), out }),
+                    // In a list of pieces, in an option, in both, and beside the builder on which
+                    // an operation acts.
+                    (3, Rvalue::JsonEncode { pieces: vec![TemplatePiece::PopComma, TemplatePiece::StrHole(op(0))], max_bytes: Some(op(1)), options: Some(op(2)), out }),
+                    (2, Rvalue::Template(vec![TemplatePiece::OptionField { opt: op(0), name: String::new() }], Some(op(1)))),
+                    (1, Rvalue::BuilderWriteStr(Operand::Value(5), op(0))),
+                    (2, Rvalue::BuilderWritePair(Operand::Value(5), op(0), op(1))),
+                    (1, Rvalue::WriterWriteBuilder(op(0), Operand::Value(5))),
+                    (2, Rvalue::LogLineBuilder(op(0), op(1), Operand::Value(5))),
+                    (1, Rvalue::ArrayBuilderPush { builder: Operand::Value(5), value: op(0), scalar }),
+                ] {
+                    if at < operands {
+                        f.blocks[0].stmts[6] = Stmt::Let(2, wrap);
+                        assert_eq!(slots(&f), [1], "{:?}", f.blocks[0].stmts[6]);
+                    }
+                }
+                for (operands, stmt) in [
+                    (1, Stmt::Store(1, op(0))),
+                    (1, Stmt::StoreField(1, vec![0], op(0))),
+                    (3, Stmt::RawStore { ptr: op(0), offset: op(1), value: op(2) }),
+                    (1, Stmt::DropValue(op(0))),
+                ] {
+                    if at < operands {
+                        // A second store into the slot of the other builder rejects that one too.
+                        let left: &[Slot] = if matches!(stmt, Stmt::Store(..)) { &[] } else { &[1] };
+                        f.blocks[0].stmts[6] = stmt;
+                        assert_eq!(slots(&f), left, "{:?}", f.blocks[0].stmts[6]);
+                    }
+                }
+            }
+            f.blocks[0].stmts[6] = Stmt::Let(4, Rvalue::TimeNow);
+            f.blocks[0].term = Term::Return(Some(header));
+            assert_eq!(slots(&f), [1], "returned");
+            f.blocks[0].term = Term::Return(None);
+        }
+        // The header as the text of the operation on itself: one place is not every place.
+        f.blocks[0].stmts[6] = Stmt::Let(2, Rvalue::BuilderWriteStr(Operand::Value(1), Operand::Value(1)));
+        assert_eq!(slots(&f), [1]);
+        // Each operation whose entry only uses the header is the one consumer of the load.
+        f.blocks[0].stmts[6] = Stmt::Let(4, Rvalue::TimeNow);
+        let (elem, scalar, none) = (i64_ty, i64_ty, || Operand::Const(Const::Unit));
+        let header = || Operand::Value(1);
+        for operation in [
+            Rvalue::BuilderWriteStr(header(), none()),
+            Rvalue::BuilderWriteInt(header(), none()),
+            Rvalue::BuilderWriteBool(header(), none()),
+            Rvalue::BuilderWriteChar(header(), none()),
+            Rvalue::BuilderWriteFloat(header(), none()),
+            Rvalue::BuilderWritePair(header(), none(), none()),
+            Rvalue::BuilderWriteStrIntStr(header(), none(), none(), none()),
+            Rvalue::BuilderToString(header()),
+            Rvalue::BuilderLen(header()),
+            Rvalue::BuilderBytes(header()),
+            Rvalue::WriterWriteBuilder(none(), header()),
+            Rvalue::FsWriteFileBuilder { path: none(), builder: header() },
+            Rvalue::LogLineBuilder(none(), none(), header()),
+            Rvalue::ArrayBuilderPush { builder: header(), value: none(), scalar },
+            Rvalue::ArrayBuilderPushStr { builder: header(), value: none() },
+            Rvalue::ArrayBuilderAppend { builder: header(), data: none() },
+            Rvalue::ArrayBuilderBuild { builder: header() },
+            Rvalue::ArrayBuilderLen(header()),
+            Rvalue::ArrayBuilderRead { builder: header(), index: none(), elem },
+        ] {
+            f.blocks[0].stmts[5] = Stmt::Let(2, operation);
+            assert_eq!(slots(&f), [0, 1], "{:?}", f.blocks[0].stmts[5]);
+        }
+        // A load which nothing consumes is an unknown use.
+        f.blocks[0].stmts.truncate(5);
+        f.blocks[0].stmt_lines.truncate(5);
+        assert_eq!(slots(&f), [1]);
+    }
+
+    #[test]
+    fn stack_headers_survive_ordinary_operations() {
+        let source = r#"Row { ids: array<i64>, name: string }
+fn next(x: i64) -> Result<i64, Error> {
+  if x < 0 { return Err(Error.Invalid) }
+  return Ok(x + 1)
+}
+fn copy(borrow row: Row, bytes: slice<u8>) -> Result<array<i64>, Error> {
+  mut out: array_builder<i64> := array_builder(row.ids.len())
+  text := builder()
+  mut index := 0
+  loop {
+    if index >= row.ids.len() { break }
+    out.push(next(row.ids[index])? + bytes.u8(index) as i64)
+    text.write(row.name[index..index + 1])
+    index = index + 1
+  }
+  if text.to_string().starts_with("x") { return Err(Error.Invalid) }
+  return Ok(out.build().sort())
+}
+fn main() -> i32 = 0
+"#;
+        let headers = |source: &str| {
+            let out = ir(source);
+            ["builder", "array_builder"].map(|family| {
+                (
+                    out.matches(&format!("call ptr @align_rt_{family}_init_stack(")).count(),
+                    out.matches(&format!("call ptr @align_rt_{family}_new(")).count(),
+                )
+            })
+        };
+        assert_eq!(headers(source), [(1, 0), (1, 0)]);
+        // A header given to user code stays boxed. The other one is unaffected.
+        let passed = source
+            .replace("fn copy", "fn pass(b: array_builder<i64>) -> array_builder<i64> = b\nfn copy")
+            .replace("return Ok(out.build()", "mut moved := pass(out)\n  return Ok(moved.build()");
+        assert_eq!(headers(&passed), [(1, 0), (0, 1)]);
     }
 
     #[test]
@@ -43067,15 +43536,16 @@ fn main() -> i32 = 0
              }\n",
         );
         assert_eq!(
-            out.matches("alloca [64 x i8], align 16").count(),
-            2,
-            "each dynamic template expression needs one reusable entry buffer:\n{out}"
+            (out.matches("alloca [320 x i8], align 16").count(), out.matches("alloca [64 x i8], align 16").count()),
+            (1, 0),
+            "the templates of a function share one entry buffer for a header and its storage:\n{out}"
         );
         assert_eq!(
-            out.matches("call ptr @align_rt_builder_init_stack(").count(),
+            out.matches("call ptr @align_rt_builder_init_stack(ptr %template_header, ").count(),
             2,
             "both internal template builders must initialize in place:\n{out}"
         );
+        assert_eq!(out.matches(", i64 0, i64 256)").count(), 2, "both begin in the storage after the header:\n{out}");
         assert!(
             out.contains("call { ptr, i64 } @align_rt_builder_into_string_stack("),
             "arena-free template must consume its in-place header into the synthetic owner:\n{out}"
@@ -43085,6 +43555,69 @@ fn main() -> i32 = 0
             "arena template must consume its in-place header into arena storage:\n{out}"
         );
         assert!(!out.contains("call ptr @align_rt_builder_new("), "internal template headers never need a Box:\n{out}");
+    }
+
+    /// The count of storage bytes which an initialization passes is the count its slot has: 256
+    /// after the header of a template, of `json.encode` and of a local builder without a
+    /// capacity, none after that of one which names it.
+    #[test]
+    fn builder_storage_counts_match_their_slots() {
+        let out = ir(
+            "import core.json\n\
+             P { x: i64 }\n\
+             fn local() -> i64 {\n\
+               b := builder(8)\n\
+               b.write(\"x\")\n\
+               s := b.to_string()\n\
+               return s.len()\n\
+             }\n\
+             fn main() -> Result<(), Error> {\n\
+               n := local()\n\
+               t := template \"n={n}\"\n\
+               p := P { x: n }\n\
+               j := json.encode(p)?\n\
+               k := json.encode_bounded(p, 64)?\n\
+               print(t.len() + j.len() + k.len())\n\
+               return Ok(())\n\
+             }\n",
+        );
+        let calls = |prefix: &str| out.lines().filter(|line| line.contains(prefix)).map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+        let local = calls("@align_rt_builder_init_stack(ptr %header_");
+        assert!(local.len() == 1 && local[0].ends_with(", ptr null, i64 8, i64 0)"), "a local builder has no storage:\n{local:?}\n{out}");
+        let template = calls("@align_rt_builder_init_stack(ptr %template_header, ");
+        assert!(template.len() == 1 && template[0].ends_with(", i64 0, i64 256)"), "{template:?}\n{out}");
+        let json = calls("@align_rt_json_builder_init(ptr %template_header, ");
+        assert!(json.len() == 2 && json.iter().all(|call| call.ends_with(", i64 256)")), "{json:?}\n{out}");
+        assert_eq!(out.matches("call ptr @align_rt_json_builder_init(").count() + out.matches("call ptr @align_rt_builder_init_stack(").count(), 4, "{out}");
+        assert_eq!(
+            (out.matches("%template_header = alloca [320 x i8], align 16").count(), out.matches(" = alloca [320 x i8]").count()),
+            (1, 1),
+            "one slot of a header and 256 bytes:\n{out}"
+        );
+        assert_eq!(out.matches(" = alloca [64 x i8], align 16").count(), 1, "one slot of a header alone:\n{out}");
+
+        // The ninth builder of a function has a header alone, and so has an array builder.
+        let mut source = String::from("fn many(n: i64) -> i64 {\n  mut a: array_builder<i64> := array_builder()\n  a.push(n)\n");
+        for i in 0..9 {
+            source.push_str(&format!("  b{i} := builder()\n  b{i}.write_int(n)\n"));
+        }
+        source.push_str("  return a.build().len()");
+        for i in 0..9 {
+            source.push_str(&format!(" + b{i}.to_string().len()"));
+        }
+        source.push_str("\n}\nfn main() -> i32 = 0\n");
+        let out = ir(&source);
+        let count = |text: &str| out.matches(text).count();
+        assert_eq!((count(" = alloca [320 x i8], align 16"), count(" = alloca [64 x i8], align 16")), (8, 2), "{out}");
+        assert_eq!((count(", ptr null, i64 0, i64 256)"), count(", ptr null, i64 0, i64 0)")), (8, 1), "{out}");
+        for line in out.lines().filter(|line| line.contains("call ptr @align_rt_builder_init_stack(ptr %header_")) {
+            let slot = line.split("(ptr %").nth(1).and_then(|rest| rest.split(',').next()).unwrap_or_default();
+            let size = if line.ends_with(", i64 256)") { 320 } else { 64 };
+            assert_eq!(count(&format!("%{slot} = alloca [{size} x i8], align 16")), 1, "{line}\n{out}");
+        }
+        // The builder without storage is the last which the function declares.
+        let last = out.lines().filter(|line| line.contains("call ptr @align_rt_builder_init_stack(ptr %header_")).last();
+        assert!(last.is_some_and(|line| line.ends_with(", i64 0)")), "{last:?}\n{out}");
     }
 
     #[test]
@@ -43136,6 +43669,10 @@ fn main() -> i32 = 0
             free_attrs.contains("memory(argmem: readwrite, inaccessiblemem: readwrite)"),
             "free memory encoding drifted:\n{free_attrs}"
         );
+        // The free is one to LLVM as well. No allocator is, so no allocation can disappear.
+        assert!(free_attrs.contains("allockind(\"free\")"), "{free_attrs}");
+        assert!(out.contains("declare void @align_rt_free(ptr allocptr captures(none))"), "{out}");
+        assert_eq!(out.lines().filter(|line| line.starts_with("attributes") && line.contains("allockind")).count(), 1, "{out}");
         let scalar_ctx = Context::create();
         let scalar_module = scalar_ctx.create_module("runtime_effect_scalar_pin");
         let scalar = runtime_abi::unkeyed_runtime_abi(
@@ -43748,7 +44285,7 @@ fn main() -> i32 = 0
 
         let stem = "align_gen$probe";
         let maximum = format!("{stem}${}", u64::MAX);
-        let mut reserved = HashMap::from([(maximum.clone(), "extern".to_owned())]);
+        let mut reserved = HashMap::from_iter([(maximum.clone(), "extern".to_owned())]);
         let error = probe_generated_name(stem, &mut reserved, u64::MAX)
             .expect_err("an occupied maximum probe must fail without wrapping");
         assert_lowering(
@@ -44160,7 +44697,7 @@ fn main() -> i32 = 0
         let mut layouts = align_sema::TypeLayoutCache::new(&program.structs, &[], &program.enums, &[]);
         let permutation = logical_to_physical(definition, &mut layouts);
         let event = context.opaque_struct_type("watch_event");
-        let bodies = HashMap::new();
+        let bodies = HashMap::default();
         let tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &bodies, target_data: &data };
         let enums = vec![shape.body; program.enums.len()];
         set_struct_body(&context, event, definition, &permutation, &[event], &enums, tagged, &data);
@@ -44180,7 +44717,7 @@ fn main() -> i32 = 0
         let mut layouts = align_sema::TypeLayoutCache::new(&definitions, &[], &[], &[]);
         let permutation = logical_to_physical(&definitions[0], &mut layouts);
         let structure = context.opaque_struct_type("host_info");
-        let bodies = HashMap::new();
+        let bodies = HashMap::default();
         let tagged = TaggedTypes { tuples: &[], shells: &[], by_shape: &bodies, target_data: &data };
         set_struct_body(&context, structure, &definitions[0], &permutation, &[structure], &[], tagged, &data);
         assert_eq!((data.get_abi_size(&structure), data.get_abi_alignment(&structure)), (88,8));
@@ -44255,7 +44792,7 @@ fn main() -> i32 = 0
         }
         let base = mir(&source);
         assert!(validate_mir_producers(&base).is_ok());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (fi, function) in base.fns.iter().enumerate() {
             for (bi, block) in function.blocks.iter().enumerate() {
                 for (si, statement) in block.stmts.iter().enumerate() {
@@ -44426,6 +44963,28 @@ fn main() -> i32 = 0
         let ir = module.print_to_string().to_string();
         assert!(!ir.contains("!dbg !{}"), "module contains invalid empty !dbg attachment:\n{ir}");
         assert!(module.verify().is_ok());
+    }
+    /// A block without lines, as the cleanup which several exits share, has the line of the function
+    /// and not that of the block which stands before it.
+    #[test]
+    fn blocks_without_lines_have_the_line_of_the_function() {
+        let mut program = mir("fn f(n: i64) -> i64 {\n  s := \"a\".clone()\n  if n == 1 { return 2 }\n  return 3\n}\nfn main() -> i32 = 0\n");
+        for (line, block) in program.fns.iter_mut().flat_map(|function| (20..).zip(&mut function.blocks)) {
+            let shared = block.stmts.iter().any(|stmt| matches!(stmt, Stmt::Drop(_)));
+            block.stmt_lines = vec![if shared { (0, 0) } else { (line, 1) }; block.stmts.len()];
+        }
+        let ctx = Context::create();
+        let module = ctx.create_module("shared_lines");
+        let target = BuildTarget::Baseline;
+        let tm = create_target_machine(&target, inkwell::OptimizationLevel::None).unwrap_or_else(|error| panic!("{error:?}"));
+        let debug = DebugInfo { file: "test.align".into(), directory: ".".into() };
+        build_module(&ctx, &module, &program, &tm, Some(&debug), &[], false, ModuleScope::Whole).unwrap_or_else(|error| panic!("{error:?}"));
+        let ir = module.print_to_string().to_string();
+        let frees: Vec<_> = ir.lines().filter(|line| line.contains("call void @align_rt_free")).filter_map(|line| line.rsplit_once("!dbg ")).collect();
+        assert!(!frees.is_empty(), "{ir}");
+        for (_, location) in frees {
+            assert!(ir.contains(&format!("{location} = !DILocation(line: 20, scope")), "{location}\n{ir}");
+        }
     }
     #[test]
     fn stream_codec_mir_signature_matrix() {

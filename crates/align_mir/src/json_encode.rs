@@ -1,7 +1,7 @@
 //! Structural JSON validation for the checked encoder's symbolic output stream.
 //! Dynamic pieces denote complete values; optional fields share a trailing-comma protocol.
 use crate::TemplatePiece;
-use std::collections::HashSet;
+use align_hash::HashSet;
 
 #[derive(Clone, Copy)]
 enum Event<'a> {
@@ -302,7 +302,7 @@ pub fn json_encode_sequence_is_valid(pieces: &[TemplatePiece]) -> bool {
                     stack.push(Frame::Object {
                         phase: Phase::First,
                         optional: false,
-                        keys: HashSet::new(),
+                        keys: HashSet::default(),
                     });
                 }
                 Event::Byte(b'[') => {

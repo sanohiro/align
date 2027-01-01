@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use align_hash::{HashMap, HashSet};
 
 use align_sema::Ty;
 
@@ -17,8 +17,8 @@ pub(crate) fn infer(program: &mut Program) {
     for function in &mut program.fns {
         function.cold = false;
     }
-    let mut calls: HashMap<ProgramCall, Vec<CallSite>> = HashMap::new();
-    let mut address_taken = HashSet::new();
+    let mut calls: HashMap<ProgramCall, Vec<CallSite>> = HashMap::default();
+    let mut address_taken = HashSet::default();
     let exceptional_regions = program
         .fns
         .iter()
@@ -153,88 +153,115 @@ fn exceptional_region(function: &Function) -> HashSet<u32> {
     // No exceptional successor can dominate a block when no edge records seed the region.
     // Avoid computing the complete dominator relation for ordinary control flow.
     if function.exceptional_edges.is_empty() {
-        return HashSet::new();
+        return HashSet::default();
     }
     let count = function.blocks.len();
     let reached = reachable(function);
     if count == 0 || reached.len() != count {
-        return HashSet::new();
+        return HashSet::default();
     }
+    let mut successors = Vec::with_capacity(count);
     let mut predecessors = vec![Vec::new(); count];
-    for block in &function.blocks {
-        let successors = match block.term {
-            Term::Goto(next) => vec![next],
-            Term::Branch(_, yes, no) => vec![yes, no],
-            Term::StrMatch { ref cases, otherwise, .. } => cases
-                .iter()
-                .map(|(_, target)| *target)
-                .chain(std::iter::once(otherwise))
-                .collect(),
-            Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => Vec::new(),
-        };
-        for target in successors {
-            let Some(incoming) = predecessors.get_mut(target as usize) else {
-                return HashSet::new();
-            };
-            incoming.push(block.id);
+    for (id, block) in function.blocks.iter().enumerate() {
+        let next = if reached[id] { successor_blocks(&block.term) } else { Vec::new() };
+        for target in &next {
+            predecessors[*target as usize].push(id);
+        }
+        successors.push(next);
+    }
+    // Reverse postorder, so that every block but a loop header follows its predecessors.
+    let entry = function.entry as usize;
+    let mut order = Vec::with_capacity(count);
+    let mut visited = vec![false; count];
+    visited[entry] = true;
+    let mut pending = vec![(entry, 0)];
+    while let Some((id, next)) = pending.last_mut() {
+        if let Some(target) = successors[*id].get(*next) {
+            *next += 1;
+            let target = *target as usize;
+            if !std::mem::replace(&mut visited[target], true) {
+                pending.push((target, 0));
+            }
+        } else {
+            order.push(*id);
+            pending.pop();
         }
     }
-    let universe = reached
-        .iter()
-        .enumerate()
-        .filter_map(|(id, reached)| reached.then_some(id as u32))
-        .collect::<HashSet<_>>();
-    let mut dominators = vec![universe; count];
-    let Some(entry) = dominators.get_mut(function.entry as usize) else {
-        return HashSet::new();
-    };
-    *entry = HashSet::from([function.entry]);
+    order.reverse();
+    let mut position = vec![usize::MAX; count];
+    for (index, id) in order.iter().enumerate() {
+        position[*id] = index;
+    }
+    // Immediate dominators by position. A dominator always has the smaller position.
+    let mut dominator = vec![usize::MAX; order.len()];
+    dominator[0] = 0;
     let mut changed = true;
     while changed {
         changed = false;
-        for id in 0..count as u32 {
-            if id == function.entry || !reached[id as usize] {
-                continue;
+        for index in 1..order.len() {
+            let mut common = usize::MAX;
+            for predecessor in &predecessors[order[index]] {
+                let mut other = position[*predecessor];
+                if dominator[other] == usize::MAX {
+                    continue;
+                }
+                if common == usize::MAX {
+                    common = other;
+                }
+                // Nothing is above the entry, whatever the other predecessors are.
+                if common == 0 {
+                    break;
+                }
+                while common != other {
+                    if common > other {
+                        common = dominator[common];
+                    } else {
+                        other = dominator[other];
+                    }
+                }
             }
-            let mut incoming = predecessors[id as usize]
-                .iter()
-                .copied()
-                .filter(|predecessor| reached[*predecessor as usize]);
-            let Some(first) = incoming.next() else {
-                return HashSet::new();
-            };
-            let mut next = dominators[first as usize].clone();
-            for predecessor in incoming {
-                next.retain(|candidate| dominators[predecessor as usize].contains(candidate));
-            }
-            next.insert(id);
-            if next != dominators[id as usize] {
-                dominators[id as usize] = next;
+            if dominator[index] != common {
+                dominator[index] = common;
                 changed = true;
             }
         }
     }
-    let roots = function
-        .exceptional_edges
-        .iter()
-        .filter_map(
-            |edge| match function.blocks.get(edge.block as usize)?.term {
-                Term::Branch(_, yes, no) => Some(match edge.unlikely {
-                    Successor::Then => yes,
-                    Successor::Else => no,
-                }),
-                _ => None,
-            },
-        )
-        .collect::<Vec<_>>();
-    (0..count as u32)
-        .filter(|block| {
-            reached[*block as usize]
-                && roots
-                    .iter()
-                    .any(|root| dominators[*block as usize].contains(root))
-        })
+    let mut exceptional = vec![false; order.len()];
+    for edge in &function.exceptional_edges {
+        let Some(Term::Branch(_, yes, no)) =
+            function.blocks.get(edge.block as usize).map(|block| &block.term)
+        else {
+            continue;
+        };
+        let root = match edge.unlikely {
+            Successor::Then => *yes,
+            Successor::Else => *no,
+        };
+        if let Some(index) = position.get(root as usize).filter(|index| **index != usize::MAX) {
+            exceptional[*index] = true;
+        }
+    }
+    for index in 1..order.len() {
+        exceptional[index] |= exceptional[dominator[index]];
+    }
+    order
+        .into_iter()
+        .zip(exceptional)
+        .filter_map(|(id, exceptional)| exceptional.then_some(id as u32))
         .collect()
+}
+
+fn successor_blocks(term: &Term) -> Vec<u32> {
+    match term {
+        Term::Goto(next) => vec![*next],
+        Term::Branch(_, yes, no) => vec![*yes, *no],
+        Term::StrMatch { cases, otherwise, .. } => cases
+            .iter()
+            .map(|(_, target)| *target)
+            .chain(std::iter::once(*otherwise))
+            .collect(),
+        Term::Return(_) | Term::ReturnWithCleanup(_) | Term::Unreachable => Vec::new(),
+    }
 }
 
 fn returns_only_err(function: &Function) -> bool {
@@ -248,8 +275,8 @@ fn returns_only_err(function: &Function) -> bool {
     if reached.len() != function.blocks.len() {
         return false;
     }
-    let mut values = HashMap::new();
-    let mut stores: HashMap<u32, Vec<&Operand>> = HashMap::new();
+    let mut values = HashMap::default();
+    let mut stores: HashMap<u32, Vec<&Operand>> = HashMap::default();
     for block in &function.blocks {
         if !reached[block.id as usize] {
             continue;
@@ -273,7 +300,7 @@ fn returns_only_err(function: &Function) -> bool {
             Term::Goto(_) | Term::Branch(..) | Term::StrMatch { .. } | Term::Unreachable => None,
         };
         if let Some(value) = returned
-            && !operand_is_err(value, &values, &stores, &mut HashSet::new())
+            && !operand_is_err(value, &values, &stores, &mut HashSet::default())
         {
             return false;
         }
@@ -499,5 +526,69 @@ mod tests {
         ));
         infer(&mut addressed);
         assert!(!addressed.fns[1].cold);
+    }
+
+    /// A block is in the region exactly when it becomes unreachable without one root.
+    #[test]
+    fn exceptional_region_contains_exactly_the_dominated_blocks() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state >> 33).unwrap_or(0) % limit
+        };
+        let (mut inside, mut outside, mut unreachable) = (0, 0, 0);
+        for _ in 0..20_000 {
+            let count = 1 + below(12);
+            let blocks = (0..count)
+                .map(|id| Block {
+                    id,
+                    stmts: Vec::new(),
+                    stmt_lines: Vec::new(),
+                    term: match below(8) {
+                        0 => Term::Unreachable,
+                        1 | 2 => Term::Goto(below(count)),
+                        3 => Term::StrMatch {
+                            scrutinee: Operand::Const(Const::Int(0, Ty::Str)),
+                            cases: (0..below(4)).map(|case| (case.to_string(), below(count))).collect(),
+                            otherwise: below(count),
+                        },
+                        _ => Term::Branch(Operand::Const(Const::Bool(true)), below(count), below(count)),
+                    },
+                })
+                .collect();
+            let mut function = function("graph", blocks, Vec::new());
+            function.entry = below(count);
+            for _ in 0..1 + below(3) {
+                function.exceptional_edges.push(ExceptionalEdge {
+                    block: below(count),
+                    unlikely: if below(2) == 0 { Successor::Then } else { Successor::Else },
+                    kind: crate::ExceptionalKind::ResultPropagate,
+                });
+            }
+            let reached = reachable(&function);
+            let mut expected = HashSet::default();
+            for edge in &function.exceptional_edges {
+                let Term::Branch(_, yes, no) = function.blocks[edge.block as usize].term else {
+                    continue;
+                };
+                let root = if edge.unlikely == Successor::Then { yes } else { no };
+                let mut without = function.clone();
+                without.blocks[root as usize].term = Term::Unreachable;
+                let rest = reachable(&without);
+                expected.extend((0..count).filter(|id| {
+                    reached[*id as usize]
+                        && reached[root as usize]
+                        && (*id == root || root == function.entry || !rest[*id as usize])
+                }));
+            }
+            assert_eq!(exceptional_region(&function), expected, "{function:?}");
+            inside += expected.len();
+            let live = reached.iter().filter(|reached| **reached).count();
+            outside += live - expected.len();
+            unreachable += reached.len() - live;
+        }
+        assert!(inside > 10_000 && outside > 10_000 && unreachable > 10_000);
     }
 }

@@ -2,6 +2,10 @@
 
 Status: **IMPLEMENTED 2026-10-08 — native/source owners and local ARM64 measurements qualified.**
 
+**Current search:** [plan 439](439-csv-cells-in-place.md), by words and blocks before the library. The
+search of the end of a cell counts its doubled quotes, so the decoded length is no second search and
+has no unmatched quote to refuse.
+
 Plan150 accelerates quoted field discovery, but selected escaped text still
 walks every ordinary byte again when computing decoded length and emitting
 chunks. Reuse the existing portable quote search for those two internal walks.

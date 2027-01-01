@@ -23,6 +23,10 @@ mod buffer_self_append_tests;
 #[cfg(test)]
 mod builder_length_tests;
 #[cfg(test)]
+mod arena_frame_tests;
+#[cfg(test)]
+mod builder_storage_tests;
+#[cfg(test)]
 mod builder_byte_view_tests;
 #[cfg(test)]
 mod array_builder_read_tests;
@@ -81,9 +85,11 @@ mod sample_permutation_tests;
 #[cfg(test)]
 mod regex_match_storage_tests;
 use buffer_storage::BufferStorage;
+use float_text::{FLOAT_TEXT_LONGEST, FLOAT_TEXT_ROOM, FloatText};
 mod json_doc_encode;
 pub use json_doc_encode::align_rt_json_encode_doc;
 mod json_number;
+mod float_text;
 mod unicode_data;
 mod unicode_nfc;
 pub use unicode_nfc::align_rt_unicode_nfc;
@@ -94,7 +100,9 @@ pub use str_find_any::align_rt_str_find_any;
 mod str_split;
 pub use str_split::align_rt_str_split;
 mod json_string;
-use json_string::{JsonStringBody, json_string_equals, json_string_span, json_unescape_to, json_unescaped_len};
+use json_string::{
+    JsonCleanRun, JsonStringBody, json_clean_run, json_escaped_text, json_short_string, json_string_equals, json_string_span, json_unescape_to,
+};
 mod group_multi_cols;
 pub use group_multi_cols::{GroupColumnSpec, align_rt_group_multi_cols};
 mod compress_stream;
@@ -124,6 +132,7 @@ mod fs_regular;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fs_retained_tree;
 pub use crypto_asymmetric::*;
+mod block_search;
 mod csv;
 pub use csv::*;
 mod xml;
@@ -167,95 +176,34 @@ pub extern "C" fn align_rt_print_char(c: u32) {
     print_line::line(ch.encode_utf8(&mut [0; 4]).as_bytes());
 }
 
-/// Append a float's shortest round-trip decimal (Rust's `Display`), ensuring it reads as a
-/// float: if the rendering has no `.`/exponent and isn't `inf`/`NaN`, a `.0` is appended.
-/// Generic over `Display` so the value is written straight into `buf` (no temporary `String`).
-trait FloatWrite: std::io::Write {
-    fn bytes(&self) -> &[u8];
-    fn append(&mut self, bytes: &[u8]);
-}
-
-impl FloatWrite for Vec<u8> {
-    fn bytes(&self) -> &[u8] {
-        self
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-}
-
-// Shortest f64 Display has at most 17 significant digits and a first-digit
+// Shortest f64 text has at most 17 significant digits and a first-digit
 // decimal exponent in -324..=308. Expanded fractional text needs at most
 // 1 sign + 2 ("0.") + 323 zeros + 17 digits = 343 bytes; integer text plus
 // the canonical ".0" needs at most 312. f32 and special values are shorter.
 const FLOAT_TEXT_CAPACITY: usize = 384;
+// The longest text, the room after it and the newline of a printed line fit.
+const _: () = assert!(FLOAT_TEXT_LONGEST + FLOAT_TEXT_ROOM < FLOAT_TEXT_CAPACITY);
 
-struct FixedFloatBuf {
-    bytes: [u8; FLOAT_TEXT_CAPACITY],
-    len: usize,
-}
-
-impl std::io::Write for FixedFloatBuf {
-    fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
-        let remaining = self.bytes.len().saturating_sub(self.len);
-        if input.len() > remaining {
-            return Err(std::io::Error::other(
-                "float rendering exceeded fixed buffer",
-            ));
-        }
-        self.bytes[self.len..self.len + input.len()].copy_from_slice(input);
-        self.len += input.len();
-        Ok(input.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl FloatWrite for FixedFloatBuf {
-    fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        std::io::Write::write_all(self, bytes).expect("fixed float rendering buffer is sufficient");
-    }
-}
-
-fn push_float<T: std::fmt::Display>(buf: &mut impl FloatWrite, x: T) {
-    let start = buf.bytes().len();
-    let _ = write!(buf, "{x}");
-    let looks_float =
-        buf.bytes()[start..].iter().any(|&b| matches!(b, b'.' | b'e' | b'E') || b.is_ascii_alphabetic());
-    if !looks_float {
-        buf.append(b".0");
-    }
+fn print_float(text: &FloatText) {
+    let len = text.len();
+    let mut line = [0; FLOAT_TEXT_CAPACITY];
+    assert!(len + FLOAT_TEXT_ROOM < line.len(), "float text exceeds its fixed buffer");
+    // SAFETY: the text fits with its room, which also holds the newline.
+    unsafe { text.write_in_room(line.as_mut_ptr()) };
+    line[len] = b'\n';
+    print_line::complete(&line[..=len]);
 }
 
 /// Builtin `print` for `f64`: shortest round-trip decimal + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_f64(x: f64) {
-    let mut line = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut line, x);
-    line.append(b"\n");
-    print_line::complete(line.bytes());
+    print_float(&x.into());
 }
 
 /// Builtin `print` for `f32`: shortest round-trip decimal + a newline.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_print_f32(x: f32) {
-    let mut line = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut line, x);
-    line.append(b"\n");
-    print_line::complete(line.bytes());
+    print_float(&x.into());
 }
 
 /// Package-internal bit-preserving float conversion for native binary codecs.
@@ -286,40 +234,24 @@ pub extern "C" fn align_rt_f64_from_bits(bits: u64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_f32_text_len(value: f32) -> i64 {
-    let mut output = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut output, value);
-    output.len as i64
+    FloatText::from(value).len() as i64
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_f64_text_len(value: f64) -> i64 {
-    let mut output = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut output, value);
-    output.len as i64
+    FloatText::from(value).len() as i64
 }
 
-unsafe fn write_fixed_float<T: std::fmt::Display>(value: T, output: *mut u8, capacity: i64) -> i64 {
-    let Ok(capacity) = usize::try_from(capacity) else {
-        return -1;
-    };
-    let mut rendered = FixedFloatBuf {
-        bytes: [0; FLOAT_TEXT_CAPACITY],
-        len: 0,
-    };
-    push_float(&mut rendered, value);
-    if rendered.len > capacity || (rendered.len > 0 && output.is_null()) {
+unsafe fn write_fixed_float(text: &FloatText, output: *mut u8, capacity: i64) -> i64 {
+    let len = text.len();
+    let Ok(capacity) = usize::try_from(capacity) else { return -1 };
+    if len > capacity || output.is_null() {
         return -1;
     }
-    if rendered.len > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(rendered.bytes.as_ptr(), output, rendered.len) };
-    }
-    rendered.len as i64
+    // SAFETY: the caller provides the bytes of the text. Only those are written, whatever the
+    // capacity: what follows them belongs to the caller.
+    unsafe { text.write(output) };
+    len as i64
 }
 
 /// Write the canonical allocation-free `f32` text rendering into caller-owned storage.
@@ -335,7 +267,7 @@ pub unsafe extern "C" fn align_rt_f32_text_write(
     output: *mut u8,
     capacity: i64,
 ) -> i64 {
-    unsafe { write_fixed_float(value, output, capacity) }
+    unsafe { write_fixed_float(&value.into(), output, capacity) }
 }
 
 /// Write the canonical allocation-free `f64` text rendering into caller-owned storage.
@@ -351,7 +283,78 @@ pub unsafe extern "C" fn align_rt_f64_text_write(
     output: *mut u8,
     capacity: i64,
 ) -> i64 {
-    unsafe { write_fixed_float(value, output, capacity) }
+    unsafe { write_fixed_float(&value.into(), output, capacity) }
+}
+
+/// Read one decimal text to the nearest value: an optional sign, digits with at most one point and
+/// at least one digit, and an optional exponent. Anything else, or a value beyond the finite range,
+/// returns `AL_INVALID` and leaves `output` alone.
+unsafe fn read_decimal<F: minimal_lexical::Float + core::ops::Neg<Output = F>>(
+    text: *const u8,
+    len: i64,
+    output: *mut F,
+    finite: impl Fn(F) -> bool,
+) -> i32 {
+    fn digits(text: &[u8]) -> usize {
+        text.iter().take_while(|byte| byte.is_ascii_digit()).count()
+    }
+    let Ok(len) = safe_len(len) else { return AL_INVALID };
+    if text.is_null() || output.is_null() {
+        return AL_INVALID;
+    }
+    let text = unsafe { core::slice::from_raw_parts(text, len) };
+    let (negative, magnitude) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    let mut end = digits(magnitude);
+    let mut count = end;
+    if magnitude.get(end) == Some(&b'.') {
+        let fraction = digits(&magnitude[end + 1..]);
+        count += fraction;
+        end += 1 + fraction;
+    }
+    if count == 0 {
+        return AL_INVALID;
+    }
+    if matches!(magnitude.get(end), Some(b'e' | b'E')) {
+        end += 1 + usize::from(matches!(magnitude.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(&magnitude[end..]);
+        if exponent == 0 {
+            return AL_INVALID;
+        }
+        end += exponent;
+    }
+    if end != magnitude.len() {
+        return AL_INVALID;
+    }
+    let value = json_number::rounded::<F>(magnitude);
+    if !finite(value) {
+        return AL_INVALID;
+    }
+    unsafe { output.write_unaligned(if negative { -value } else { value }) };
+    0
+}
+
+/// Read a decimal text to the nearest `f32`, without a first rounding to `f64`.
+///
+/// # Safety
+///
+/// `text` must be null or valid for reads of `len` bytes, and `output` null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_f32_text_read(text: *const u8, len: i64, output: *mut f32) -> i32 {
+    unsafe { read_decimal(text, len, output, f32::is_finite) }
+}
+
+/// Read a decimal text to the nearest `f64`.
+///
+/// # Safety
+///
+/// `text` must be null or valid for reads of `len` bytes, and `output` null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_f64_text_read(text: *const u8, len: i64, output: *mut f64) -> i32 {
+    unsafe { read_decimal(text, len, output, f64::is_finite) }
 }
 
 /// A `str` view passed/returned across the ABI: `{ ptr, len }` (`06-runtime-std.md` §2).
@@ -391,7 +394,7 @@ pub unsafe extern "C" fn align_rt_str_clone(ptr: *const u8, len: i64) -> AlignSt
         Err(_) => panic_abort("string length exceeds addressable memory"),
     };
     let dst = align_rt_alloc(len);
-    unsafe { core::ptr::copy_nonoverlapping(ptr, dst, n) };
+    unsafe { copy_whole_text(ptr, dst, n) };
     AlignStr { ptr: dst, len }
 }
 
@@ -708,26 +711,26 @@ impl<T: Copy, const N: usize> StagedArray<T, N> {
         }
     }
 
+    #[inline]
     fn push(&mut self, value: T) {
-        self.extend_from_slice(core::slice::from_ref(&value));
+        match self {
+            Self::Inline { slots, used } if *used < N => {
+                slots[*used] = value;
+                *used += 1;
+            }
+            Self::Inline { .. } => self.spill(value),
+            Self::Heap(values) => values.push(value),
+        }
     }
 
-    #[inline]
-    fn extend_from_slice(&mut self, more: &[T]) {
-        match self {
-            Self::Inline { slots, used } if more.len() <= N - *used => {
-                let end = *used + more.len();
-                slots[*used..end].copy_from_slice(more);
-                *used = end;
-            }
-            Self::Inline { slots, used } => {
-                let mut values = Vec::with_capacity(N * 2);
-                values.extend_from_slice(&slots[..*used]);
-                values.extend_from_slice(more);
-                *self = Self::Heap(values);
-            }
-            Self::Heap(values) => values.extend_from_slice(more),
-        }
+    /// Leave the stack for a vector of twice its size.
+    #[cold]
+    #[inline(never)]
+    fn spill(&mut self, value: T) {
+        let mut values = Vec::with_capacity(N * 2);
+        values.extend_from_slice(self.as_slice());
+        values.push(value);
+        *self = Self::Heap(values);
     }
 }
 
@@ -1449,10 +1452,21 @@ unsafe fn tcp_connect_validated_fd_with<O: TcpConnectOps>(
     unsafe { tcp_connect_fd_with(ops, c_host.as_ptr().cast(), c_service.as_ptr(), timeout_ns) }
 }
 
+/// Enable keepalive on a stream and disable Nagle's algorithm. A writer of a `tcp_conn` is
+/// unbuffered, so with Nagle a request written in two parts would wait for the delayed
+/// acknowledgement of the peer, 40 ms on Linux. Best effort: the connection works without them.
+fn set_tcp_stream_options(fd: i32) {
+    let on = 1i32;
+    for (level, option) in [(SOL_SOCKET, SO_KEEPALIVE), (IPPROTO_TCP, TCP_NODELAY)] {
+        // SAFETY: `on` outlives the call and its size is passed with it.
+        unsafe { setsockopt(fd, level, option, (&raw const on).cast(), core::mem::size_of::<i32>() as u32) };
+    }
+}
+
 /// `tcp.connect(host, port)` — resolve `host` via `getaddrinfo` (AF_UNSPEC — both IPv4 and IPv6,
 /// SOCK_STREAM) with the numeric `port` as the service, then `socket`+`connect` to each resolved
-/// address in order until one succeeds. On success, sets `SO_KEEPALIVE` (best-effort — a failure to
-/// set it does not fail the connection) and writes the owned `tcp_conn` handle to `out`. Returns `0`
+/// address in order until one succeeds. On success, sets `SO_KEEPALIVE` and `TCP_NODELAY` (best-effort — a
+/// failure to set them does not fail the connection) and writes the owned `tcp_conn` handle to `out`. Returns `0`
 /// on success, else a status the shared table maps: `AL_INVALID` for a bad `port` (outside
 /// `1..=65535`), a non-UTF-8 / interior-NUL host, or `EAI_NONAME`/`EAI_NODATA`; `AL_CODE + |eai|`
 /// for another resolver failure; or the last `connect`/`socket` errno (via [`io_error_to_status`])
@@ -1481,20 +1495,10 @@ pub unsafe extern "C" fn align_rt_tcp_connect(host: *const u8, host_len: i64, po
         Err(status) => return status,
     };
 
-    // Connected (either path). Enable TCP keepalive (best-effort — ignore the result: an unset
-    // keepalive does not make the connection unusable). A positive-timeout candidate reached here
-    // only after checked restoration to blocking mode.
-    let on = 1i32;
-    unsafe {
-        setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_KEEPALIVE,
-            &on as *const i32 as *const core::ffi::c_void,
-            core::mem::size_of::<i32>() as u32,
-        );
-        *out = Box::into_raw(Box::new(TcpConn { fd }));
-    }
+    // Connected (either path). A positive-timeout candidate reached here only after checked
+    // restoration to blocking mode.
+    set_tcp_stream_options(fd);
+    unsafe { *out = Box::into_raw(Box::new(TcpConn { fd })) };
     0
 }
 
@@ -1903,11 +1907,7 @@ pub unsafe extern "C" fn align_rt_tcp_accept(l: *mut TcpListener, out: *mut *mut
         // No peer address wanted — pass null addr/addrlen. `accept` returns the connected fd.
         let fd = unsafe { cloexec_accept(lfd) };
         if fd >= 0 {
-            // Enable TCP keepalive on the accepted conn (best-effort — parity with `connect`).
-            let on: i32 = 1;
-            unsafe {
-                setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on as *const i32 as *const core::ffi::c_void, core::mem::size_of::<i32>() as u32);
-            }
+            set_tcp_stream_options(fd); // parity with `connect`
             unsafe { *out = Box::into_raw(Box::new(TcpConn { fd })) };
             return 0;
         }
@@ -3143,6 +3143,56 @@ struct BuilderBuf {
     /// Sticky JSON failure: a nonfinite float or exceeded limit prevents later growth;
     /// JSON finalization rejects the complete partial value.
     encode_failed: bool,
+    /// `ptr` addresses storage of the caller rather than an allocation: it is left behind when
+    /// the text outgrows it, copied when the text is to be owned, and never freed.
+    borrowed: bool,
+}
+
+/// Copy `len` bytes. Up to 64 are copied as their first and last bytes, which may overlap, for
+/// nearly every piece of a text is that short and a call costs more than the copy.
+///
+/// # Safety
+/// As [`core::ptr::copy_nonoverlapping`].
+#[inline(always)]
+unsafe fn copy_text(from: *const u8, to: *mut u8, len: usize) {
+    /// The first and the last `N` bytes, for a length of `N` to `2 * N`.
+    #[inline(always)]
+    unsafe fn ends<const N: usize>(from: *const u8, to: *mut u8, len: usize) {
+        unsafe {
+            let first = from.cast::<[u8; N]>().read();
+            let last = from.add(len - N).cast::<[u8; N]>().read();
+            to.cast::<[u8; N]>().write(first);
+            to.add(len - N).cast::<[u8; N]>().write(last);
+        }
+    }
+    unsafe {
+        match len {
+            0 => {}
+            1 => to.write(from.read()),
+            2..=3 => ends::<2>(from, to, len),
+            4..=7 => ends::<4>(from, to, len),
+            8..=16 => ends::<8>(from, to, len),
+            17..=32 => ends::<16>(from, to, len),
+            33..=64 => ends::<32>(from, to, len),
+            _ => core::ptr::copy_nonoverlapping(from, to, len),
+        }
+    }
+}
+
+/// Copy a text which is a value of its own and so may well be long: [`copy_text`], which asks for
+/// that first and not last.
+///
+/// # Safety
+/// As [`core::ptr::copy_nonoverlapping`].
+#[inline(always)]
+unsafe fn copy_whole_text(from: *const u8, to: *mut u8, len: usize) {
+    unsafe {
+        if len > 64 {
+            core::ptr::copy_nonoverlapping(from, to, len);
+        } else {
+            copy_text(from, to, len);
+        }
+    }
 }
 
 impl BuilderBuf {
@@ -3153,6 +3203,7 @@ impl BuilderBuf {
             cap: 0,
             limit: None,
             encode_failed: false,
+            borrowed: false,
         };
         // Preserve the old best-effort capacity hint: an impossible/failed eager reservation is
         // ignored, while an actual later write still follows the runtime's fail-fast OOM policy.
@@ -3176,6 +3227,7 @@ impl BuilderBuf {
                 cap: 0,
                 limit: Some(limit),
                 encode_failed: false,
+                borrowed: false,
             },
             Err(()) => BuilderBuf {
                 ptr: core::ptr::null_mut(),
@@ -3183,8 +3235,22 @@ impl BuilderBuf {
                 cap: 0,
                 limit: Some(0),
                 encode_failed: true,
+                borrowed: false,
             },
         }
+    }
+
+    /// Begin in `storage` bytes of the caller at `ptr` where nothing is allocated yet. A bounded
+    /// buffer takes no more of them than its limit, so that its capacity keeps answering for the
+    /// limit. The bytes must stay writable for as long as the buffer is.
+    fn in_storage(mut self, ptr: *mut u8, storage: usize) -> BuilderBuf {
+        let cap = self.limit.map_or(storage, |limit| storage.min(limit));
+        if cap != 0 && self.ptr.is_null() && !self.encode_failed {
+            self.ptr = ptr;
+            self.cap = cap;
+            self.borrowed = true;
+        }
+        self
     }
 
     fn len(&self) -> usize {
@@ -3213,7 +3279,7 @@ impl BuilderBuf {
 
     #[inline]
     fn reserve_with_slack(&mut self, additional: usize, slack: usize) -> bool {
-        // Bounded capacity starts at zero and growth clamps it to the limit.
+        // Bounded capacity never exceeds the limit: storage and growth are both clamped to it.
         if self.encode_failed {
             return false;
         }
@@ -3236,14 +3302,23 @@ impl BuilderBuf {
         if required > max {
             panic_abort("builder allocation too large");
         }
-        let doubled = self.cap.saturating_mul(2).clamp(8, max);
+        // A short text is written in several pieces, and each small growth costs more than a write.
+        let doubled = self.cap.saturating_mul(2).clamp(32, max);
         let desired = if required >= doubled {
             required.saturating_add(slack).min(max)
         } else {
             doubled
         };
         let new_cap = self.limit.map_or(desired, |limit| desired.min(limit));
-        self.ptr = unsafe { align_rt_realloc(self.ptr, new_cap as i64) };
+        if self.borrowed {
+            // The first allocation: what the storage of the caller holds moves into it.
+            let heap = unsafe { align_rt_realloc(core::ptr::null_mut(), new_cap as i64) };
+            unsafe { core::ptr::copy_nonoverlapping(self.ptr, heap, self.len) };
+            self.ptr = heap;
+            self.borrowed = false;
+        } else {
+            self.ptr = unsafe { align_rt_realloc(self.ptr, new_cap as i64) };
+        }
         self.cap = new_cap;
         true
     }
@@ -3256,6 +3331,7 @@ impl BuilderBuf {
     // A large clean run can exceed even twice the current capacity.
     // Leave room for the closing quote and delimiters on that growth.
     // Only actual output participates in the sticky limit check.
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     #[inline]
     fn append_json_tail(&mut self, bytes: &[u8]) {
         self.append_with_slack([bytes], 4);
@@ -3290,61 +3366,143 @@ impl BuilderBuf {
         }
         let mut end = self.len;
         for part in parts {
-            unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), self.ptr.add(end), part.len()) };
+            unsafe { copy_text(part.as_ptr(), self.ptr.add(end), part.len()) };
             end += part.len();
         }
         self.len = end;
+    }
+
+    /// Append a text into room which is there. Says whether it did, and changes nothing if not.
+    /// The copy comes last, so that a function which ends with this jumps to that of a long text.
+    #[inline(always)]
+    fn append_near(&mut self, text: &[u8]) -> bool {
+        let len = self.len;
+        if text.len() > self.cap - len || self.encode_failed {
+            return false;
+        }
+        self.len = len + text.len();
+        // SAFETY: there was room for the text after `len`, and it lies outside the builder.
+        unsafe { copy_text(text.as_ptr(), self.ptr.add(len), text.len()) };
+        true
+    }
+
+    /// [`Self::push_decimal`] into room which is there, without any call.
+    #[inline(always)]
+    fn push_decimal_near(&mut self, negative: bool, magnitude: u64) -> bool {
+        if magnitude >= DECIMAL_WORDS_END || self.cap - self.len < DECIMAL_WORDS_ROOM || self.encode_failed {
+            return false;
+        }
+        let digits = decimal_digits(magnitude);
+        // SAFETY: `DECIMAL_WORDS_ROOM` bytes are free after `len`. The sign takes the first,
+        // and a number without one begins there instead. Every store of a word begins at
+        // most nine bytes after `len` and ends within the room.
+        unsafe {
+            let start = self.ptr.add(self.len);
+            start.write(b'-');
+            write_decimal_words(start.add(usize::from(negative)), digits, magnitude);
+        }
+        self.len += digits + usize::from(negative);
+        true
     }
 
     fn push(&mut self, byte: u8) {
         self.extend_from_slice(core::slice::from_ref(&byte));
     }
 
+    /// Append `text` between two pieces whose lengths the compiler knows, in one reservation.
+    #[inline]
+    fn append_framed<const A: usize, const B: usize>(&mut self, before: [u8; A], text: &[u8], after: [u8; B]) {
+        let Some(total) = text.len().checked_add(A + B) else {
+            panic_abort("builder allocation too large");
+        };
+        if !self.reserve(total) {
+            return;
+        }
+        // SAFETY: `total` bytes are free after `len`, and `text` lies outside the builder.
+        unsafe {
+            let start = self.ptr.add(self.len);
+            start.cast::<[u8; A]>().write(before);
+            copy_text(text.as_ptr(), start.add(A), text.len());
+            start.add(A + text.len()).cast::<[u8; B]>().write(after);
+        }
+        self.len += total;
+    }
+
+    /// Append a decimal integer. The digits are counted first and written where they stay.
+    #[inline]
+    fn push_decimal(&mut self, negative: bool, magnitude: u64) {
+        // With room for a sign and two words, up to sixteen digits are written as whole words
+        // which the next write overlaps: no step depends on how many digits there are.
+        if self.push_decimal_near(negative, magnitude) {
+            return;
+        }
+        let digits = decimal_digits(magnitude);
+        let total = digits + usize::from(negative);
+        if !self.reserve(total) {
+            return;
+        }
+        // SAFETY: `total` bytes are reserved after `len`, one for the sign and one for each digit.
+        unsafe {
+            let start = self.ptr.add(self.len);
+            if negative {
+                start.write(b'-');
+            }
+            write_decimal(start.add(usize::from(negative)), digits, magnitude);
+        }
+        self.len += total;
+    }
+
+    /// Append the text of a float, or nothing of it where it exceeds the limit.
+    #[inline(never)]
+    fn push_float(&mut self, value: impl Into<FloatText>) {
+        let text = value.into();
+        let len = text.len();
+        // With room after the text, its digits are written as one block which is not cut to
+        // their count. A bounded builder may have room for the text alone.
+        if self.encode_failed || self.cap - self.len < len + FLOAT_TEXT_ROOM {
+            if !self.reserve_with_slack(len, FLOAT_TEXT_ROOM) {
+                return;
+            }
+            if self.cap - self.len < len + FLOAT_TEXT_ROOM {
+                // SAFETY: `len` bytes are reserved after the current end.
+                unsafe { text.write(self.ptr.add(self.len)) };
+                self.len += len;
+                return;
+            }
+        }
+        // SAFETY: the text and its room are free after the current end.
+        unsafe { text.write_in_room(self.ptr.add(self.len)) };
+        self.len += len;
+    }
+
+    /// The text as an allocation which the caller owns, or null for none: the buffer itself, or
+    /// a copy of exactly the bytes which are still in the storage of the caller.
     fn into_raw_parts(self) -> (*mut u8, usize) {
         let this = core::mem::ManuallyDrop::new(self);
-        (this.ptr, this.len)
+        if !this.borrowed {
+            return (this.ptr, this.len);
+        }
+        if this.len == 0 {
+            return (core::ptr::null_mut(), 0);
+        }
+        let heap = unsafe { align_rt_realloc(core::ptr::null_mut(), this.len as i64) };
+        unsafe { copy_whole_text(this.ptr, heap, this.len) };
+        (heap, this.len)
     }
 }
 
 impl Drop for BuilderBuf {
     fn drop(&mut self) {
-        unsafe { align_rt_free(self.ptr) };
-    }
-}
-
-impl std::io::Write for BuilderBuf {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-// JSON formatting cannot produce an I/O error. Writing through fmt::Write avoids
-// the std::io adapter while retaining the same Display digits and sticky cap.
-impl std::fmt::Write for BuilderBuf {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        self.extend_from_slice(text.as_bytes());
-        Ok(())
-    }
-}
-
-impl FloatWrite for BuilderBuf {
-    fn bytes(&self) -> &[u8] {
-        self.as_slice()
-    }
-
-    fn append(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
+        if !self.borrowed {
+            unsafe { align_rt_free(self.ptr) };
+        }
     }
 }
 
 /// An append-oriented string builder (`06-runtime-std.md` §7), backing `template`
-/// desugaring. The grow buffer is heap-backed; finishing either copies bytes into an arena or
-/// transfers its allocator-compatible storage to a separately owned `string`.
+/// desugaring. The grow buffer is heap-backed once it has outgrown any storage its header came
+/// with; finishing either copies bytes into an arena or hands an allocation of them to a
+/// separately owned `string`.
 pub struct Builder {
     buf: BuilderBuf,
     /// Where an arena finish places the bytes; null selects an individually owned finish.
@@ -3354,7 +3512,7 @@ pub struct Builder {
 // Internal compiler/runtime ABI for nonescaping headers. Codegen reserves a 64-byte, 16-aligned
 // entry alloca; fail compilation here if a future Rust layout change outgrows that conservative
 // envelope instead of silently writing past the caller's stack storage.
-const _: () = assert!(core::mem::size_of::<Builder>() <= 64 && core::mem::align_of::<Builder>() <= 16);
+const _: () = assert!(core::mem::size_of::<Builder>() <= BUILDER_HEADER_BYTES && core::mem::align_of::<Builder>() <= 16);
 
 fn initialized_builder_len(count: usize) -> i64 {
     i64::try_from(count).unwrap_or_else(|_| align_rt_alloc_size_fail())
@@ -3402,37 +3560,59 @@ pub extern "C" fn align_rt_builder_new(arena: *mut Arena, capacity: i64) -> *mut
     Box::into_raw(Box::new(builder_value(arena, capacity)))
 }
 
-/// Initialize a compiler-provided nonescaping header buffer and return its typed pointer. Payload
-/// storage remains the same `Vec`; only the header's `Box` is removed.
+/// The bytes of a header which the compiler reserves for a builder that does not escape.
+const BUILDER_HEADER_BYTES: usize = 64;
+
+/// Initialize a compiler-provided nonescaping header buffer and return its typed pointer. The
+/// text begins in the `storage` bytes which follow the header where they hold `capacity`, and is
+/// allocated as before once it outgrows them; without them every byte is allocated.
 ///
 /// # Safety
-/// `out` must point to at least 64 writable bytes aligned to 16, and must be uninitialized or have
-/// had its previous `Builder` value consumed/dropped.
+/// `out` must point to at least `64 + storage` writable bytes aligned to 16 which outlive the
+/// builder, and must be uninitialized or have had its previous `Builder` value consumed/dropped.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_builder_init_stack(out: *mut u8, arena: *mut Arena, capacity: i64) -> *mut Builder {
+pub unsafe extern "C" fn align_rt_builder_init_stack(out: *mut u8, arena: *mut Arena, capacity: i64, storage: i64) -> *mut Builder {
     if out.is_null() {
         return core::ptr::null_mut();
     }
     debug_assert_eq!(out.addr() % core::mem::align_of::<Builder>(), 0, "stack Builder storage is misaligned");
     let b = out.cast::<Builder>();
-    unsafe { b.write(builder_value(arena, capacity)) };
+    let storage = usize::try_from(storage).unwrap_or(0);
+    let value = if usize::try_from(capacity).is_ok_and(|capacity| capacity > storage) {
+        builder_value(arena, capacity)
+    } else {
+        let mut value = builder_value(arena, 0);
+        value.buf = value.buf.in_storage(unsafe { out.add(BUILDER_HEADER_BYTES) }, storage);
+        value
+    };
+    unsafe { b.write(value) };
     b
 }
 
 /// Initialize private JSON output storage. Mode 0/limit 0 is unbounded; mode 1
 /// supplies an inclusive byte cap. Negative caps initialize sticky failure.
-/// Invalid storage or mode admission leaves storage untouched and returns null.
+/// The text begins in the `storage` bytes which follow the header, as for
+/// [`align_rt_builder_init_stack`]. Invalid storage or mode admission leaves
+/// storage untouched and returns null.
 ///
 /// # Safety
-/// `out` reserves 64 writable bytes aligned to 16, containing no live Builder.
-/// Numeric admission checks do not establish allocation provenance.
+/// `out` reserves `64 + storage` writable bytes aligned to 16 which outlive the
+/// builder, containing no live Builder. Numeric admission checks do not establish
+/// allocation provenance.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max_bytes: i64) -> *mut Builder {
-    if out.is_null() || !out.addr().is_multiple_of(16) || out.addr().checked_add(64).is_none()
+pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max_bytes: i64, storage: i64) -> *mut Builder {
+    // No object is larger than `isize::MAX`, nor ends after the address space.
+    let Some(storage) = usize::try_from(storage).ok().filter(|&storage| {
+        BUILDER_HEADER_BYTES.checked_add(storage).is_some_and(|bytes| safe_len(i64::try_from(bytes).unwrap_or(-1)).is_ok() && out.addr().checked_add(bytes).is_some())
+    }) else {
+        return core::ptr::null_mut();
+    };
+    if out.is_null() || !out.addr().is_multiple_of(16)
         || !matches!(mode, 0 | 1) || (mode == 0 && max_bytes != 0) {
         return core::ptr::null_mut();
     }
-    let value = if mode == 0 { builder_value(core::ptr::null_mut(), 0) } else { bounded_builder_value(max_bytes) };
+    let mut value = if mode == 0 { builder_value(core::ptr::null_mut(), 0) } else { bounded_builder_value(max_bytes) };
+    value.buf = value.buf.in_storage(unsafe { out.add(BUILDER_HEADER_BYTES) }, storage);
     let b = out.cast::<Builder>();
     unsafe { b.write(value) };
     b
@@ -3445,8 +3625,17 @@ pub unsafe extern "C" fn align_rt_json_builder_init(out: *mut u8, mode: i32, max
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write(b: *mut Builder, ptr: *const u8, len: i64) {
     if b.is_null() { return; }
-    let b = unsafe { &mut *b };
-    b.buf.extend_from_slice(unsafe { safe_slice(ptr, len) });
+    if !unsafe { (*b).buf.append_near(safe_slice(ptr, len)) } {
+        unsafe { builder_write_far(b, ptr, len) };
+    }
+}
+
+/// [`align_rt_builder_write`] where the text finds no room. This and the others like it have the
+/// arguments of the function which ends in their call. So that one jumps to them, and saves no
+/// registers for a call which nearly never happens.
+#[inline(never)]
+unsafe extern "C" fn builder_write_far(b: *mut Builder, ptr: *const u8, len: i64) {
+    unsafe { (*b).buf.extend_from_slice(safe_slice(ptr, len)) };
 }
 
 /// Drop a single trailing `,` byte if the builder ends with one — the `json.encode` "omit `None`
@@ -3474,36 +3663,125 @@ pub unsafe extern "C" fn align_rt_builder_pop_comma(b: *mut Builder) {
 /// Append an unsigned integer's decimal digits (the encode dual of the `u64`-range decode; a `u64`
 /// field can exceed `i64::MAX`, which [`builder_push_i64`] can't represent).
 fn builder_push_u64(buf: &mut BuilderBuf, v: u64) {
-    if v <= i64::MAX as u64 {
-        builder_push_i64(buf, v as i64);
-        return;
-    }
-    let mut tmp = [0u8; 20]; // widest u64 = 20 digits
-    let i = decimal_magnitude(&mut tmp, v);
-    buf.extend_from_slice(&tmp[i..]);
+    buf.push_decimal(false, v);
 }
 
-/// Return the first initialized decimal byte. At most ten pairs fit in 20 bytes;
-/// each table offset is twice a remainder in 0..100 and therefore fits usize.
-fn decimal_magnitude(tmp: &mut [u8; 20], mut n: u64) -> usize {
-    const PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-    let mut i = tmp.len();
-    while n >= 100 {
-        let pair = usize::from((n % 100) as u8) * 2;
-        n /= 100;
-        i -= 2;
-        tmp[i..i + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
+/// The number of decimal digits of `n`, found without a branch: the length in bits gives the
+/// count or one less, and the power of ten of that many digits decides.
+#[inline(always)]
+fn decimal_digits(n: u64) -> usize {
+    /// `10^digits`, the least number of one digit more. Zero stands for `10^0`, which gives
+    /// the number zero its digit.
+    const LEAST: [u64; 20] = {
+        let mut least = [0; 20];
+        let (mut digits, mut power) = (1, 10u64);
+        while digits < 20 {
+            least[digits] = power;
+            power = power.wrapping_mul(10);
+            digits += 1;
+        }
+        least
+    };
+    // With its lowest bit set a number is never zero, which some targets count the leading
+    // zeros of with a case of its own; the length of every other number stays what it is.
+    let bits = u64::BITS - (n | 1).leading_zeros();
+    // 1233 / 4096 is the logarithm of two, close enough for 64 bits.
+    let digits = usize::from(((bits * 1233) >> 12).to_le_bytes()[0]);
+    digits + usize::from(n >= LEAST[digits])
+}
+
+/// Numbers below this have at most sixteen digits, which are two words.
+const DECIMAL_WORDS_END: u64 = 10_000_000_000_000_000;
+
+/// The free bytes [`write_decimal_words`] needs after a sign: sixteen digits.
+const DECIMAL_WORDS_ROOM: usize = 17;
+
+/// Write the `digits` decimal digits of `n`, which is below [`DECIMAL_WORDS_END`], as whole
+/// words of two, four or eight bytes. A word is shifted so that its first digit is the first of
+/// the number; the bytes it writes after the last digit are not part of the text.
+///
+/// # Safety
+/// `out` must be valid for writing sixteen bytes, and `digits` must be the count of the decimal
+/// digits of `n`.
+#[inline(always)]
+unsafe fn write_decimal_words(out: *mut u8, digits: usize, n: u64) {
+    // SAFETY: each store is of up to eight bytes and begins at most eight bytes after `out`.
+    unsafe {
+        if n < 100 {
+            out.cast::<u16>().write_unaligned(u16::from_le_bytes(decimal_pair(n)) >> (8 * (2 - digits)));
+        } else if n < 10_000 {
+            out.cast::<u32>().write_unaligned(u32::from_le_bytes(four_digits(n)) >> (8 * (4 - digits)));
+        } else if n < 100_000_000 {
+            out.cast::<u64>().write_unaligned(u64::from_le_bytes(eight_digits(n)) >> (8 * (8 - digits)));
+        } else {
+            let high = u64::from_le_bytes(eight_digits(n / 100_000_000)) >> (8 * (16 - digits));
+            out.cast::<u64>().write_unaligned(high);
+            out.add(digits - 8).cast::<[u8; 8]>().write(eight_digits(n % 100_000_000));
+        }
     }
-    let tail = n as u8; // n < 100 after the loop
-    if tail >= 10 {
-        let pair = usize::from(tail) * 2;
-        i -= 2;
-        tmp[i..i + 2].copy_from_slice(&PAIRS[pair..pair + 2]);
-    } else {
-        i -= 1;
-        tmp[i] = b'0' + tail;
+}
+
+/// The four decimal digits of a number below 10,000, as [`eight_digits`] finds eight.
+#[inline(always)]
+fn four_digits(n: u64) -> [u8; 4] {
+    let n = u32::try_from(n % 10_000).unwrap_or(0);
+    let hundreds = (n * 5_243) >> 19;
+    let pairs = hundreds | ((n - hundreds * 100) << 16);
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f;
+    let digits = tens | ((pairs - tens * 10) << 8);
+    (digits | 0x3030_3030).to_le_bytes()
+}
+
+/// Write the lowest `digits` decimal digits of `n`, with zeros in front of a shorter number.
+///
+/// # Safety
+/// `out` must be valid for writing `digits` bytes, all of which are written.
+#[inline(always)]
+unsafe fn write_decimal(out: *mut u8, digits: usize, mut n: u64) {
+    let mut left = digits;
+    // SAFETY: the writes end where the ones before them began, and stop at `out`.
+    unsafe {
+        while left >= 8 {
+            left -= 8;
+            out.add(left).cast::<[u8; 8]>().write(eight_digits(n % 100_000_000));
+            n /= 100_000_000;
+        }
+        while left >= 2 {
+            left -= 2;
+            out.add(left).cast::<[u8; 2]>().write(decimal_pair(n % 100));
+            n /= 100;
+        }
+        if left != 0 {
+            out.write(decimal_pair(n % 10)[1]);
+        }
     }
-    i
+}
+
+/// The eight decimal digits of a number below 100,000,000: halves, then pairs, then digits, each
+/// step for all parts of the word at once. The multiplications divide by 100 and by 10.
+#[inline(always)]
+fn eight_digits(n: u64) -> [u8; 8] {
+    let halves = (n / 10_000) | ((n % 10_000) << 32);
+    let hundreds = ((halves * 10_486) >> 20) & 0x7f_0000_007f;
+    let pairs = hundreds | ((halves - hundreds * 100) << 16);
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f_000f_000f;
+    let digits = tens | ((pairs - tens * 10) << 8);
+    (digits | 0x3030_3030_3030_3030).to_le_bytes()
+}
+
+/// The two decimal digits of a number below 100.
+#[inline(always)]
+fn decimal_pair(n: u64) -> [u8; 2] {
+    const PAIRS: [[u8; 2]; 100] = {
+        let mut pairs = [[0; 2]; 100];
+        let mut n = 0;
+        while n < 100 {
+            pairs[n] = [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8];
+            n += 1;
+        }
+        pairs
+    };
+    PAIRS[usize::from((n % 100) as u8)]
 }
 
 /// Read a little-endian integer of `w` (1/2/4/8) bytes at `ptr` as a zero-extended `u64`.
@@ -3512,9 +3790,20 @@ fn decimal_magnitude(tmp: &mut [u8; 20], mut n: u64) -> usize {
 /// `ptr` must be valid for `w` bytes (`w <= 8`).
 #[inline]
 unsafe fn read_le_uint(ptr: *const u8, w: usize) -> u64 {
-    let mut b = [0u8; 8];
-    unsafe { core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), w.min(8)) };
-    u64::from_le_bytes(b)
+    // A load of each width: a copy of a length known only here is a call of the library.
+    unsafe {
+        match w {
+            8 => u64::from_le_bytes(ptr.cast::<[u8; 8]>().read()),
+            4 => u64::from(u32::from_le_bytes(ptr.cast::<[u8; 4]>().read())),
+            2 => u64::from(u16::from_le_bytes(ptr.cast::<[u8; 2]>().read())),
+            1 => u64::from(ptr.read()),
+            _ => {
+                let mut b = [0u8; 8];
+                core::ptr::copy_nonoverlapping(ptr, b.as_mut_ptr(), w.min(8));
+                u64::from_le_bytes(b)
+            }
+        }
+    }
 }
 
 /// Encode a decoded struct at `base` back to a JSON object `{...}` into the builder `b`, per its
@@ -3522,15 +3811,13 @@ unsafe fn read_le_uint(ptr: *const u8, w: usize) -> u64 {
 /// element objects of an `array<Struct>` field (and, recursively, nested-struct / array / str /
 /// scalar fields). A `None` `Option` field (tag 0) is **omitted** entirely (the settled policy);
 /// field names are identifiers, so the key needs no escaping (only `str` *values* are escaped).
+/// `end` is the brace which ends the object, with what follows it in a list.
 ///
 /// # Safety
 /// `base`/`descs` must describe the struct actually encoded; each nested `sub` must be valid.
-unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonField]) {
-    b.buf.push(b'{');
-    if b.buf.failed_limit() {
-        return;
-    }
-    let mut wrote = false;
+unsafe fn json_encode_object<const N: usize>(b: &mut Builder, base: *const u8, descs: &[JsonField], end: [u8; N]) {
+    // What comes before the name of the next field: the brace of the object, then a comma.
+    let mut open = *b"{\"";
     for d in descs {
         if b.buf.failed_limit() {
             break;
@@ -3543,28 +3830,125 @@ unsafe fn json_encode_object(b: &mut Builder, base: *const u8, descs: &[JsonFiel
                 continue;
             }
         }
-        if wrote {
-            b.buf.push(b',');
-        }
-        wrote = true;
-        b.buf.push(b'"');
-        b.buf.extend_from_slice(unsafe { field_name(d) });
-        b.buf.extend_from_slice(b"\":");
+        let key = JsonKey { open, name: unsafe { field_name(d) } };
+        open = *b",\"";
         if d.offset < 0 {
-            b.buf.extend_from_slice(b"null"); // defensive: a mis-built descriptor
+            b.buf.append_framed(key.open, key.name, *b"\":null"); // defensive: a mis-built descriptor
             continue;
         }
         let fp = unsafe { base.add(d.offset as usize) };
-        unsafe { json_encode_value(b, fp, d, kind) };
+        if kind == 3 || kind == 8 {
+            #[cfg(test)]
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+            write_json_string_after(&mut b.buf, Some(key), unsafe { json_text_at(fp) });
+        } else if !(kind <= 1 && unsafe { json_push_short_field(&mut b.buf, key, fp, d.tag, kind) }) {
+            b.buf.append_framed(key.open, key.name, *b"\":");
+            unsafe { json_encode_value(b, fp, d, kind) };
+        }
     }
-    if b.buf.failed_limit() {
-        return;
+    if open[0] == b'{' {
+        b.buf.push(b'{');
     }
-    b.buf.push(b'}');
+    b.buf.extend_from_slice(&end);
+}
+
+/// The name of a field with what comes before it. `":` follows.
+#[derive(Clone, Copy)]
+struct JsonKey<'a> {
+    open: [u8; 2],
+    name: &'a [u8],
+}
+
+impl JsonKey<'_> {
+    /// The bytes around the name.
+    const FRAME: usize = 4;
+
+    /// Write the key and say where its value begins.
+    ///
+    /// # Safety
+    /// The name and [`Self::FRAME`] bytes must be free at `start`, and the name must lie elsewhere.
+    #[inline(always)]
+    unsafe fn write(self, start: *mut u8) -> *mut u8 {
+        unsafe {
+            start.cast::<[u8; 2]>().write(self.open);
+            copy_text(self.name.as_ptr(), start.add(2), self.name.len());
+            let end = start.add(2 + self.name.len());
+            end.cast::<[u8; 2]>().write(*b"\":");
+            end.add(2)
+        }
+    }
+}
+
+/// The text of a `str` slot.
+///
+/// # Safety
+/// `slot` must hold a pointer and a length of bytes which stay readable for `'a`.
+#[inline(always)]
+unsafe fn json_text_at<'a>(slot: *const u8) -> &'a [u8] {
+    unsafe {
+        let text = usize::from_le_bytes(slot.cast::<[u8; 8]>().read()) as *const u8;
+        safe_slice(text, i64::from_le_bytes(slot.add(8).cast::<[u8; 8]>().read()))
+    }
+}
+
+/// The longest value which [`json_push_short_field`] writes: a sign and twenty digits.
+const JSON_SHORT_VALUE: usize = 21;
+
+/// Append a field whose value is an integer (kind 0) or a `bool` (kind 1), after one look for
+/// room. Says whether it did. It leaves a builder without room for the longest value to the
+/// writers of each piece, which also count exactly to a limit.
+///
+/// # Safety
+/// `value` must point at a value of the kind which `tag` and `kind` describe.
+#[inline(always)]
+unsafe fn json_push_short_field(buf: &mut BuilderBuf, key: JsonKey, value: *const u8, tag: i32, kind: i32) -> bool {
+    let around = JsonKey::FRAME + JSON_SHORT_VALUE;
+    let room = buf.cap - buf.len;
+    if buf.encode_failed || room < around || key.name.len() > room - around {
+        return false;
+    }
+    #[cfg(test)]
+    JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+    // SAFETY: the name, four bytes around it and `JSON_SHORT_VALUE` bytes are free after `len`,
+    // and the name lies outside the builder. A truth value is written as a word, and an integer
+    // as its sign and digits, or as a sign and two words when it has at most sixteen digits.
+    unsafe {
+        let at = key.write(buf.ptr.add(buf.len));
+        let len = if kind == 1 {
+            let yes = value.read() != 0;
+            at.cast::<[u8; 8]>().write(if yes { *b"true    " } else { *b"false   " });
+            5 - usize::from(yes)
+        } else {
+            let width = usize::from(tag as u8);
+            let raw = read_le_uint(value, width);
+            let (negative, magnitude) = if tag & 0x1_0000 != 0 {
+                let shift = 64 - width * 8;
+                let signed = ((raw as i64) << shift) >> shift;
+                (signed < 0, signed.unsigned_abs())
+            } else {
+                (false, raw)
+            };
+            let digits = decimal_digits(magnitude);
+            at.write(b'-');
+            let first = at.add(usize::from(negative));
+            if magnitude < DECIMAL_WORDS_END {
+                write_decimal_words(first, digits, magnitude);
+            } else {
+                write_decimal(first, digits, magnitude);
+            }
+            digits + usize::from(negative)
+        };
+        buf.len += JsonKey::FRAME + key.name.len() + len;
+    }
+    true
 }
 
 #[cfg(test)]
-thread_local! { static JSON_ENCODER_VALUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) }; }
+thread_local! {
+    static JSON_ENCODER_VALUE_READS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// How many elements of a list were appended as single values and not written in place.
+    static JSON_LIST_SINGLES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
 
 /// Encode a single JSON value at `fp` per its descriptor `kind` (the payload-kind dispatch shared by
 /// object-field encode [`json_encode_object`] and shape-directed union encode
@@ -3574,6 +3958,7 @@ thread_local! { static JSON_ENCODER_VALUE_READS: core::cell::Cell<usize> = const
 ///
 /// # Safety
 /// `fp` must point at a value of the kind `d` describes; kind 4/5 require a valid `d.sub`.
+#[inline(always)]
 unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind: i32) {
     if b.buf.failed_limit() {
         return;
@@ -3596,19 +3981,7 @@ unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind:
         }
         3 | 8 => {
             // `str` field `{ptr,len}` → quoted + escaped.
-            let mut pb = [0u8; 8];
-            let mut lb = [0u8; 8];
-            unsafe {
-                core::ptr::copy_nonoverlapping(fp, pb.as_mut_ptr(), 8);
-                core::ptr::copy_nonoverlapping(fp.add(8), lb.as_mut_ptr(), 8);
-            }
-            let sptr = usize::from_le_bytes(pb) as *const u8;
-            let slen = i64::from_le_bytes(lb);
-            b.buf.push(b'"');
-            if slen > 0 && !sptr.is_null() {
-                write_json_str_body(&mut b.buf, unsafe { safe_slice(sptr, slen) });
-            }
-            b.buf.push(b'"');
+            write_json_string(&mut b.buf, unsafe { json_text_at(fp) });
         }
         4 => {
             if d.sub.is_null() {
@@ -3616,7 +3989,7 @@ unsafe fn json_encode_value(b: &mut Builder, fp: *const u8, d: &JsonField, kind:
             } else {
                 let sub = unsafe { &*d.sub };
                 let sub_descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
-                unsafe { json_encode_object(b, fp, sub_descs) };
+                unsafe { json_encode_object(b, fp, sub_descs, *b"}") };
             }
         }
         5 => unsafe { json_encode_struct_array_at(b, fp, d.sub) },
@@ -3713,15 +4086,238 @@ pub unsafe extern "C" fn align_rt_json_encode_union(b: *mut Builder, base: *cons
     unsafe { encode_union_at(b, base, u) };
 }
 
-/// Encode an owned `array<Struct>`'s `{ptr,len}` slot (at `slot`) into `[...]` — the element schema
-/// is `sub` (its `store_size` = element stride). Used by `json.encode` for an `array<Struct>` field.
+/// Append the `count` elements of `N` bytes at `values` with a comma between them, as a loop
+/// over single values does. `write` is given an element after the first, the end of the text
+/// and the count of free bytes there: it writes a comma and the element and returns the length
+/// of both, or returns zero for an element which `single` has to append after its comma, as it
+/// appends the first. What it stored into the free bytes before it returned zero is not text.
 ///
 /// # Safety
-/// `slot` must point to a `{ptr,len}` (16 bytes); `sub` must be a valid element [`JsonSubTable`].
+/// `values` must be valid for reading `count` elements, and `write` must store only into the
+/// free bytes it is given.
+#[inline(always)]
+unsafe fn json_push_list<const N: usize, T: Copy>(
+    buf: &mut BuilderBuf,
+    values: *const u8,
+    count: usize,
+    read: impl Fn([u8; N]) -> T,
+    write: impl Fn(T, *mut u8, usize) -> usize,
+    single: impl Fn(&mut BuilderBuf, T),
+) {
+    // SAFETY: the caller provides `count` elements.
+    let value = |index: usize| read(unsafe { values.add(index * N).cast::<[u8; N]>().read() });
+    let mut index = 0;
+    while index < count && !buf.failed_limit() {
+        // The end of the text stays out of the builder while elements are written in place: a
+        // byte stored into the text may be a byte of the builder for all the compiler knows,
+        // which would load the builder again for every element.
+        let (start, cap, mut len) = (buf.ptr, buf.cap, buf.len);
+        while index != 0 && index < count {
+            // `cap - len` bytes are free at the end of the text. A builder without text has no
+            // address to offset from, and no free byte.
+            let written = write(value(index), start.wrapping_add(len), cap - len);
+            if written == 0 {
+                break;
+            }
+            #[cfg(test)]
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+            len += written;
+            index += 1;
+        }
+        buf.len = len;
+        if index == count {
+            break;
+        }
+        if index != 0 {
+            buf.push(b',');
+            if buf.failed_limit() {
+                break;
+            }
+        }
+        #[cfg(test)]
+        JSON_ENCODER_VALUE_READS.with(|reads| reads.set(reads.get() + 1));
+        #[cfg(test)]
+        JSON_LIST_SINGLES.with(|singles| singles.set(singles.get() + 1));
+        single(buf, value(index));
+        index += 1;
+    }
+}
+
+/// The elements of an `array<f32>` or `array<f64>`.
+///
+/// # Safety
+/// `values` must be valid for reading `count` elements of `N` bytes.
+unsafe fn json_push_floats<const N: usize, T: Copy>(
+    buf: &mut BuilderBuf,
+    values: *const u8,
+    count: usize,
+    read: impl Fn([u8; N]) -> T,
+    finite: impl Fn(T) -> bool,
+    single: impl Fn(&mut BuilderBuf, T),
+) where
+    FloatText: From<T>,
+{
+    // SAFETY: the caller provides the elements. A comma, a text and its room are stored where
+    // as many bytes are free.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            read,
+            #[inline(always)]
+            |value: T, out, free| {
+                let text = FloatText::from(value);
+                let len = text.len();
+                if !finite(value) || free < 1 + len + FLOAT_TEXT_ROOM {
+                    return 0;
+                }
+                out.write(b',');
+                text.write_in_room(out.add(1));
+                1 + len
+            },
+            single,
+        );
+    }
+}
+
+/// The elements of an array of integers of `N` bytes.
+///
+/// # Safety
+/// `values` must be valid for reading `count` elements of `N` bytes, which are at most eight.
+unsafe fn json_push_integers<const N: usize, const SIGNED: bool>(buf: &mut BuilderBuf, values: *const u8, count: usize) {
+    // SAFETY: the caller provides the elements. A comma and a number are stored where there is
+    // room for them, a sign and two words, as `push_decimal` has it.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            #[inline(always)]
+            |bytes: [u8; N]| {
+                let mut wide = [0; 8];
+                wide[..N].copy_from_slice(&bytes);
+                let raw = u64::from_le_bytes(wide);
+                if SIGNED {
+                    // The sign of the `N` bytes becomes that of all eight.
+                    let value = (raw.cast_signed() << (64 - 8 * N)) >> (64 - 8 * N);
+                    (value < 0, value.unsigned_abs())
+                } else {
+                    (false, raw)
+                }
+            },
+            #[inline(always)]
+            |(negative, magnitude), out, free| {
+                if magnitude >= DECIMAL_WORDS_END || free <= DECIMAL_WORDS_ROOM {
+                    return 0;
+                }
+                // A byte has three digits at most, which two comparisons count.
+                let digits = if N == 1 { 1 + usize::from(magnitude >= 10) + usize::from(magnitude >= 100) } else { decimal_digits(magnitude) };
+                out.cast::<[u8; 2]>().write(*b",-");
+                write_decimal_words(out.add(1 + usize::from(negative)), digits, magnitude);
+                1 + usize::from(negative) + digits
+            },
+            |buf, (negative, magnitude)| buf.push_decimal(negative, magnitude),
+        );
+    }
+}
+
+/// The elements of an `array<bool>`.
+///
+/// # Safety
+/// `values` must be valid for reading `count` bytes.
+unsafe fn json_push_bools(buf: &mut BuilderBuf, values: *const u8, count: usize) {
+    // SAFETY: the caller provides the elements. A word is stored where eight bytes are free.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            #[inline(always)]
+            |[byte]: [u8; 1]| byte != 0,
+            #[inline(always)]
+            |value, out, free| {
+                if free < 8 {
+                    return 0;
+                }
+                out.cast::<[u8; 8]>().write(if value { *b",true\0\0\0" } else { *b",false\0\0" });
+                6 - usize::from(value)
+            },
+            |buf, value| buf.extend_from_slice(if value { &b"true"[..] } else { &b"false"[..] }),
+        );
+    }
+}
+
+/// The elements of an `array<str>` or `array<string>`, each a pointer and a length. A string is
+/// written in place where the free bytes hold its comma, its quotes and its text with every
+/// escape of it; on the targets which write a string in two passes, where they hold the text
+/// as it is, it is no longer than [`JSON_IN_PLACE_MAX`] and [`json_clean_prefix`] finds no
+/// byte to escape in all of it.
+///
+/// # Safety
+/// `values` must be valid for reading `count` such pairs, each of a text valid for reading.
+unsafe fn json_push_strings(buf: &mut BuilderBuf, values: *const u8, count: usize) {
+    // SAFETY: the caller provides `count` pairs and the text of each. A string in place has
+    // its length and three bytes free from `out`: its body has what is free but those three
+    // for its room, and ends a byte before the end of them.
+    unsafe {
+        json_push_list(
+            buf,
+            values,
+            count,
+            #[inline(always)]
+            |pair: [u8; 16]| {
+                let ptr = pair.first_chunk().map_or(0, |bytes| usize::from_le_bytes(*bytes));
+                let len = pair.last_chunk().map_or(0, |bytes| i64::from_le_bytes(*bytes));
+                safe_slice(ptr as *const u8, len)
+            },
+            #[inline(always)]
+            |text: &[u8], out, free| {
+                if free < text.len() + 3 {
+                    return 0;
+                }
+                out.cast::<[u8; 2]>().write(*b",\"");
+                let body = out.add(2);
+                #[cfg(target_arch = "aarch64")]
+                let length = match json_body_in_place(text, body, free - 3) {
+                    Ok(length) => Some(length),
+                    Err(clean) => json_escape_in_room(text, clean, body, out.add(free - 1)),
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let length = json_copied_in_place(text).then(|| {
+                    copy_text(text.as_ptr(), body, text.len());
+                    text.len()
+                });
+                length.map_or(0, |length| {
+                    body.add(length).write(b'"');
+                    length + 3
+                })
+            },
+            write_json_string,
+        );
+    }
+}
+
+/// Write `bytes` from `clean` on as the rest of the body of a JSON string which begins at `body`
+/// ([`json_escape_from`]), and return the length of the body, or `None` where it does not end
+/// at or before `end`.
+///
+/// # Safety
+/// `clean <= bytes.len()`, the first `clean` bytes are written at `body`, and `bytes.len()` bytes
+/// are writable from `body` and end at or before `end`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+unsafe fn json_escape_in_room(bytes: &[u8], clean: usize, body: *mut u8, end: *mut u8) -> Option<usize> {
+    // SAFETY: the caller provides the room, and nothing is written after it without more.
+    unsafe { json_escape_from(bytes, clean, body.add(clean), end, |_, _| None).map(|out| out.addr() - body.addr()) }
+}
+
 /// Encode a `{ptr,count}` owned scalar array at `slot` as a JSON array `[e0,e1,…]` (JSON completeness
-/// T1b). Each element is formatted by the shared per-scalar [`json_encode_value`] via a synthetic
-/// element descriptor, so an `array<i64>`/`array<f64>`/`array<bool>` element renders exactly like a
-/// scalar *field* of the same type. `elem_kind` = 0 int / 1 bool / 2 float. An empty / null array → `[]`.
+/// T1b). An element renders exactly like a scalar *field* of the same type: an integer, a float,
+/// a truth value and a string through the loop of its kind ([`json_push_list`]), every other
+/// tag through the shared per-scalar [`json_encode_value`] via a synthetic element descriptor.
+/// `elem_kind` = 0 int / 1 bool / 2 float. An empty / null array → `[]`.
 ///
 /// # Safety
 /// `slot` must address a valid `{ptr,count}` (16 bytes); the buffer `count` `elem_width`-byte scalars.
@@ -3750,15 +4346,35 @@ unsafe fn json_encode_scalar_array_at(b: &mut Builder, slot: *const u8, elem_kin
         return;
     }
     if !ptr.is_null() {
-        for i in 0..len as usize {
-            if b.buf.failed_limit() {
-                break;
+        let count = usize::try_from(len).unwrap_or(0);
+        // The numbers, the truth values and the strings are written in a loop of their own.
+        unsafe {
+            match (elem_kind, elem_width, elem_signed) {
+                (2, 8, _) => json_push_floats(&mut b.buf, ptr, count, f64::from_le_bytes, f64::is_finite, json_push_f64),
+                (2, 4, _) => json_push_floats(&mut b.buf, ptr, count, f32::from_le_bytes, f32::is_finite, json_push_f32),
+                (1, 1, _) => json_push_bools(&mut b.buf, ptr, count),
+                (3 | 8, 16, _) => json_push_strings(&mut b.buf, ptr, count),
+                (0, 8, true) => json_push_integers::<8, true>(&mut b.buf, ptr, count),
+                (0, 8, false) => json_push_integers::<8, false>(&mut b.buf, ptr, count),
+                (0, 4, true) => json_push_integers::<4, true>(&mut b.buf, ptr, count),
+                (0, 4, false) => json_push_integers::<4, false>(&mut b.buf, ptr, count),
+                (0, 2, true) => json_push_integers::<2, true>(&mut b.buf, ptr, count),
+                (0, 2, false) => json_push_integers::<2, false>(&mut b.buf, ptr, count),
+                (0, 1, true) => json_push_integers::<1, true>(&mut b.buf, ptr, count),
+                (0, 1, false) => json_push_integers::<1, false>(&mut b.buf, ptr, count),
+                _ => {
+                    for i in 0..count {
+                        if b.buf.failed_limit() {
+                            break;
+                        }
+                        if i > 0 {
+                            b.buf.push(b',');
+                        }
+                        let eptr = ptr.add(i * elem_width);
+                        json_encode_value(b, eptr, &ed, elem_kind);
+                    }
+                }
             }
-            if i > 0 {
-                b.buf.push(b',');
-            }
-            let eptr = unsafe { ptr.add(i * elem_width) };
-            unsafe { json_encode_value(b, eptr, &ed, elem_kind) };
         }
     }
     if b.buf.failed_limit() {
@@ -3790,6 +4406,11 @@ pub unsafe extern "C" fn align_rt_json_encode_scalar_array(b: *mut Builder, ptr:
     unsafe { json_encode_scalar_array_at(b, slot.as_ptr(), elem_kind, elem_width, elem_signed) };
 }
 
+/// Encode an owned `array<Struct>`'s `{ptr,len}` slot (at `slot`) into `[...]` — the element schema
+/// is `sub` (its `store_size` = element stride). Used by `json.encode` for an `array<Struct>` field.
+///
+/// # Safety
+/// `slot` must point to a `{ptr,len}` (16 bytes); `sub` must be a valid element [`JsonSubTable`].
 unsafe fn json_encode_struct_array_at(b: &mut Builder, slot: *const u8, sub: *const JsonSubTable) {
     if b.buf.failed_limit() {
         return;
@@ -3809,24 +4430,27 @@ unsafe fn json_encode_struct_array_at(b: &mut Builder, slot: *const u8, sub: *co
     let sub = unsafe { &*sub };
     let esz = sub.store_size.max(0) as usize;
     let descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
+    unsafe { json_encode_objects(b, ptr, len as usize, descs, esz) };
+}
+
+/// Encode `len` structs of `esz` bytes at `ptr` as a JSON array of objects, each of which ends with
+/// what comes before the next one or with the end of the array.
+///
+/// # Safety
+/// As [`json_encode_object`] for each of them.
+unsafe fn json_encode_objects(b: &mut Builder, ptr: *const u8, len: usize, descs: &[JsonField], esz: usize) {
+    if len == 0 {
+        b.buf.extend_from_slice(b"[]");
+        return;
+    }
     b.buf.push(b'[');
-    if b.buf.failed_limit() {
-        return;
-    }
-    for i in 0..len as usize {
+    for i in 0..len {
         if b.buf.failed_limit() {
-            break;
+            return;
         }
-        if i > 0 {
-            b.buf.push(b',');
-        }
-        let eptr = unsafe { ptr.add(i * esz) };
-        unsafe { json_encode_object(b, eptr, descs) };
+        let end = if i + 1 == len { *b"}]" } else { *b"}," };
+        unsafe { json_encode_object(b, ptr.add(i * esz), descs, end) };
     }
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push(b']');
 }
 
 /// `json.encode` of an `array<Struct>` field: encode the owned AoS at `(ptr, len)` into the builder
@@ -3852,24 +4476,7 @@ pub unsafe extern "C" fn align_rt_json_encode_struct_array(
     let descs = unsafe { safe_slice(descs, n_descs) };
     let len = len.max(0);
     let esz = esz.max(0) as usize;
-    b.buf.push(b'[');
-    if b.buf.failed_limit() {
-        return;
-    }
-    for i in 0..len as usize {
-        if b.buf.failed_limit() {
-            break;
-        }
-        if i > 0 {
-            b.buf.push(b',');
-        }
-        let eptr = unsafe { ptr.add(i * esz) };
-        unsafe { json_encode_object(b, eptr, descs) };
-    }
-    if b.buf.failed_limit() {
-        return;
-    }
-    b.buf.push(b']');
+    unsafe { json_encode_objects(b, ptr, len as usize, descs, esz) };
 }
 
 /// `json.encode` of a **single** struct at `base` into the builder as a JSON object `{...}`, per its
@@ -3888,50 +4495,11 @@ pub unsafe extern "C" fn align_rt_json_encode_object(b: *mut Builder, base: *con
     }
     let b = unsafe { &mut *b };
     let descs = unsafe { safe_slice(descs, n_descs) };
-    unsafe { json_encode_object(b, base, descs) };
+    unsafe { json_encode_object(b, base, descs, *b"}") };
 }
 
 fn builder_push_i64(buf: &mut BuilderBuf, v: i64) {
-    with_decimal_i64(v, |digits| buf.extend_from_slice(digits));
-}
-
-#[inline]
-fn with_decimal_i64(v: i64, write: impl FnOnce(&[u8])) {
-    if (-999..=999).contains(&v) {
-        // Write the common sign and up to three digits from the front.
-        let mut n = v;
-        let mut tmp = [0u8; 4];
-        let mut len = 0;
-        if n < 0 {
-            tmp[0] = b'-';
-            len = 1;
-            n = -n;
-        }
-        let n = n as u16;
-        if n >= 100 {
-            tmp[len] = b'0' + (n / 100) as u8;
-            tmp[len + 1] = b'0' + ((n / 10) % 10) as u8;
-            tmp[len + 2] = b'0' + (n % 10) as u8;
-            len += 3;
-        } else if n >= 10 {
-            tmp[len] = b'0' + (n / 10) as u8;
-            tmp[len + 1] = b'0' + (n % 10) as u8;
-            len += 2;
-        } else {
-            tmp[len] = b'0' + n as u8;
-            len += 1;
-        }
-        return write(&tmp[..len]);
-    }
-    // A signed magnitude has at most 19 digits, leaving room for the sign even
-    // for i64::MIN. unsigned_abs never negates that value in the signed domain.
-    let mut tmp = [0u8; 20];
-    let mut i = decimal_magnitude(&mut tmp, v.unsigned_abs());
-    if v < 0 {
-        i -= 1;
-        tmp[i] = b'-';
-    }
-    write(&tmp[i..]);
+    buf.push_decimal(v < 0, v.unsigned_abs());
 }
 
 /// Append a decimal integer. Hand-rolled itoa straight into the buffer — no generic `write!`
@@ -3941,11 +4509,15 @@ fn with_decimal_i64(v: i64, write: impl FnOnce(&[u8])) {
 /// `b` must be a valid `Builder` pointer for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
+    if !unsafe { (*b).buf.push_decimal_near(v < 0, v.unsigned_abs()) } {
+        unsafe { builder_write_int_far(b, v) };
     }
-    builder_push_i64(&mut b.buf, v);
+}
+
+/// [`align_rt_builder_write_int`] of a long number, or without room.
+#[inline(never)]
+unsafe extern "C" fn builder_write_int_far(b: *mut Builder, v: i64) {
+    builder_push_i64(unsafe { &mut (*b).buf }, v);
 }
 
 /// Append an unsigned decimal integer without reinterpreting its high bit as a sign.
@@ -3954,11 +4526,15 @@ pub unsafe extern "C" fn align_rt_builder_write_int(b: *mut Builder, v: i64) {
 /// `b` must be a valid `Builder` pointer for the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_builder_write_uint(b: *mut Builder, v: u64) {
-    let b = unsafe { &mut *b };
-    if b.buf.failed_limit() {
-        return;
+    if !unsafe { (*b).buf.push_decimal_near(false, v) } {
+        unsafe { builder_write_uint_far(b, v) };
     }
-    builder_push_u64(&mut b.buf, v);
+}
+
+/// [`align_rt_builder_write_uint`] of a long number, or without room.
+#[inline(never)]
+unsafe extern "C" fn builder_write_uint_far(b: *mut Builder, v: u64) {
+    builder_push_u64(unsafe { &mut (*b).buf }, v);
 }
 
 /// Append two adjacent writes, sharing the growth check for unbounded builders.
@@ -3990,7 +4566,19 @@ pub unsafe extern "C" fn align_rt_builder_write_str_int_str(b: *mut Builder, p1:
     }
     let prefix = unsafe { safe_slice(p1, l1) };
     let suffix = unsafe { safe_slice(p2, l2) };
-    with_decimal_i64(v, |digits| b.buf.append_writes([prefix, digits, suffix]));
+    let magnitude = v.unsigned_abs();
+    // One growth covers all three pieces. A bounded writer commits each piece which fits.
+    if b.buf.limit.is_none() {
+        let number = decimal_digits(magnitude) + usize::from(v < 0);
+        let Some(total) = prefix.len().checked_add(suffix.len()).and_then(|n| n.checked_add(number))
+        else {
+            panic_abort("builder allocation too large");
+        };
+        b.buf.reserve(total);
+    }
+    b.buf.extend_from_slice(prefix);
+    b.buf.push_decimal(v < 0, magnitude);
+    b.buf.extend_from_slice(suffix);
 }
 
 /// Append `true`/`false`.
@@ -4031,7 +4619,7 @@ pub unsafe extern "C" fn align_rt_builder_write_f64(b: *mut Builder, x: f64) {
     if b.buf.failed_limit() {
         return;
     }
-    push_float(&mut b.buf, x);
+    b.buf.push_float(x);
 }
 
 /// Append an `f32`'s shortest round-trip decimal.
@@ -4044,57 +4632,14 @@ pub unsafe extern "C" fn align_rt_builder_write_f32(b: *mut Builder, x: f32) {
     if b.buf.failed_limit() {
         return;
     }
-    push_float(&mut b.buf, x);
-}
-
-// Finite Display is fixed-point. Fractional values already have a
-// decimal point. Determine integrality from the original source bits.
-#[inline]
-fn json_push_finite<const FRACTION: u32, const BIAS: u64>(
-    buf: &mut BuilderBuf,
-    value: impl std::fmt::Display,
-    magnitude: u64,
-    negative: bool,
-) {
-    let exponent = magnitude >> FRACTION;
-    let max_exp = BIAS + u64::from(FRACTION);
-    let whole = if exponent < BIAS {
-        if magnitude == 0 && buf.limit.is_none_or(|limit| limit - buf.len >= 4) {
-            buf.extend_from_slice(if negative { b"-0.0" } else { b"0.0" });
-            return;
-        }
-        magnitude == 0
-    } else if exponent > max_exp {
-        // The unit spacing can exceed one. Let Display choose the digits.
-        true
-    } else {
-        let shift = max_exp - exponent;
-        let exact = magnitude & ((1_u64 << shift) - 1) == 0;
-        // A whole value here has only one integer spelling. Keep Display's write
-        // boundaries near the limit. A sign, 16 digits and ".0" fit in 19.
-        if exact && buf.limit.is_none_or(|limit| limit - buf.len >= 19) {
-            let unit = 1_u64 << FRACTION;
-            let significand = unit | (magnitude & (unit - 1));
-            if let Ok(integer) = i64::try_from(significand >> shift) {
-                builder_push_i64(buf, if negative { -integer } else { integer });
-                buf.extend_from_slice(b".0");
-                return;
-            }
-        }
-        exact
-    };
-    let _ = std::fmt::Write::write_fmt(buf, format_args!("{value}"));
-    if whole && !buf.encode_failed {
-        buf.extend_from_slice(b".0");
-    }
+    b.buf.push_float(x);
 }
 
 #[inline]
 fn json_push_f32(buf: &mut BuilderBuf, value: f32) {
     if buf.failed_limit() { return; }
     if value.is_finite() {
-        let magnitude = u64::from(value.abs().to_bits());
-        json_push_finite::<23, 127>(buf, value, magnitude, value.is_sign_negative());
+        buf.push_float(value);
     } else {
         buf.encode_failed = true;
     }
@@ -4104,7 +4649,7 @@ fn json_push_f32(buf: &mut BuilderBuf, value: f32) {
 fn json_push_f64(buf: &mut BuilderBuf, value: f64) {
     if buf.failed_limit() { return; }
     if value.is_finite() {
-        json_push_finite::<52, 1023>(buf, value, value.abs().to_bits(), value.is_sign_negative());
+        buf.push_float(value);
     } else {
         buf.encode_failed = true;
     }
@@ -4140,12 +4685,150 @@ pub unsafe extern "C" fn align_rt_builder_write_json_str(b: *mut Builder, ptr: *
     if b.buf.failed_limit() {
         return;
     }
-    b.buf.push(b'"');
-    if len > 0 {
-        let bytes = unsafe { safe_slice(ptr, len) };
-        write_json_str_body(&mut b.buf, bytes);
+    write_json_string(&mut b.buf, unsafe { safe_slice(ptr, len) });
+}
+
+/// Write a JSON string with its quotes. On AArch64, where NEON is in every target, the text is
+/// copied as it is looked at, and a short one is escaped where it stays
+/// ([`json_body_in_place`]); only the rest of a longer text with a byte to escape is written
+/// apart. On the other targets a text without such a byte, as nearly every one is, is one
+/// append, and another continues from its first block with one.
+#[inline]
+fn write_json_string(buf: &mut BuilderBuf, bytes: &[u8]) {
+    write_json_string_after(buf, None, bytes);
+}
+
+/// [`write_json_string`] after a key, for which the same look for room answers.
+#[inline(always)]
+fn write_json_string_after(buf: &mut BuilderBuf, key: Option<JsonKey>, bytes: &[u8]) {
+    let before = key.map_or(0, |key| key.name.len() + JsonKey::FRAME);
+    let Some(total) = bytes.len().checked_add(before + 2) else {
+        panic_abort("builder allocation too large");
+    };
+    #[cfg(target_arch = "aarch64")]
+    {
+        // A growth leaves room for three delimiters after the closing quote.
+        if !buf.reserve_with_slack(total, 3) {
+            return;
+        }
+        // SAFETY: `total` bytes are free after `len`: the key, a quote, the text as it is and a
+        // quote. The body has the free bytes but those for its room, and its end leaves the last.
+        // The length of the text is counted from that of the builder and not from where the
+        // body ends, so that the next write does not wait for this one to be looked at.
+        unsafe {
+            let mut start = buf.ptr.add(buf.len);
+            if let Some(key) = key {
+                start = key.write(start);
+            }
+            start.write(b'"');
+            match json_body_in_place(bytes, start.add(1), buf.cap - buf.len - before - 2) {
+                Ok(body) => {
+                    start.add(1 + body).write(b'"');
+                    buf.len += before + body + 2;
+                }
+                Err(clean) => {
+                    buf.len += before + 1 + clean;
+                    json_escape_rest(buf, bytes, clean, *b"\"");
+                }
+            }
+        }
     }
-    b.buf.push(b'"');
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let clean = json_clean_prefix(bytes);
+        if clean == bytes.len() {
+            if !buf.reserve_with_slack(total, 3) {
+                return;
+            }
+            // SAFETY: `total` bytes are free after `len`: the key, the text and its quotes. Both
+            // texts lie outside the builder.
+            unsafe {
+                let mut start = buf.ptr.add(buf.len);
+                if let Some(key) = key {
+                    start = key.write(start);
+                }
+                start.write(b'"');
+                copy_text(bytes.as_ptr(), start.add(1), bytes.len());
+                start.add(1 + bytes.len()).write(b'"');
+            }
+            buf.len += total;
+            return;
+        }
+        if let Some(key) = key {
+            buf.append_framed(key.open, key.name, *b"\":\"");
+        } else {
+            buf.push(b'"');
+        }
+        write_json_str_body(buf, bytes, clean);
+        buf.push(b'"');
+    }
+}
+
+/// The longest text which the targets with a writer of two passes look at before they copy it
+/// in place: one with a byte to escape is looked at again by its writer, which is not worth a
+/// longer text.
+#[cfg(not(target_arch = "aarch64"))]
+const JSON_IN_PLACE_MAX: usize = 64;
+
+/// The text is copied in place as it is, where its room is free.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn json_copied_in_place(text: &[u8]) -> bool {
+    text.len() <= JSON_IN_PLACE_MAX && json_clean_prefix(text) == text.len()
+}
+
+/// How many bytes from the beginning are known to hold none to escape: all of them, whole
+/// blocks, or none where the writer of the text finds them faster itself.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn json_clean_prefix(bytes: &[u8]) -> usize {
+    // The AVX2 writer reads twice as much at a time and finds the bytes itself.
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= JSON_ESCAPE_SIMD_MIN && is_x86_feature_detected!("avx2") {
+        return 0;
+    }
+    json_clean_blocks(bytes)
+}
+
+/// How many bytes from the beginning hold none to escape: all of them, or whole blocks.
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+fn json_clean_blocks(bytes: &[u8]) -> usize {
+    #[inline(always)]
+    fn clean(block: &[u8; 16]) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        return unsafe { json_escape_map_neon(block.as_ptr()) } == 0;
+        #[cfg(target_arch = "x86_64")]
+        return unsafe { json_escape_mask_sse2(block.as_ptr()) } == 0;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        return !block.iter().copied().any(json_needs_escape);
+    }
+    /// The first and the last `N` bytes, for a length of `N` to `2 * N`, as one block.
+    #[inline(always)]
+    fn ends<const N: usize>(bytes: &[u8], word: impl Fn([u8; N]) -> u64) -> [u8; 16] {
+        let first = bytes.first_chunk::<N>().map_or(0, |chunk| word(*chunk));
+        let last = bytes.last_chunk::<N>().map_or(0, |chunk| word(*chunk));
+        (u128::from(first) | u128::from(last) << 64).to_le_bytes()
+    }
+    let short = match bytes.len() {
+        0 => return 0,
+        1..=3 => {
+            let any = bytes.iter().copied().any(json_needs_escape);
+            return if any { 0 } else { bytes.len() };
+        }
+        4..=7 => ends::<4>(bytes, |word| u64::from(u32::from_le_bytes(word)) * 0x1_0000_0001),
+        8..=15 => ends::<8>(bytes, u64::from_le_bytes),
+        _ => {
+            let (blocks, _) = bytes.as_chunks::<16>();
+            for (i, block) in blocks.iter().enumerate() {
+                if !clean(block) {
+                    return i * 16;
+                }
+            }
+            return if bytes.last_chunk::<16>().is_some_and(clean) { bytes.len() } else { blocks.len() * 16 };
+        }
+    };
+    if clean(&short) { bytes.len() } else { 0 }
 }
 
 /// The byte needs a JSON escape: `"` (0x22), `\` (0x5C), or any C0 control (`< 0x20`). Every other
@@ -4157,6 +4840,7 @@ fn json_needs_escape(c: u8) -> bool {
 
 /// Scalar JSON-string body writer, and the differential oracle for the SIMD paths. Copies each clean
 /// run in bulk instead of pushing byte by byte, escaping the rare bytes.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
     let mut start = 0;
     for (i, &c) in bytes.iter().enumerate() {
@@ -4186,19 +4870,15 @@ fn write_json_str_scalar(buf: &mut BuilderBuf, bytes: &[u8]) {
 #[cfg(target_arch = "x86_64")]
 const JSON_ESCAPE_SIMD_MIN: usize = 32;
 
-// aarch64: the NEON escape body is a 16-byte block, and a forced NEON-vs-scalar sweep on native
-// Apple Silicon (median-of-9, 2026-07-18) placed the no-regression crossover at the first full
-// 16-byte block: `< 16` favors scalar (8 B 0.95x, 12 B 0.74x — no vector work runs), while `>= 16`
-// wins from the first block up (16 B 1.70x, 32 B 3.03x, 1 KiB 9.77x). NEON is baseline on armv8-a,
-// so no runtime feature detection is needed.
-#[cfg(target_arch = "aarch64")]
-const JSON_ESCAPE_SIMD_MIN: usize = 16;
-
 /// Dispatch the JSON-string body writer. On x86-64: AVX2 when present and above the measured
-/// crossover, else the baseline SSE2 path. On aarch64: the baseline NEON path above its measured
-/// crossover. Scalar below the crossover and on other targets.
+/// crossover, else the baseline SSE2 path, and scalar below the crossover. On aarch64: the NEON
+/// writer, which is in every such target and takes a text of any length; there the string itself
+/// is written with its quotes ([`write_json_string`]), and this serves the tests. Scalar on other
+/// targets. The first `clean` bytes hold none to escape and are not read again by a vector path.
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
 #[inline]
-fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8]) {
+fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
     if buf.failed_limit() {
         return;
     }
@@ -4206,19 +4886,16 @@ fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8]) {
     {
         if bytes.len() >= JSON_ESCAPE_SIMD_MIN {
             if is_x86_feature_detected!("avx2") {
-                return unsafe { write_json_str_avx2(buf, bytes) };
+                return unsafe { write_json_str_avx2(buf, bytes, clean) };
             }
             // SSE2 is unconditionally present on x86-64; no feature detection required.
-            return unsafe { write_json_str_sse2(buf, bytes) };
+            return unsafe { write_json_str_sse2(buf, bytes, clean) };
         }
     }
+    // NEON is mandatory in the armv8-a base ISA; no feature detection required.
     #[cfg(target_arch = "aarch64")]
-    {
-        if bytes.len() >= JSON_ESCAPE_SIMD_MIN {
-            // NEON is mandatory in the armv8-a base ISA; no feature detection required.
-            return unsafe { write_json_str_neon(buf, bytes) };
-        }
-    }
+    return unsafe { write_json_str_neon(buf, bytes, clean) };
+    #[cfg(not(target_arch = "aarch64"))]
     write_json_str_scalar(buf, bytes);
 }
 
@@ -4231,9 +4908,11 @@ fn write_json_str_body(buf: &mut BuilderBuf, bytes: &[u8]) {
 // identity `subs_epu8(c, 0x1F) == 0  ⟺  c <= 0x1F`.
 //
 // SAFETY / tail strategy: the block writers only load a full vector while `i + BLOCK <= len`, so no
-// read ever crosses the end of `bytes`. The `< BLOCK` remainder is finished by the scalar oracle,
-// which reads one in-bounds byte at a time. There is no zero-padded staging block and therefore no
-// over-read — the escape scan, unlike UTF-8 validation, needs no lookahead past the final byte.
+// read ever crosses the end of `bytes`. On x86-64 the `< BLOCK` remainder is finished by the scalar
+// oracle, which reads one in-bounds byte at a time; the NEON writer reads it as the last sixteen
+// bytes of the text, which begin in what it has read, and a text of fewer as its first and its
+// last eight or four bytes, which overlap. No read is past the final byte — the escape scan, unlike
+// UTF-8 validation, needs no lookahead.
 
 /// AVX2: classify 32 bytes → escape bitmask (`u32`).
 #[cfg(target_arch = "x86_64")]
@@ -4267,13 +4946,13 @@ unsafe fn json_escape_mask_sse2(block: *const u8) -> u16 {
 /// AVX2 body writer: 32-byte blocks with a bulk clean-run copy, then a scalar tail.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn write_json_str_avx2(buf: &mut BuilderBuf, bytes: &[u8]) {
+unsafe fn write_json_str_avx2(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
     let n = bytes.len();
     let ptr = bytes.as_ptr();
     // `start` is the first byte of the current clean run not yet flushed. It advances only at an
     // escape, so a run of all-clean blocks is copied once in bulk — the long-string win.
     let mut start = 0usize;
-    let mut i = 0usize;
+    let mut i = clean;
     while i + 32 <= n {
         if buf.failed_limit() {
             return;
@@ -4299,11 +4978,11 @@ unsafe fn write_json_str_avx2(buf: &mut BuilderBuf, bytes: &[u8]) {
 /// SSE2 body writer: 16-byte blocks with a bulk clean-run copy, then a scalar tail.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-unsafe fn write_json_str_sse2(buf: &mut BuilderBuf, bytes: &[u8]) {
+unsafe fn write_json_str_sse2(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
     let n = bytes.len();
     let ptr = bytes.as_ptr();
     let mut start = 0usize;
-    let mut i = 0usize;
+    let mut i = clean;
     while i + 16 <= n {
         if buf.failed_limit() {
             return;
@@ -4331,7 +5010,7 @@ unsafe fn write_json_str_sse2(buf: &mut BuilderBuf, bytes: &[u8]) {
 ///
 /// # Safety
 /// `start <= i <= bytes.len()`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn write_json_str_tail(buf: &mut BuilderBuf, bytes: &[u8], mut start: usize, i: usize) {
     let mut j = i;
@@ -4355,59 +5034,431 @@ fn write_json_str_tail(buf: &mut BuilderBuf, bytes: &[u8], mut start: usize, i: 
 }
 
 /// NEON: classify 16 bytes → a 64-bit lane map (nibble `k` nonzero iff byte `k` needs escaping),
-/// using the `shrn`-by-4 narrowing trick in place of x86 `movemask`. Active in production above the
-/// measured 16-byte crossover (see [`JSON_ESCAPE_SIMD_MIN`]); NEON is baseline on armv8-a.
+/// using the `shrn`-by-4 narrowing trick in place of x86 `movemask`. NEON is baseline on armv8-a.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[inline]
 unsafe fn json_escape_map_neon(block: *const u8) -> u64 {
+    json_lane_map(json_escape_lanes(unsafe { core::arch::aarch64::vld1q_u8(block) })[0])
+}
+
+/// The lanes of a block whose bytes need escaping and, among them, those of the control bytes:
+/// each lane all ones or zero.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+fn json_escape_lanes(v: core::arch::aarch64::uint8x16_t) -> [core::arch::aarch64::uint8x16_t; 2] {
     use core::arch::aarch64::*;
-    let v = unsafe { vld1q_u8(block) };
     let quote = vceqq_u8(v, vdupq_n_u8(b'"'));
     let bslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
     // vcltq is a signed/unsigned compare; for c < 0x20 use the saturating-subtract identity.
     let ctrl = vceqq_u8(vqsubq_u8(v, vdupq_n_u8(0x1f)), vdupq_n_u8(0));
-    let hit = vorrq_u8(vorrq_u8(quote, bslash), ctrl);
-    // Narrow each 8-bit lane to a nibble, then read the 16 nibbles as one u64 (simdjson's trick).
-    let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
-    vget_lane_u64(vreinterpret_u64_u8(narrowed), 0)
+    [vorrq_u8(vorrq_u8(quote, bslash), ctrl), ctrl]
 }
 
-/// NEON body writer — 16-byte blocks with a bulk clean-run copy, then a scalar tail. Mirrors the
-/// x86 body writers; see [`json_escape_map_neon`].
+/// Narrow each 8-bit lane to a nibble, then read the 16 nibbles as one u64 (simdjson's trick).
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn write_json_str_neon(buf: &mut BuilderBuf, bytes: &[u8]) {
-    let n = bytes.len();
-    let ptr = bytes.as_ptr();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i + 16 <= n {
-        if buf.failed_limit() {
-            return;
-        }
-        let mut map = unsafe { json_escape_map_neon(ptr.add(i)) };
-        while map != 0 {
-            if buf.failed_limit() {
-                return;
-            }
-            // Each escaping lane is a 0xF nibble; trailing_zeros/4 is its index in the block.
-            let lane = map.trailing_zeros() as usize >> 2;
-            let p = i + lane;
-            if start < p {
-                buf.extend_from_slice(&bytes[start..p]);
-            }
-            write_json_escape(buf, bytes[p]);
-            start = p + 1;
-            map &= !(0xfu64 << (lane << 2)); // clear this lane's whole nibble
-        }
-        i += 16;
+#[inline]
+fn json_lane_map(lanes: core::arch::aarch64::uint8x16_t) -> u64 {
+    use core::arch::aarch64::*;
+    vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(lanes), 4)), 0)
+}
+
+/// The letter of the short escape of a byte, which follows the backslash: the byte itself for a
+/// quote and a backslash, zero for a control byte which is written with its number.
+#[cfg(target_arch = "aarch64")]
+const fn json_escape_letter(byte: u8) -> u8 {
+    match byte {
+        b'"' | b'\\' => byte,
+        0x08 => b'b',
+        b'\t' => b't',
+        b'\n' => b'n',
+        0x0c => b'f',
+        b'\r' => b'r',
+        _ => 0,
     }
-    write_json_str_tail(buf, bytes, start, i);
+}
+
+/// For eight bytes and the bits of those to escape: the lane each byte of their text comes from,
+/// a lane of the eight or that of a backslash after them, and how many bytes the text has.
+#[cfg(target_arch = "aarch64")]
+static JSON_SPREAD: ([[u8; 16]; 256], [u8; 256]) = {
+    const LANES: [u8; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    // A lane which no table has reads as zero; those after the text are never kept.
+    let (mut from, mut widths) = ([[0x80; 16]; 256], [0; 256]);
+    let mut bits = 0;
+    while bits < 256 {
+        let (mut lane, mut width) = (0, 0);
+        while lane < 8 {
+            if bits >> lane & 1 != 0 {
+                from[bits][width] = LANES[8];
+                width += 1;
+            }
+            from[bits][width] = LANES[lane];
+            width += 1;
+            lane += 1;
+        }
+        widths[bits] = LANES[width - 8] + 8;
+        bits += 1;
+    }
+    (from, widths)
+};
+
+/// The letters of the control bytes below sixteen ([`json_escape_letter`]), for a lookup by lane.
+#[cfg(target_arch = "aarch64")]
+const JSON_LETTERS: [u8; 16] = {
+    let mut letters = [0; 16];
+    let mut byte = 0;
+    while byte < 16 {
+        letters[byte] = json_escape_letter(byte.to_le_bytes()[0]);
+        byte += 1;
+    }
+    letters
+};
+
+/// Write the text of a block at `out`: every lane of `escaped` after a backslash, a control byte
+/// as the letter of its escape. The block is written as two halves, each spread by the table of
+/// [`JSON_SPREAD`]: two lookups and two stores, however many bytes are escaped and wherever they
+/// are. Returns the length of the text, or `None` with nothing written where a control byte of
+/// the block has no letter.
+///
+/// # Safety
+/// 32 bytes must be writable from `out`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn json_spread_block(block: core::arch::aarch64::uint8x16_t, [escaped, control]: [core::arch::aarch64::uint8x16_t; 2], out: *mut u8) -> Option<usize> {
+    use core::arch::aarch64::*;
+    const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    // SAFETY: the stores are of sixteen bytes, the second at most sixteen after the first.
+    unsafe {
+        let letters = vqtbl1q_u8(vld1q_u8(JSON_LETTERS.as_ptr()), block);
+        if vmaxvq_u8(vandq_u8(control, vceqzq_u8(letters))) != 0 {
+            return None;
+        }
+        let text = vbslq_u8(control, letters, block);
+        let bits = vandq_u8(escaped, vld1q_u8(BITS.as_ptr()));
+        let mut length = 0;
+        for (text, bits) in [(vget_low_u8(text), vget_low_u8(bits)), (vget_high_u8(text), vget_high_u8(bits))] {
+            let bits = usize::from(vaddv_u8(bits));
+            vst1q_u8(out.add(length), vqtbl1q_u8(vcombine_u8(text, vdup_n_u8(b'\\')), vld1q_u8(JSON_SPREAD.0[bits].as_ptr())));
+            length += usize::from(JSON_SPREAD.1[bits]);
+        }
+        Some(length)
+    }
+}
+
+/// Write `bytes` at `out` as the body of a JSON string where that takes no loop over its escapes:
+/// the length of the body, or how many bytes from the beginning are written and hold none to
+/// escape where the rest has to be written apart ([`json_escape_rest`]).
+///
+/// The text is copied as it is looked at, two blocks of sixteen bytes at a time, its end as its
+/// last sixteen bytes, which begin in what is copied. A text of fewer is its first and its last
+/// eight or four bytes, which overlap; one with a byte to escape is then written again with its
+/// escapes ([`json_spread_block`]) unless it has a control byte without a letter or `room` is
+/// fewer than 32 bytes, which the two stores of a block may fill.
+///
+/// # Safety
+/// `room` bytes must be writable from `out`, and no fewer than `bytes.len()`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn json_body_in_place(bytes: &[u8], out: *mut u8, room: usize) -> Result<usize, usize> {
+    use core::arch::aarch64::*;
+    let (from, len) = (bytes.as_ptr(), bytes.len());
+    // SAFETY: every load is of bytes of the text and every store of as many bytes at their
+    // place in the body, but those of a short text with its escapes, which has 32 bytes of room.
+    unsafe {
+        let dirty = |block: uint8x16_t| json_lane_map(json_escape_lanes(block)[0]) != 0;
+        if len >= 16 {
+            let mut at = 0;
+            while len - at >= 32 {
+                let (first, second) = (vld1q_u8(from.add(at)), vld1q_u8(from.add(at + 16)));
+                vst1q_u8(out.add(at), first);
+                vst1q_u8(out.add(at + 16), second);
+                if json_lane_map(vorrq_u8(json_escape_lanes(first)[0], json_escape_lanes(second)[0])) != 0 {
+                    return Err(if dirty(first) { at } else { at + 16 });
+                }
+                at += 32;
+            }
+            if len - at >= 16 {
+                let block = vld1q_u8(from.add(at));
+                vst1q_u8(out.add(at), block);
+                if dirty(block) {
+                    return Err(at);
+                }
+                at += 16;
+            }
+            if at != len {
+                let last = vld1q_u8(from.add(len - 16));
+                if dirty(last) {
+                    return Err(at);
+                }
+                vst1q_u8(out.add(len - 16), last);
+            }
+            return Ok(len);
+        }
+        // The bytes of a short text in their lanes, once it is known to hold one to escape.
+        let short = if len >= 8 {
+            let first = from.cast::<[u8; 8]>().read();
+            let last = from.add(len - 8).cast::<[u8; 8]>().read();
+            out.cast::<[u8; 8]>().write(first);
+            out.add(len - 8).cast::<[u8; 8]>().write(last);
+            let (first, last) = (u64::from_le_bytes(first), u64::from_le_bytes(last));
+            if !dirty(vcombine_u8(vcreate_u8(first), vcreate_u8(last))) {
+                return Ok(len);
+            }
+            u128::from(first) | u128::from(last) << (8 * (len - 8))
+        } else if len >= 4 {
+            let first = from.cast::<[u8; 4]>().read();
+            let last = from.add(len - 4).cast::<[u8; 4]>().read();
+            out.cast::<[u8; 4]>().write(first);
+            out.add(len - 4).cast::<[u8; 4]>().write(last);
+            let (first, last) = (u32::from_le_bytes(first), u32::from_le_bytes(last));
+            let both = u64::from(first) | u64::from(last) << 32;
+            if !dirty(vcombine_u8(vcreate_u8(both), vcreate_u8(both))) {
+                return Ok(len);
+            }
+            u128::from(first) | u128::from(last) << (8 * (len - 4))
+        } else if len != 0 {
+            // One to three bytes are the first, the middle one and the last.
+            let [first, middle, last] = [0, len / 2, len - 1].map(|byte| {
+                let value = *from.add(byte);
+                out.add(byte).write(value);
+                value
+            });
+            if !(json_needs_escape(first) | json_needs_escape(middle) | json_needs_escape(last)) {
+                return Ok(len);
+            }
+            u128::from(first) | u128::from(middle) << (8 * (len / 2)) | u128::from(last) << (8 * (len - 1))
+        } else {
+            return Ok(0);
+        };
+        if room < 32 {
+            return Err(0);
+        }
+        // Spaces after the text need no escape, and its text ends before theirs.
+        let short = short | u128::from_le_bytes([b' '; 16]) << (8 * len);
+        let block = vld1q_u8(short.to_le_bytes().as_ptr());
+        json_spread_block(block, json_escape_lanes(block), out).map(|length| length - (16 - len)).ok_or(0)
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+thread_local! {
+    /// How many blocks [`json_escape_from`] has written a byte at a time.
+    static JSON_ESCAPE_BYTE_BLOCKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Write `bytes` from `at` on as the body of a JSON string at `out`, and return the end of what is
+/// written. Sixteen bytes are copied before they are looked at, and after a block without a
+/// byte to escape two such blocks at a time while neither holds one, so a block of them costs a
+/// load, a store and half a comparison. The end of a text is its last sixteen bytes, which begin
+/// in what is written; a text of fewer is one block of its first and its last eight or four
+/// bytes, which may overlap, with spaces after them. A block with bytes to escape is written
+/// again with its escapes ([`json_spread_block`]).
+///
+/// The bytes which are left always fit before `end`. An escape is longer than its byte. A block
+/// with a control byte which has no letter, or with fewer than 32 bytes of room besides the bytes
+/// after it, is written a byte at a time and to the byte; for an escape which would leave the
+/// rest no room `grow` is given the end of what is written and the bytes needed after it, and
+/// returns that end and the end of the room where they are now. `None` leaves the text
+/// unfinished and is returned.
+///
+/// # Safety
+/// `at <= bytes.len()`, the `at` bytes before are written before `out` as they are, and
+/// `bytes.len() - at` bytes are writable from `out` and end at or before `end`. `grow` returns an
+/// end of text with as many writable bytes after it as it was asked for, which end at or before
+/// the end of the room it returns, after the text which was before the end it was given.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn json_escape_from(
+    bytes: &[u8],
+    mut at: usize,
+    mut out: *mut u8,
+    mut end: *mut u8,
+    mut grow: impl FnMut(*mut u8, usize) -> Option<(*mut u8, *mut u8)>,
+) -> Option<*mut u8> {
+    use core::arch::aarch64::*;
+    const LANES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let (from, len) = (bytes.as_ptr(), bytes.len());
+    'blocks: loop {
+        // SAFETY: the bytes which are left are readable from `from + at` and writable from
+        // `out`, and what is written beyond them is within the room each branch has asked for.
+        unsafe {
+            let left = len - at;
+            // The bytes of this block and how many of them are of the text. Those of a block
+            // which may hold none to escape are copied.
+            let (block, count) = if left >= 16 {
+                let block = vld1q_u8(from.add(at));
+                vst1q_u8(out, block);
+                (block, 16)
+            } else if left == 0 {
+                return Some(out);
+            } else if len >= 16 {
+                // The last sixteen bytes of the text: those before the bytes which are left are
+                // written, and are written again as they are where none of the block is escaped.
+                let last = vld1q_u8(from.add(len - 16));
+                if json_lane_map(json_escape_lanes(last)[0]) == 0 {
+                    vst1q_u8(out.sub(16 - left), last);
+                    return Some(out.add(left));
+                }
+                // Otherwise the bytes which are left move to the first lanes, before spaces.
+                let lanes = vld1q_u8(LANES.as_ptr());
+                let moved = vqtbl1q_u8(last, vaddq_u8(lanes, vdupq_n_u8((16 - left).to_le_bytes()[0])));
+                let block = vbslq_u8(vcltq_u8(lanes, vdupq_n_u8(left.to_le_bytes()[0])), moved, vdupq_n_u8(b' '));
+                if json_lane_map(json_escape_lanes(block)[0]) == 0 {
+                    // The byte to escape is among those before, which are written with it.
+                    copy_text(from.add(at), out, left);
+                    return Some(out.add(left));
+                }
+                (block, left)
+            } else {
+                let short = if left >= 8 {
+                    let first = from.add(at).cast::<[u8; 8]>().read();
+                    let last = from.add(len - 8).cast::<[u8; 8]>().read();
+                    out.cast::<[u8; 8]>().write(first);
+                    out.add(left - 8).cast::<[u8; 8]>().write(last);
+                    u128::from(u64::from_le_bytes(first)) | u128::from(u64::from_le_bytes(last)) << (8 * (left - 8))
+                } else if left >= 4 {
+                    let first = from.add(at).cast::<[u8; 4]>().read();
+                    let last = from.add(len - 4).cast::<[u8; 4]>().read();
+                    out.cast::<[u8; 4]>().write(first);
+                    out.add(left - 4).cast::<[u8; 4]>().write(last);
+                    u128::from(u32::from_le_bytes(first)) | u128::from(u32::from_le_bytes(last)) << (8 * (left - 4))
+                } else {
+                    // One to three bytes are the first, the middle one and the last.
+                    let [first, middle, last] = [0, left / 2, left - 1].map(|byte| {
+                        let value = *from.add(at + byte);
+                        out.add(byte).write(value);
+                        u128::from(value) << (8 * byte)
+                    });
+                    first | middle | last
+                };
+                // Spaces after the text need no escape.
+                let short = short | u128::from_le_bytes([b' '; 16]) << (8 * left);
+                (vld1q_u8(short.to_le_bytes().as_ptr()), left)
+            };
+            // Write a block with a byte to escape, and go on after it.
+            macro_rules! escape {
+                ($block:expr, $lanes:expr, $count:expr) => {{
+                    let (block, lanes, count, left): (uint8x16_t, [uint8x16_t; 2], usize, usize) = ($block, $lanes, $count, len - at);
+                    let spread = if end.addr() - out.addr() >= left - count + 32 { json_spread_block(block, lanes, out) } else { None };
+                    if let Some(length) = spread {
+                        // A block of fewer bytes ends before its spaces.
+                        out = out.add(length - (16 - count));
+                    } else {
+                        #[cfg(test)]
+                        JSON_ESCAPE_BYTE_BLOCKS.with(|blocks| blocks.set(blocks.get() + 1));
+                        for byte in 0..count {
+                            let value = *from.add(at + byte);
+                            if !json_needs_escape(value) {
+                                out.write(value);
+                                out = out.add(1);
+                                continue;
+                            }
+                            let letter = json_escape_letter(value);
+                            let width = if letter == 0 { 6 } else { 2 };
+                            let needed = left - byte - 1 + width;
+                            if end.addr() - out.addr() < needed {
+                                (out, end) = grow(out, needed)?;
+                            }
+                            if letter == 0 {
+                                out.cast::<[u8; 6]>().write([b'\\', b'u', b'0', b'0', HEX[usize::from(value >> 4)], HEX[usize::from(value & 15)]]);
+                            } else {
+                                out.cast::<[u8; 2]>().write([b'\\', letter]);
+                            }
+                            out = out.add(width);
+                        }
+                    }
+                    at += count;
+                }};
+            }
+            let lanes = json_escape_lanes(block);
+            if json_lane_map(lanes[0]) == 0 {
+                if count != 16 {
+                    return Some(out.add(left));
+                }
+                at += 16;
+                out = out.add(16);
+                // After a block without a byte to escape, two at a time while neither holds
+                // one. Of two which do, the first is written where it holds none, and the
+                // other is the block which is escaped.
+                loop {
+                    if len - at < 32 {
+                        continue 'blocks;
+                    }
+                    let (first, second) = (vld1q_u8(from.add(at)), vld1q_u8(from.add(at + 16)));
+                    vst1q_u8(out, first);
+                    vst1q_u8(out.add(16), second);
+                    let (first_lanes, second_lanes) = (json_escape_lanes(first), json_escape_lanes(second));
+                    if json_lane_map(vorrq_u8(first_lanes[0], second_lanes[0])) != 0 {
+                        if json_lane_map(first_lanes[0]) == 0 {
+                            at += 16;
+                            out = out.add(16);
+                            escape!(second, second_lanes, 16);
+                        } else {
+                            escape!(first, first_lanes, 16);
+                        }
+                        continue 'blocks;
+                    }
+                    at += 32;
+                    out = out.add(32);
+                }
+            }
+            escape!(block, lanes, count);
+        }
+    }
+}
+
+/// Write `bytes` from `clean` on as the rest of the body of a JSON string, and `after` behind it
+/// ([`json_escape_from`]). The text of the builder ends with the bytes before, and the rest as
+/// it is and `after` are reserved; the builder grows where the escapes need more. A limit which
+/// the text passes keeps what was written before it.
+///
+/// # Safety
+/// `clean <= bytes.len()`, the text of the builder ends with the first `clean` bytes, and
+/// `bytes.len() - clean + B` bytes are free after it.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+unsafe fn json_escape_rest<const B: usize>(buf: &mut BuilderBuf, bytes: &[u8], clean: usize, after: [u8; B]) {
+    // SAFETY: the room ends `B` bytes before the capacity, so `after` fits when the text is
+    // written; a growth keeps what is written, which moves with it. An escape asks for at most
+    // five bytes more than the capacity, so its growth doubles the capacity: no room is added
+    // for what follows the text.
+    unsafe {
+        let written = json_escape_from(bytes, clean, buf.ptr.add(buf.len), buf.ptr.add(buf.cap - B), |out, needed| {
+            buf.len = out.addr() - buf.ptr.addr();
+            buf.reserve(needed + B).then(|| (buf.ptr.add(buf.len), buf.ptr.add(buf.cap - B)))
+        });
+        if let Some(out) = written {
+            out.cast::<[u8; B]>().write(after);
+            buf.len = out.addr() - buf.ptr.addr() + B;
+        }
+    }
+}
+
+/// NEON writer of the body of a JSON string, for the tests: the string itself is written by
+/// [`write_json_string`]. The first `clean` bytes hold none to escape.
+#[cfg(all(test, target_arch = "aarch64"))]
+#[target_feature(enable = "neon")]
+unsafe fn write_json_str_neon(buf: &mut BuilderBuf, bytes: &[u8], clean: usize) {
+    if bytes.is_empty() || !buf.reserve_with_slack(bytes.len(), 4) {
+        return;
+    }
+    // SAFETY: the text is reserved as it is, and its first `clean` bytes need no escape.
+    unsafe {
+        copy_text(bytes.as_ptr(), buf.ptr.add(buf.len), clean);
+        buf.len += clean;
+        json_escape_rest(buf, bytes, clean, []);
+    }
 }
 
 /// Append the JSON escape for one byte that needs escaping (`"`, `\`, or a C0 control), per
 /// RFC 8259 — the short forms where defined, else `\u00XX`. Caller guarantees `c` needs escaping.
+#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline]
 fn write_json_escape(buf: &mut BuilderBuf, c: u8) {
     match c {
@@ -4433,7 +5484,7 @@ fn write_json_escape(buf: &mut BuilderBuf, c: u8) {
 /// scalars (16 for a `str` view; the width byte is unused for a nested struct — its size comes from
 /// `sub.store_size`); bit 16 is the int sign flag (1 = signed, 0 = unsigned), only meaningful for
 /// kind 0. The sign flag lets the decoder range-check a parsed integer before writing (see
-/// [`int_in_range`]).
+/// [`json_number::integer`]).
 ///
 /// `sub` is null except for a nested-struct field (kind 4), where it points to the nested struct's
 /// own descriptor table ([`JsonSubTable`]) so the decoder recurses into [`parse_object`].
@@ -4515,43 +5566,6 @@ fn json_shape_class(first: u8) -> Option<i32> {
     }
 }
 
-/// Whether the parsed `i64` value `v` fits the target integer field of `w` bytes with signedness
-/// `signed` — the range-check that keeps `json.decode` from silently truncating/sign-wrapping
-/// out-of-range input (`{"n": 300}` into `u8`, `{"n": -1}` into `u32`, `{"n": 200}` into `i8`).
-/// `w` is 1/2/4/8 (caller-validated). A `w == 8` field spans the whole `i64`, so it always fits.
-/// **`u64` note:** a width-8 *unsigned* (`u64`) field never reaches this function — the decode sites
-/// route it through [`JsonParser::integer_field`] → [`JsonParser::integer_unsigned`], which parses the
-/// full `[0, u64::MAX]` range directly (the `i64` [`JsonParser::integer`] path can't represent
-/// `(i64::MAX, u64::MAX]`). This function still handles `(w >= 8, unsigned)` defensively (any `v >= 0`
-/// fits), so it remains correct if ever called that way.
-#[inline]
-fn int_in_range(v: i64, w: usize, signed: bool) -> bool {
-    // Defense in depth: a zero width is caller-validated as unreachable, but guard it so the
-    // `bits - 1` below can never underflow (no width fits a zero-byte field anyway).
-    if w == 0 {
-        return false;
-    }
-    if signed {
-        if w >= 8 {
-            return true;
-        }
-        let bits = (w as u32) * 8;
-        let min = -(1i64 << (bits - 1));
-        let max = (1i64 << (bits - 1)) - 1;
-        v >= min && v <= max
-    } else {
-        if v < 0 {
-            return false;
-        }
-        if w >= 8 {
-            return true;
-        }
-        let bits = (w as u32) * 8;
-        let max = (1i64 << bits) - 1;
-        v <= max
-    }
-}
-
 /// Parse the JSON object in `input` into the zeroed struct at `out` (size `out_size`),
 /// writing each known field per its descriptor. Returns 0 on success, nonzero on a parse
 /// error or a missing/duplicate field. M5 cut: a flat object of integer / boolean values.
@@ -4572,36 +5586,28 @@ pub unsafe extern "C" fn align_rt_json_decode(
     phf_seed: i64,
     arena: *mut Arena,
 ) -> i32 {
+    if out.is_null() {
+        return 1;
+    }
     let src: &[u8] = unsafe { safe_slice(input, input_len) };
     // Clean `str` fields borrow `src`; escaped selected fields are materialized in `arena`.
-    // Validate the complete input before publishing either representation (draft §7/§12).
-    if !validate_utf8(src) || !validate_json_string_grammar(src) {
+    // Every string token is checked where it is read or skipped.
+    if !validate_utf8(src) {
         return 1;
     }
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
 
     let mut p = JsonParser { src, pos: 0, arena };
-    let ok = (|| -> Option<()> {
-        unsafe { parse_object(&mut p, descs, out, out_size, phf, phf_seed as u64)? };
-        p.ws();
-        // Trailing garbage after the object is an error.
-        if p.pos != src.len() {
-            return None;
-        }
-        Some(())
-    })();
-    if ok.is_none() {
-        // `parse_object` cleans parse-time failures itself. This second idempotent pass also covers
-        // the failure after a complete object but before returning the value: trailing non-whitespace
-        // is checked outside `parse_object`, after all owned fields are live.
-        unsafe { drop_decoded_owned(out, descs, None) };
+    if unsafe { parse_object(&mut p, descs, out, out_size, phf, phf_seed as u64) }.is_none() {
+        return 1;
     }
-    if ok.is_some() {
-        0
-    } else {
-        1
+    if !p.at_end() {
+        // The object is complete, so all owned fields are live.
+        unsafe { drop_decoded_owned(out, descs) };
+        return 1;
     }
+    0
 }
 
 /// Decode one JSON value into a shape-directed union (`enum`) at `base` (JSON completeness J1b): the
@@ -4636,16 +5642,17 @@ unsafe fn decode_union_value(p: &mut JsonParser, u: &JsonUnion, base: *mut u8) -
     let enum_tags = unsafe { core::slice::from_raw_parts(u.enum_tags, arms.len()) };
     let tag_val = *enum_tags.get(arm_idx as usize)?;
     let dst = unsafe { base.add(off) };
-    if unsafe { write_value(p, kind, width, d, dst) }.is_none() {
+    let Some(end) = (unsafe { write_value(p.src, p.pos, p.arena, kind, width, d, dst) }) else {
         // A partial record can contain scalar/text bytes even after its own buffers were freed.
         // Clean the selected descriptor, never the still-unpublished tag, then clear the entire
         // union so an enclosing cleanup cannot interpret those bytes as another arm's owner.
         unsafe {
-            drop_decoded_owned(base, core::slice::from_ref(d), None);
+            drop_decoded_owned(base, core::slice::from_ref(d));
             core::ptr::write_bytes(base, 0, store);
         }
         return None;
-    }
+    };
+    p.pos = end.get();
     // Publish the enum tag (`i32` at offset 0) only after the complete payload is live.
     let tag_bytes = tag_val.to_le_bytes();
     unsafe { std::ptr::copy_nonoverlapping(tag_bytes.as_ptr(), base, 4) };
@@ -4671,7 +5678,7 @@ pub unsafe extern "C" fn align_rt_json_decode_union(
         return 1;
     }
     let src: &[u8] = unsafe { safe_slice(input, input_len) };
-    if !validate_utf8(src) || !validate_json_string_grammar(src) {
+    if !validate_utf8(src) {
         return 1;
     }
     let u = unsafe { &*union_desc };
@@ -4680,8 +5687,7 @@ pub unsafe extern "C" fn align_rt_json_decode_union(
     if unsafe { decode_union_value(&mut p, u, out) }.is_none() {
         return 1;
     }
-    p.ws();
-    if p.pos != src.len() {
+    if !p.at_end() {
         // A complete payload may own buffers directly or through nested records. The Align side
         // has no bound value to drop on the error path.
         unsafe { drop_decoded_union(out, u) };
@@ -4707,12 +5713,12 @@ unsafe fn drop_decoded_union(base: *mut u8, u: &JsonUnion) {
         if enum_tags[i] != tag {
             continue;
         }
-        unsafe { drop_decoded_owned(base, core::slice::from_ref(d), None) };
+        unsafe { drop_decoded_owned(base, core::slice::from_ref(d)) };
         return;
     }
 }
 
-/// Tracks which declared fields `parse_object` has seen, to reject duplicates and require all of
+/// Tracks which declared fields [`json_decode_row`] has seen, to reject duplicates and require all of
 /// them — without a per-object heap allocation in the common case. A struct of <= 64 fields uses a
 /// `u64` bitmask; a wider one falls back to a `Vec<bool>` (MMv2 slice 8d perf).
 enum SeenSet {
@@ -4726,6 +5732,14 @@ impl SeenSet {
             SeenSet::Mask(0)
         } else {
             SeenSet::Big(vec![false; n])
+        }
+    }
+
+    /// Forget every mark, for the next object with the same descriptors.
+    fn clear(&mut self) {
+        match self {
+            SeenSet::Mask(m) => *m = 0,
+            SeenSet::Big(v) => v.fill(false),
         }
     }
 
@@ -4748,15 +5762,6 @@ impl SeenSet {
                 v[i] = true;
                 true
             }
-        }
-    }
-
-    /// Whether field `i` has been marked (for the decode error-cleanup path — free only the owned
-    /// fields actually written into the partial struct).
-    fn is_set(&self, i: usize) -> bool {
-        match self {
-            SeenSet::Mask(m) => i < 64 && (m & (1u64 << i)) != 0,
-            SeenSet::Big(v) => v.get(i).copied().unwrap_or(false),
         }
     }
 
@@ -4819,8 +5824,7 @@ unsafe fn find_field(descs: &[JsonField], key: &[u8], phf: Option<&[i32]>, phf_s
 }
 
 /// Decode a nested-struct field's sub-object at `p` into the `store_size`-byte slot at `dst`, per the
-/// sub-schema `sub`. Shared by [`parse_object`] (slow path) and [`write_field_indexed`] (Mison path)
-/// so both stay observably identical — the strict all-fields-present contract recurses too. Returns
+/// sub-schema `sub`. The strict all-fields-present contract recurses too. Returns
 /// `None` on any nested parse error or a null sub-table. The recursion depth is bounded by the
 /// **acyclic struct schema** (`struct_acyclic` rejects a self-referential struct), not the input, so
 /// it cannot run away. `dst`'s bytes are already zeroed as part of the parent struct's zeroing, so a
@@ -4840,64 +5844,90 @@ unsafe fn decode_nested(p: &mut JsonParser, sub: *const JsonSubTable, dst: *mut 
     unsafe { parse_object(p, descs, dst, sub.store_size, phf, sub.phf_seed as u64) }
 }
 
-/// Decode a JSON array-of-objects **value** at `p` (an `array<Struct>` field, REST-gateway runway
-/// Slice C) into a freshly heap-allocated owned AoS, returning its `{ptr, len}` (len = element
-/// count). Each element decodes via [`parse_object`] per the element `sub`-schema — so nested-struct
-/// / `Option` element fields recurse — into an `esz`-byte slot. Clean `str` fields borrow the input;
-/// selected escaped strings materialize once in the parser arena, so a string-bearing array is
-/// tied to the input and, when escapes are present, to that arena as well.
-/// The buffer is owned (freed by the struct's `Drop` — `drop_struct_fields`'s array arm). An empty
-/// array allocates nothing (`{null, 0}`). Returns `None` on any malformed element / structure.
-///
-/// Decode a JSON array of **scalars** (`array<i64>` / `array<f64>` / `array<bool>` — JSON completeness
-/// T1b — or `array<str>`) into a freshly heap-allocated owned buffer, returning its `{ptr, count}`.
-/// Each element is parsed by the shared per-scalar [`write_value`] into an `elem_width`-byte slot — so
-/// the same range / sign / float-width checks a scalar *field* gets apply per element. `elem_kind` is
-/// the scalar kind (0 = int, 1 = bool, 2 = float, 3 = str), `elem_signed` the int sign. A clean `str`
-/// element borrows the input; an escaped selected element is materialized exactly once in the parser
-/// arena and returns `None` when no arena was supplied. The owned spine is freed by the struct's Drop,
-/// while scalar/str elements themselves own nothing. An empty array allocates nothing (`{null, 0}`).
-/// Returns `None` on any malformed element or when a selected escaped string has no arena.
+/// Decode a JSON array of scalars or of borrowed strings (an `array<i64>`, `array<f64>`,
+/// `array<bool>` or `array<str>` field) into an owned buffer, returning its `{ptr, count}`.
+/// `elem_kind` is the scalar kind (0 = int, 1 = bool, 2 = float, 3 = str), `elem_signed` the int
+/// sign: together with the width they must make one of the element tags a root array accepts, or
+/// a borrowed string. The elements are read as those of a root array are, with the range, sign and
+/// float width checks of a scalar field. A clean `str` element borrows the input; an escaped one is
+/// materialized exactly once in the parser arena, and is refused without an arena. The buffer is
+/// freed by the Drop of the struct, while the elements own nothing. An empty array allocates
+/// nothing (`{null, 0}`). Returns `None` on any malformed element.
 /// # Safety
-/// `p` must be positioned at (optional whitespace then) the array's `[`; `elem_width ∈ {1,2,4,8,16}`
-/// (16 = a `str` view element). Clean entries borrow `p`'s input and escaped entries borrow its
-/// arena, so the result must not outlive those sources.
+/// `p` must be positioned at (optional whitespace then) the array's `[`. Clean entries borrow `p`'s
+/// input and escaped entries borrow its arena, so the result must not outlive those sources.
 unsafe fn decode_scalar_array_value(p: &mut JsonParser, elem_kind: i32, elem_width: usize, elem_signed: bool) -> Option<AlignStr> {
     if elem_kind == 3 && elem_width == size_of::<AlignStr>() {
         let headers = parse_borrowed_string_array(p)?;
-        return Some(publish_scalar_array(&headers, i64::try_from(headers.len()).ok()?));
+        let headers = headers.as_slice();
+        return Some(publish_scalar_array(headers, i64::try_from(headers.len()).ok()?));
     }
-    let (bytes, count) = unsafe { parse_scalar_array(p, elem_kind, elem_width, elem_signed) }?;
-    Some(publish_scalar_array(&bytes, count))
+    // The tag a root array of the same elements has.
+    let tag = (elem_kind << 8) | i32::try_from(elem_width).ok()? | (i32::from(elem_signed) << 16);
+    if !json_scalar_tag_valid(tag) || tag == 0x810 {
+        return None;
+    }
+    decode_scalar_elements(p, tag, false)
 }
 
-/// Validate and stage scalar elements. The enclosing field or root chooses when to publish.
-unsafe fn parse_scalar_array(p: &mut JsonParser, elem_kind: i32, elem_width: usize, elem_signed: bool) -> Option<(Vec<u8>, i64)> {
-    // Synthetic per-element descriptor so `write_value`'s scalar arms see the right width/sign. A
-    // scalar element has no name / sub-table / Option tag.
-    let ed = JsonField {
-        name_ptr: core::ptr::null(),
-        name_len: 0,
-        tag: (elem_kind << 8) | (elem_width as i32) | ((elem_signed as i32) << 16),
-        offset: 0,
-        sub: core::ptr::null(),
-        opt_tag: -1,
-    };
-    let mut buf: Vec<u8> = Vec::new();
-    let mut count: i64 = 0;
+/// Read the array at the cursor and publish it. `tag` is an integer, bool or float tag of
+/// [`json_scalar_tag_valid`]: it fixes the range of an element and its width. With `whole`, only
+/// whitespace may follow the array, and nothing is published otherwise.
+fn decode_scalar_elements(p: &mut JsonParser<'_>, tag: i32, whole: bool) -> Option<AlignStr> {
+    const STAGE: usize = JSON_SCALAR_STAGE_BYTES;
+    debug_assert!(json_scalar_tag_valid(tag) && tag != 0x810, "{tag:#x}");
+    let signed = (tag & 0x1_0000) != 0;
+    // One loop for each width, so that an element is stored without a call.
+    match tag {
+        0x101 => scalar_array::<1, STAGE>(p, whole, |p| Some([u8::from(p.boolean()?)])),
+        0x204 => scalar_array::<4, { STAGE / 4 }>(p, whole, |p| Some(p.number_f32()?.to_le_bytes())),
+        0x208 => scalar_array::<8, { STAGE / 8 }>(p, whole, |p| Some(p.number()?.to_le_bytes())),
+        1 | 0x10001 => scalar_array::<1, STAGE>(p, whole, |p| p.integer_field(1, signed)?.to_le_bytes().first_chunk().copied()),
+        2 | 0x10002 => scalar_array::<2, { STAGE / 2 }>(p, whole, |p| p.integer_field(2, signed)?.to_le_bytes().first_chunk().copied()),
+        4 | 0x10004 => scalar_array::<4, { STAGE / 4 }>(p, whole, |p| p.integer_field(4, signed)?.to_le_bytes().first_chunk().copied()),
+        _ => scalar_array::<8, { STAGE / 8 }>(p, whole, |p| Some(p.integer_field(8, signed)?.to_le_bytes())),
+    }
+}
+
+/// How many bytes of the elements of an array of scalars stay on the stack until it is complete.
+const JSON_SCALAR_STAGE_BYTES: usize = 64;
+
+/// How many views of an array of borrowed strings stay on the stack until it is complete.
+const JSON_STR_STAGE_VIEWS: usize = 8;
+
+/// Read the array of scalars at the cursor, of which `read` gives one element, and publish it in
+/// one exact allocation. Until it is complete its elements are staged, `N` of them on the stack,
+/// which are [`JSON_SCALAR_STAGE_BYTES`]: a short array has no other allocation than the one it is
+/// published in.
+#[inline]
+fn scalar_array<const W: usize, const N: usize>(
+    p: &mut JsonParser<'_>,
+    whole: bool,
+    mut read: impl FnMut(&mut JsonParser<'_>) -> Option<[u8; W]>,
+) -> Option<AlignStr> {
+    let mut elements = StagedArray::<[u8; W], N>::new([0; W]);
     parse_array_elements(p, |p| {
-        let eoff = buf.len();
-        let end = eoff.checked_add(elem_width).filter(|&n| isize::try_from(n).is_ok())?;
-        buf.resize(end, 0);
-        let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
-        unsafe { write_value(p, elem_kind, elem_width as i64, &ed, eptr)? };
-        count += 1;
+        elements.push(read(p)?);
         Some(())
     })?;
-    Some((buf, count))
+    if whole && !p.at_end() {
+        return None;
+    }
+    let elements = elements.as_slice();
+    Some(publish_scalar_array(elements, i64::try_from(elements.len()).ok()?))
 }
 
-fn parse_array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
+/// Read an array. The elements are read from a copy of the parser: each begins where the one
+/// before it ends, and that place is then in a register.
+fn parse_array_elements(parser: &mut JsonParser<'_>, element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
+    let mut p = JsonParser { ..*parser };
+    let read = array_elements(&mut p, element);
+    parser.pos = p.pos;
+    read
+}
+
+#[inline(always)]
+fn array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut JsonParser<'_>) -> Option<()>) -> Option<()> {
     p.ws();
     p.expect(b'[')?;
     p.ws();
@@ -4916,11 +5946,16 @@ fn parse_array_elements(p: &mut JsonParser<'_>, mut element: impl FnMut(&mut Jso
     }
 }
 
-fn parse_borrowed_string_array(p: &mut JsonParser<'_>) -> Option<Vec<AlignStr>> {
-    let mut headers = Vec::new();
+/// The views of an array of strings until the array is complete.
+type StrStage = StagedArray<AlignStr, JSON_STR_STAGE_VIEWS>;
+
+fn parse_borrowed_string_array(p: &mut JsonParser<'_>) -> Option<StrStage> {
+    let mut headers = StrStage::new(AlignStr { ptr: core::ptr::null(), len: 0 });
+    let mut count = 0;
     parse_array_elements(p, |p| {
-        if headers.len() == isize::MAX.unsigned_abs() / size_of::<AlignStr>() { return None; }
+        if count == isize::MAX.unsigned_abs() / size_of::<AlignStr>() { return None; }
         headers.push(p.string_value()?);
+        count += 1;
         Some(())
     })?;
     Some(headers)
@@ -4951,6 +5986,11 @@ fn decode_owned_string_array_value(p: &mut JsonParser<'_>) -> Option<AlignStr> {
     parse_owned_string_array(p)?.into_array().ok()
 }
 
+/// Decode the array of objects at `p` (an `array<Struct>` field) into owned rows, returning their
+/// `{ptr, len}`. Each element is read by [`json_decode_row`] per the element schema `sub`, so nested
+/// records and options recurse. Clean `str` fields borrow the input and escaped ones the parser
+/// arena. The rows are freed by the Drop of the struct. An empty array allocates nothing
+/// (`{null, 0}`). Returns `None` on any malformed element, after releasing the rows read so far.
 /// # Safety
 /// `sub` must be a valid [`JsonSubTable`] (element schema; `store_size` = element stride); `p` must
 /// be positioned at (optional whitespace then) the array's `[`.
@@ -4959,65 +5999,18 @@ unsafe fn decode_struct_array_value(p: &mut JsonParser, sub: *const JsonSubTable
         return None;
     }
     let sub = unsafe { &*sub };
-    let esz = sub.store_size.max(0) as usize;
     let descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
     let phf = unsafe { phf_slice(sub.phf, sub.phf_len) };
     let phf_seed = sub.phf_seed as u64;
     p.ws();
-    p.expect(b'[')?;
-    p.ws();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut count: i64 = 0;
-    if p.peek() == Some(b']') {
-        p.pos += 1;
-    } else {
-        // Deep-free the `count` elements already materialized in `buf` before bailing on a mid-array
-        // error — an `array<Move-struct>` element (J3b) owns per-element buffers that dropping the `buf`
-        // Vec would leak (the current failing element `eptr` is cleaned by `parse_object`'s own error
-        // path, so it is excluded — 0..count). A no-op for a non-owned element (`sub_owns_buffers`).
-        let cleanup_partial = |buf: &mut [u8], count: i64| {
-            if unsafe { sub_owns_buffers(descs) } {
-                for k in 0..count.max(0) as usize {
-                    unsafe { drop_decoded_owned(buf.as_mut_ptr().add(k * esz), descs, None) };
-                }
-            }
-        };
-        loop {
-            let eoff = buf.len();
-            buf.resize(eoff + esz, 0); // zero the element so missing/None fields read as 0
-            // `buf` is a distinct heap Vec; the element pointer is valid for `esz` bytes and does not
-            // alias the input `src` the `str` views point into.
-            let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
-            if unsafe { parse_object(p, descs, eptr, esz as i64, phf, phf_seed) }.is_none() {
-                cleanup_partial(&mut buf, count);
-                return None;
-            }
-            count += 1;
-            p.ws();
-            match p.peek() {
-                Some(b',') => {
-                    p.pos += 1;
-                    p.ws();
-                    continue;
-                }
-                Some(b']') => {
-                    p.pos += 1;
-                    break;
-                }
-                _ => {
-                    cleanup_partial(&mut buf, count);
-                    return None;
-                }
-            }
-        }
-    }
-    // Materialize into a fresh owned heap buffer (freed by the parent struct's Drop). Empty → null.
-    let total = buf.len() as i64;
-    let dst = align_rt_alloc(total);
-    if total > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len()) };
-    }
-    Some(AlignStr { ptr: dst, len: count })
+    // How much of the text belongs to this array is not known, so the storage only doubles.
+    let mut stage = RowStage::new(sub.store_size, 2, descs);
+    json_decode_rows(p, descs.len(), MAX_SKIPPED_DEPTH, |p, _, scratch| {
+        let dst = AosDst { eptr: stage.next_row(p), esz: sub.store_size };
+        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed };
+        unsafe { json_decode_row(p, &ctx, scratch) }
+    })?;
+    Some(stage.publish())
 }
 
 /// Whether a decoded struct described by `descs` transitively owns any heap buffer that
@@ -5050,20 +6043,16 @@ unsafe fn sub_owns_buffers(descs: &[JsonField]) -> bool {
 /// field's owned payload (kind 6), and, recursively, those inside non-optional nested-struct fields
 /// (kind 4). The runtime dual of codegen's `drop_struct_fields`, used ONLY on the decode error path to
 /// release buffers already written into a partial struct before returning the decode `Err` (otherwise a
-/// sibling field failing after an `array` field decoded would leak that buffer). `only_seen` gates
-/// the top level to the fields actually written; a nested struct reached through a *seen* kind-4
-/// field is fully decoded (the strict contract), so its owned fields are freed unconditionally.
+/// sibling field failing after an `array` field decoded would leak that buffer). The struct was zeroed
+/// before it was decoded, so a field which was never written owns nothing.
 /// An optional field is cleaned only when its tag is `Some`; its payload and tag are then zeroed so a
 /// later outer cleanup is idempotent. `align_rt_free(null)` is a no-op (an empty array / unwritten
 /// field).
 ///
 /// # Safety
 /// `base`/`descs` must describe the struct actually being decoded; each kind-4/5/6 `sub` must be valid.
-unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField], only_seen: Option<&SeenSet>) {
-    for (i, d) in descs.iter().enumerate() {
-        if only_seen.is_some_and(|s| !s.is_set(i)) {
-            continue; // a field never written into the partial struct — nothing to free
-        }
+unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField]) {
+    for d in descs {
         let opt_tag = if d.opt_tag >= 0 {
             let Ok(tag) = usize::try_from(d.opt_tag) else {
                 continue;
@@ -5105,18 +6094,17 @@ unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField], only_seen: Opti
                         let count = i64::from_le_bytes(lb).max(0) as usize;
                         let esz = sub.store_size.max(0) as usize;
                         for k in 0..count {
-                            unsafe { drop_decoded_owned(ptr.add(k * esz), sub_descs, None) };
+                            unsafe { drop_decoded_owned(ptr.add(k * esz), sub_descs) };
                         }
                     }
                 }
                 unsafe { align_rt_free(ptr) };
                 unsafe { core::ptr::write_bytes(base.add(off), 0, 16) };
             }
-            // A seen nested struct is complete → free all its owned fields (no seen gate).
             4 if !d.sub.is_null() => {
                 let sub = unsafe { &*d.sub };
                 let sub_descs = unsafe { safe_slice(sub.descs, sub.n_fields) };
-                unsafe { drop_decoded_owned(base.add(off), sub_descs, None) };
+                unsafe { drop_decoded_owned(base.add(off), sub_descs) };
             }
             // A shape-directed union field (JSON completeness J3): `sub` points at a [`JsonUnion`]. A
             // **Move** union (an owned `array<Struct>` variant, J2) decoded into this struct must be
@@ -5185,9 +6173,9 @@ unsafe fn drop_decoded_owned(base: *mut u8, descs: &[JsonField], only_seen: Opti
 }
 
 /// Deep-clean every zero-initialized or partially initialized row in a staged top-level AoS buffer.
-/// The staging `Vec` owns only the row bytes; any nested heap buffers belong to decoded fields and
-/// must be released before the Vec is dropped. Rows that never reached a successful object parse are
-/// safe because their slots were zeroed before parsing began, and `drop_decoded_owned` is idempotent.
+/// The nested heap buffers belong to decoded fields and must be released before the row bytes. Rows
+/// that never reached a successful object parse are safe because their slots were zeroed before
+/// parsing began, and `drop_decoded_owned` is idempotent.
 ///
 /// # Safety
 /// Every complete `esz`-byte row in `buf` is described by `descs`; the buffer is writable.
@@ -5196,7 +6184,7 @@ unsafe fn drop_decoded_staged_rows(buf: &mut [u8], esz: usize, descs: &[JsonFiel
         return;
     }
     for row in buf.chunks_exact_mut(esz) {
-        unsafe { drop_decoded_owned(row.as_mut_ptr(), descs, None) };
+        unsafe { drop_decoded_owned(row.as_mut_ptr(), descs) };
     }
 }
 
@@ -5228,17 +6216,96 @@ fn field_width(d: &JsonField, kind: i32) -> Option<i64> {
     }
 }
 
-/// Write one field's parsed value from `p` into `dst` (which addresses `width` writable bytes) per
-/// its `kind`/`width`/sign — the per-kind dispatch shared by [`parse_object`] (slow path) and, via a
-/// fresh sub-parser, the `Option`-field arm of the Mison path. `dst` is the payload slot (the field
-/// itself for a required field, or the `Option`'s payload slot for an optional one). Returns `None`
-/// on a type mismatch / malformed value / null nested sub-table.
+/// Write one field's value, which starts at `pos` in `src`, into `dst` (which addresses `width`
+/// writable bytes) per its `kind`/`width`/sign, and give the place after it — the per-kind dispatch
+/// of [`json_decode_row`], [`decode_union_value`] and [`align_rt_json_decode_scalar`]. `dst` is the
+/// payload slot (the field itself for a required field, or the `Option`'s payload slot for an
+/// optional one). Returns `None` on a type mismatch / malformed value / null nested sub-table.
+/// The place is given and returned by value, so that it stays in a register from field to field.
 ///
 /// # Safety
 /// `dst` must be valid for `width` writable bytes; kind 4 requires a valid `d.sub`.
 #[inline]
-unsafe fn write_value(p: &mut JsonParser, kind: i32, width: i64, d: &JsonField, dst: *mut u8) -> Option<()> {
+unsafe fn write_value(
+    src: &[u8],
+    pos: usize,
+    arena: *mut Arena,
+    kind: i32,
+    width: i64,
+    d: &JsonField,
+    dst: *mut u8,
+) -> Option<core::num::NonZeroUsize> {
     let w = width as usize;
+    let mut p = JsonParser { src, pos, arena };
+    match kind {
+        4..=9 => {
+            // Another parser: this one is only read by functions which are part of this one.
+            let mut p = JsonParser { src, pos, arena };
+            unsafe { write_nested_value(&mut p, kind, w, d, dst)? };
+            return core::num::NonZeroUsize::new(p.pos);
+        }
+        1 => {
+            if w != 1 {
+                return None;
+            }
+            let v = p.boolean()?;
+            unsafe { *dst = v as u8 };
+        }
+        2 => {
+            if w != 4 && w != 8 {
+                return None;
+            }
+            // `bytes` is a local (stack) array from `to_le_bytes()`, `dst` a distinct heap/arena
+            // slot — they never alias, so a straight-line bulk copy is sound.
+            if w == 4 {
+                let bytes = p.number_f32()?.to_le_bytes();
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            } else {
+                let bytes = p.number()?.to_le_bytes();
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            }
+        }
+        3 => {
+            // Clean str values borrow the input; escaped selected values are arena materialized.
+            if w != 16 {
+                return None;
+            }
+            let s = p.string_value()?;
+            let ptr_bytes = (s.ptr as usize as u64).to_le_bytes();
+            let len_bytes = s.len.to_le_bytes();
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr_bytes.as_ptr(), dst, 8);
+                std::ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(8), 8);
+            }
+        }
+        _ => {
+            if w != 1 && w != 2 && w != 4 && w != 8 {
+                return None;
+            }
+            // An integer which the width and the sign of the field cannot hold is refused, never
+            // truncated.
+            let bytes = p.integer_field(w, (d.tag & 0x1_0000) != 0)?.to_le_bytes();
+            // Each width is a store of its own, not a call which copies as many bytes as `w` says.
+            unsafe {
+                match w {
+                    1 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 1),
+                    2 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 2),
+                    4 => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 4),
+                    _ => core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, 8),
+                }
+            }
+        }
+    }
+    core::num::NonZeroUsize::new(p.pos)
+}
+
+/// [`write_value`] for a value which has a parser of its own: a record, a union, an array and an
+/// owned string.
+///
+/// # Safety
+/// As for [`write_value`].
+#[inline(never)]
+unsafe fn write_nested_value(p: &mut JsonParser, kind: i32, w: usize, d: &JsonField, dst: *mut u8) -> Option<()> {
     match kind {
         // Nested struct: recurse into the sub-object at `dst`.
         4 => unsafe { decode_nested(p, d.sub, dst) },
@@ -5315,64 +6382,15 @@ unsafe fn write_value(p: &mut JsonParser, kind: i32, width: i64, d: &JsonField, 
             }
             Some(())
         }
-        1 => {
-            if w != 1 {
-                return None;
-            }
-            let v = p.boolean()?;
-            unsafe { *dst = v as u8 };
-            Some(())
-        }
-        2 => {
-            if w != 4 && w != 8 {
-                return None;
-            }
-            // `bytes` is a local (stack) array from `to_le_bytes()`, `dst` a distinct heap/arena
-            // slot — they never alias, so a straight-line bulk copy is sound.
-            if w == 4 {
-                let bytes = p.number_f32()?.to_le_bytes();
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-            } else {
-                let bytes = p.number()?.to_le_bytes();
-                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-            }
-            Some(())
-        }
-        3 => {
-            // Clean str values borrow the input; escaped selected values are arena materialized.
-            if w != 16 {
-                return None;
-            }
-            let s = p.string_value()?;
-            let ptr_bytes = (s.ptr as usize as u64).to_le_bytes();
-            let len_bytes = s.len.to_le_bytes();
-            unsafe {
-                std::ptr::copy_nonoverlapping(ptr_bytes.as_ptr(), dst, 8);
-                std::ptr::copy_nonoverlapping(len_bytes.as_ptr(), dst.add(8), 8);
-            }
-            Some(())
-        }
-        _ => {
-            if w != 1 && w != 2 && w != 4 && w != 8 {
-                return None;
-            }
-            // Parse + range-check per the field's (width, sign); a `u64` field takes the full-range
-            // unsigned path. Rejects out-of-range instead of silently truncating/sign-wrapping.
-            let v = p.integer_field(w, (d.tag & 0x1_0000) != 0)?;
-            let bytes = v.to_le_bytes();
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, w) };
-            Some(())
-        }
+        _ => None,
     }
 }
 
 /// Parse one JSON object from `p` into the (caller-zeroed) struct at `out` (`out_size` bytes) per
 /// the field `descs`, leaving `p` positioned just past the closing `}`. Returns `None` on a parse
-/// error, a missing or duplicate declared field, or an out-of-range descriptor. Shared by the
-/// single-struct decode and the `array<Struct>` AoS decode (MMv2 slice 8d). Recurses for a
-/// nested-struct field (kind 4) via [`decode_nested`]; an `Option` field (`opt_tag >= 0`) is
-/// optional — a missing key or JSON `null` leaves the zeroed `None` slot, a present value writes the
-/// payload and sets the `Some` tag.
+/// error, a missing or duplicate declared field, or an out-of-range descriptor, after releasing
+/// what was written: the decode `Err` path does not drop the out struct, and an enclosing optional
+/// field is not marked as present yet.
 ///
 /// # Safety
 /// `out` must point to `out_size` writable, already-zeroed bytes; each descriptor's `name_ptr`
@@ -5386,86 +6404,13 @@ unsafe fn parse_object(
     phf: Option<&[i32]>,
     phf_seed: u64,
 ) -> Option<()> {
-    // `parse_object` runs once per array element (slice 8d), so avoid a per-object heap allocation:
-    // a struct of <= 64 fields tracks "seen" in a `u64` bitmask, falling back to a `Vec` only for
-    // a wider struct (which essentially never occurs).
-    let mut seen = SeenSet::new(descs.len());
-    let ok = (|| -> Option<()> {
     p.ws();
-    p.expect(b'{')?;
-    p.ws();
-    if p.peek() == Some(b'}') {
-        p.pos += 1;
-    } else {
-        loop {
-            p.ws();
-            let key = p.string_body()?;
-            p.ws();
-            p.expect(b':')?;
-            p.ws();
-            // Find the matching field descriptor (unknown keys are skipped). O(1) via the
-            // compile-time perfect-hash table when present, else a linear scan.
-            let idx = unsafe { find_field_token(descs, key, phf, phf_seed) };
-            match idx {
-                Some(i) => {
-                    if !seen.mark(i) {
-                        return None; // duplicate field
-                    }
-                    let d = &descs[i];
-                    // tag = (signed << 16) | (kind << 8) | byte-width. kind: 0 = int, 1 = bool,
-                    // 2 = float, 3 = str, 4 = nested struct; bit 16 = int sign flag.
-                    let kind = (d.tag >> 8) & 0xff;
-                    let width = field_width(d, kind)?;
-                    // Defense in depth: never write outside the out struct, even if a
-                    // descriptor offset/width were wrong (checked_add avoids i64 overflow).
-                    if d.offset < 0 || d.offset.checked_add(width).is_none_or(|end| end > out_size) {
-                        return None;
-                    }
-                    let off = d.offset as usize;
-                    // `p` is already at the value (past `:` + ws). An optional field maps JSON `null`
-                    // to `None` (the zeroed slot's tag is already 0), otherwise writes the payload and
-                    // sets the `Some` tag byte at `opt_tag`. A required field writes the value directly.
-                    if d.opt_tag >= 0 {
-                        if p.skip_null().is_none() {
-                            unsafe { write_value(p, kind, width, d, out.add(off))? };
-                            if d.opt_tag >= out_size {
-                                return None;
-                            }
-                            unsafe { *out.add(d.opt_tag as usize) = 1 };
-                        }
-                    } else {
-                        unsafe { write_value(p, kind, width, d, out.add(off))? };
-                    }
-                }
-                None => p.skip_value()?,
-            }
-            p.ws();
-            match p.peek() {
-                Some(b',') => {
-                    p.pos += 1;
-                    continue;
-                }
-                Some(b'}') => {
-                    p.pos += 1;
-                    break;
-                }
-                _ => return None,
-            }
-        }
-    }
-    // All declared fields must be present.
-    if seen.all_required_seen(descs) {
-        Some(())
-    } else {
-        None
-    }
-    })();
-    // On failure, free any owned buffers (`array<Struct>` fields, and those inside seen nested
-    // structs) already written into the partial struct — the decode `Err` path does not drop the out
-    // struct, so this prevents a leak when a sibling field fails after an array field decoded
-    // (memory-safety; the runtime dual of codegen's `drop_struct_fields`). Only *seen* fields wrote.
+    let dst = AosDst { eptr: out, esz: out_size };
+    let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed };
+    let mut scratch = RowScratch::<0>::new(descs.len(), MAX_SKIPPED_DEPTH);
+    let ok = unsafe { json_decode_row(p, &ctx, &mut scratch) };
     if ok.is_none() {
-        unsafe { drop_decoded_owned(out, descs, Some(&seen)) };
+        unsafe { drop_decoded_owned(out, descs) };
     }
     ok
 }
@@ -5480,19 +6425,9 @@ unsafe fn field_name<'a>(d: &JsonField) -> &'a [u8] {
     }
 }
 
-/// Skip JSON whitespace from `i` (a value may not start immediately after `:` in pretty JSON).
-#[inline]
-fn skip_ws_at(src: &[u8], mut i: usize) -> usize {
-    while i < src.len() && matches!(src[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    i
-}
-
 /// Where a decoded field value is written. Abstracts the AoS (`eptr + d.offset`) and the SoA
-/// direct-fill (`base + col_off + row*width`) destinations so the index-driven decode
-/// ([`write_field_indexed`], [`json_speculate`], [`json_fallback`]) is single-sourced. Generic, so
-/// each impl monomorphizes — the AoS hot path keeps the exact code it had before.
+/// direct-fill (`base + col_off + row*width`) destinations so [`json_decode_row`] is single-sourced.
+/// Generic, so each impl monomorphizes.
 trait FieldDst {
     /// Resolve the writable destination for field index `fi` (descriptor `d`, byte `width`), or
     /// `None` if the field does not fit the layout. The returned pointer addresses `width` bytes.
@@ -5533,7 +6468,7 @@ impl FieldDst for AosDst {
 }
 
 /// SoA direct fill: field `fi`'s column starts at `base + cols[fi].0` (the `align_up` column offset
-/// for the known row count) with element stride `cols[fi].1`; row `row` lands at `+ row*stride`.
+/// for the capacity of the stage) with element stride `cols[fi].1`; row `row` lands at `+ row*stride`.
 struct SoaDst<'a> {
     base: *mut u8,
     row: usize,
@@ -5559,165 +6494,252 @@ impl FieldDst for SoaDst<'_> {
     }
 }
 
-/// The decode-time constants shared by [`json_speculate`]/[`json_fallback`]: the field descriptors,
-/// the write destination, and the (optional) perfect-hash table used by `find_field`. Grouping these
-/// keeps both functions under the argument-count lint without losing any parameter.
+/// The constants of one [`json_decode_row`]: the field descriptors, the write destination, and the
+/// (optional) perfect-hash table used by `find_field`.
 struct DecodeCtx<'a, D: FieldDst> {
     descs: &'a [JsonField],
     dst: &'a D,
     phf: Option<&'a [i32]>,
     phf_seed: u64,
-    arena: *mut Arena,
 }
 
-/// Decode the value after the record-level colon at byte offset `colon`.
-/// The descriptor index `fi` selects the SoA column. Field writes match
-/// [`parse_object`] for both destinations.
-///
-/// # Safety
-/// `dst` must resolve to `width` writable bytes for the field.
-#[inline]
-unsafe fn write_field_indexed<D: FieldDst>(
-    src: &[u8],
-    colon: usize,
-    fi: usize,
-    d: &JsonField,
-    dst: &D,
-    arena: Option<*mut Arena>,
-) -> Option<()> {
-    let kind = (d.tag >> 8) & 0xff;
-    let width = field_width(d, kind)?;
-    let p = unsafe { dst.field_ptr(fi, d, width)? };
-    // `None` is the speculation mode: it must not publish an arena allocation before fallback has
-    // confirmed the complete record. `Some(null)` remains a real decode with no caller arena and
-    // therefore rejects selected escaped strings in `write_value`.
-    let write_arena = arena.unwrap_or(core::ptr::null_mut());
-    let mut vp = JsonParser { src, pos: skip_ws_at(src, colon + 1), arena: write_arena };
-    // Optional field (`opt_tag >= 0`): JSON `null` → `None` (the element buffer is zeroed, so the tag
-    // is already 0); any other value writes the payload at `p` (the `Option`'s payload slot) and sets
-    // the `Some` tag byte. A required field writes the value directly. The per-kind write (incl. the
-    // kind-4 nested recursion) is the single-sourced [`write_value`], shared with the slow path.
-    if d.opt_tag < 0 || vp.skip_null().is_none() {
-        unsafe { write_value(&mut vp, kind, width, d, p)? };
-        if d.opt_tag >= 0 {
-            let tag = unsafe { dst.byte_ptr(d.opt_tag, 1)? };
-            unsafe { *tag = 1 };
+/// How deep an unknown value may be nested, except directly in a row of a complete array text.
+const MAX_SKIPPED_DEPTH: usize = 128;
+
+/// The text before a value of a row, from the end of the value before it to its own start: `{` or
+/// `,`, the key and `:`, with whatever whitespace. Where the next row has the same bytes, they mean
+/// the same key.
+#[derive(Clone, Copy)]
+struct LearnedKey<'a> {
+    text: &'a [u8],
+    /// The declared field of the key, or `None` for a value to skip.
+    field: Option<usize>,
+}
+
+/// Whether `text` begins with `name`: a key, the whole text between two values of a row, or an
+/// element name of XML. One of 4 to 32 bytes, as nearly every one is, is compared in two loads
+/// which may overlap. Out of line it is still cheaper than the library comparison of a length which
+/// is not known, and it keeps the row decoder small.
+#[inline(never)]
+fn starts_with_name(text: &[u8], name: &[u8]) -> bool {
+    /// The first and the last `N` bytes of both, which cover a length of `N` to `2 * N`.
+    #[inline(always)]
+    fn ends<const N: usize>(text: &[u8], name: &[u8]) -> bool {
+        text.first_chunk::<N>() == name.first_chunk::<N>() && text.last_chunk::<N>() == name.last_chunk::<N>()
+    }
+    let Some(text) = text.get(..name.len()) else { return false };
+    match name.len() {
+        0 => true,
+        // The first, the middle and the last byte are all there are.
+        len @ 1..=3 => text[0] == name[0] && text[len / 2] == name[len / 2] && text[len - 1] == name[len - 1],
+        4..=7 => ends::<4>(text, name),
+        8..=16 => ends::<8>(text, name),
+        17..=32 => ends::<16>(text, name),
+        _ => text == name,
+    }
+}
+
+/// How many keys of a row are kept without storage of their own.
+const FEW_KEYS: usize = 16;
+
+/// The keys of an earlier row, by position: `FEW` of them here, more on the heap. An object which
+/// is no row of an array has no use for them, and `FEW` is zero.
+struct RowKeys<'a, const FEW: usize> {
+    few: [core::mem::MaybeUninit<LearnedKey<'a>>; FEW],
+    /// How many of `few` are written, from the first on. The keys are all in `many` instead where
+    /// that has any.
+    len: usize,
+    many: Vec<LearnedKey<'a>>,
+}
+
+impl<'a, const FEW: usize> RowKeys<'a, FEW> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[LearnedKey<'a>] {
+        if !self.many.is_empty() {
+            return &self.many;
+        }
+        // SAFETY: `set` writes a key before it counts it.
+        self.few.get(..self.len).map_or(&[], |keys| unsafe { keys.assume_init_ref() })
+    }
+
+    /// Set the key at position `at`, which is behind those which are kept or one of them. Those
+    /// after it are not there until this row has them.
+    #[inline(never)]
+    fn set(&mut self, at: usize, key: LearnedKey<'a>) {
+        if self.many.is_empty() {
+            let at = at.min(self.len);
+            if let Some(slot) = self.few.get_mut(at) {
+                slot.write(key);
+                self.len = at + 1;
+                return;
+            }
+            let mut many = Vec::with_capacity(2 * FEW);
+            many.extend_from_slice(self.as_slice());
+            self.many = many;
+        }
+        self.many.truncate(at);
+        self.many.push(key);
+    }
+}
+
+/// What the rows of one array share.
+struct RowScratch<'a, const FEW: usize> {
+    keys: RowKeys<'a, FEW>,
+    /// The open containers of an unknown value, empty between values.
+    parents: Vec<u8>,
+    /// How deep an unknown value may be nested.
+    depth: usize,
+    seen: SeenSet,
+}
+
+impl<const FEW: usize> RowScratch<'_, FEW> {
+    fn new(fields: usize, depth: usize) -> Self {
+        let keys = RowKeys { few: [const { core::mem::MaybeUninit::uninit() }; FEW], len: 0, many: Vec::new() };
+        Self { keys, parents: Vec::new(), depth, seen: SeenSet::new(fields) }
+    }
+}
+
+/// Read the array of objects at the cursor. `decode` reads the object at the cursor into the row of
+/// the given number, which has `fields` fields. Returns the number of rows.
+fn json_decode_rows<'a>(
+    p: &mut JsonParser<'a>,
+    fields: usize,
+    depth: usize,
+    mut decode: impl FnMut(&mut JsonParser<'a>, usize, &mut RowScratch<'a, FEW_KEYS>) -> Option<()>,
+) -> Option<usize> {
+    let mut scratch = RowScratch::new(fields, depth);
+    let mut rows = 0;
+    p.expect(b'[')?;
+    p.ws();
+    if p.peek() != Some(b']') {
+        loop {
+            decode(p, rows, &mut scratch)?;
+            rows += 1;
+            p.ws();
+            if p.peek() != Some(b',') {
+                break;
+            }
+            p.pos += 1;
+            p.ws();
         }
     }
-    // A typed value must consume its entire token, not an integer prefix of a
-    // valid JSON fraction/exponent. The enclosing grammar is already validated.
-    vp.ws();
-    matches!(vp.peek(), Some(b',' | b'}')).then_some(())
+    p.expect(b']')?;
+    Some(rows)
 }
 
-// Ordinal prediction borrows key spellings from the immutable input.
-// Only full semantic lookup in fallback can establish a skipped key.
-enum LearnedKey<'a> {
-    Declared(usize),
-    Skipped(&'a [u8]),
-}
-
-/// Verify each predicted ordinal before writing its value. A projected
-/// position can become a declared key (including a duplicate). Identical
-/// raw spellings are still undeclared. On drift, check the whole key
-/// semantically and let fallback handle declared hits or malformed keys.
-///
-/// A failed prediction can have written earlier fields. The AoS caller
-/// drops partial owners before fallback reuses the row.
+/// Decode the object at the cursor and leave the cursor after it. The rows of an array nearly
+/// always spell their keys alike and in one order, so `scratch` keeps those of an earlier row and
+/// the text of each is compared as a whole. Any other key, and that of an object which is no row,
+/// is read by its parts.
 ///
 /// # Safety
-/// `dst` must resolve to writable bytes for every written field.
-unsafe fn json_speculate<D: FieldDst>(
-    src: &[u8],
-    mut boundary: usize,
-    rec_cols: &[u32],
-    pat_field: &[LearnedKey<'_>],
+/// `dst` must resolve to writable bytes for every field. After a failure the caller releases
+/// what has been written.
+unsafe fn json_decode_row<'a, const FEW: usize, D: FieldDst>(
+    p: &mut JsonParser<'a>,
     ctx: &DecodeCtx<D>,
-) -> bool {
-    if rec_cols.len() != pat_field.len() {
-        return false;
+    scratch: &mut RowScratch<'a, FEW>,
+) -> Option<()> {
+    let RowScratch { keys, parents, depth, seen } = scratch;
+    // The place in the text is a value of its own, which the parser gets back at the end.
+    let src = p.src;
+    let mut pos = p.pos;
+    let mut at = 0;
+    // The declared field after the last one found.
+    let mut next = 0;
+    seen.clear();
+    if FEW > 0 {
+        let known = keys.as_slice();
+        for key in known {
+            if !starts_with_name(src.get(pos..)?, key.text) {
+                break;
+            }
+            pos = json_after_ws(src, pos + key.text.len());
+            pos = unsafe { json_decode_field(p, ctx, key.field, pos, parents, *depth)? };
+            at += 1;
+        }
+        // An earlier row had just these keys: each declared one once and no required one missing.
+        if at > 0 && at == known.len() && let Some(end) = json_after(src, json_after_ws(src, pos), b'}') {
+            p.pos = end;
+            return Some(());
+        }
+        for field in known.iter().take(at).filter_map(|key| key.field) {
+            seen.mark(field);
+            next = field + 1;
+        }
     }
-    for (&offset, predicted) in rec_cols.iter().zip(pat_field) {
-        let Ok(colon) = usize::try_from(offset) else { return false };
-        // A changed key length must not rescan earlier fields. The first
-        // boundary is the record opener, then the previous direct colon.
-        let start = boundary + 1;
-        boundary = colon;
-        let fi = match *predicted {
-            LearnedKey::Declared(fi) => fi,
-            LearnedKey::Skipped(raw) => {
-                if raw_key_matches(src, start, colon, raw) {
-                    continue;
-                }
-                let Some(key) = key_before_colon(src, colon) else { return false };
-                if unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) }.is_some() {
-                    return false;
-                }
-                continue;
+    loop {
+        let start = pos;
+        pos = json_after_ws(src, pos);
+        if at > 0 && src.get(pos) == Some(&b'}') {
+            break;
+        }
+        pos = json_after_ws(src, json_after(src, pos, if at == 0 { b'{' } else { b',' })?);
+        if at == 0 && src.get(pos) == Some(&b'}') {
+            break;
+        }
+        // The keys are expected in the order of the declared fields.
+        let (field, end) = match ctx.descs.get(next).and_then(|d| json_after_key(src, pos, unsafe { field_name(d) })) {
+            Some(end) => (Some(next), end),
+            None => {
+                let (token, end) = json_string_span(src, pos)?;
+                (unsafe { find_field_token(ctx.descs, token.raw, ctx.phf, ctx.phf_seed) }, end)
             }
         };
-        let d = &ctx.descs[fi];
-        if !key_matches_before_colon(src, start, colon, unsafe { field_name(d) }) {
-            return false; // structure drifted from the pattern — fall back
-        }
-        // Do not publish an arena materialization from speculation: a later key/value mismatch
-        // would make fallback decode the same selected escaped string a second time. Returning
-        // false for that row keeps the single materialization in the fallback path.
-        if unsafe { write_field_indexed(src, colon, fi, d, ctx.dst, None) }.is_none() {
-            return false;
-        }
-    }
-    true
-}
-
-/// Mison fallback / learn path: scan the record's colons with `find_field` (enforcing unknown-skip,
-/// duplicate-reject, all-declared-present), writing each declared field, and **(re)learn** the
-/// pattern of declared fields and raw skipped keys for subsequent speculation.
-/// Returns `None` on a duplicate or a missing declared field (the strict decode semantics).
-///
-/// # Safety
-/// `dst` must resolve to writable bytes for every written field.
-unsafe fn json_fallback<'a, D: FieldDst>(
-    src: &'a [u8],
-    rec_cols: &[u32],
-    ctx: &DecodeCtx<D>,
-    seen: &mut SeenSet,
-    pat_field: &mut Vec<LearnedKey<'a>>,
-) -> Option<()> {
-    *seen = SeenSet::new(ctx.descs.len());
-    pat_field.clear();
-    pat_field.reserve(rec_cols.len());
-    for &offset in rec_cols {
-        let colon = usize::try_from(offset).ok()?;
-        let Some(key) = key_before_colon(src, colon) else {
-            return None; // a `:` not preceded by a `"..."` key — malformed object
-        };
-        if let Some(fi) = unsafe { find_field_token(ctx.descs, key, ctx.phf, ctx.phf_seed) } {
-            if !seen.mark(fi) {
+        if let Some(field) = field {
+            if !seen.mark(field) {
                 return None; // duplicate field
             }
-            pat_field.push(LearnedKey::Declared(fi));
-            unsafe { write_field_indexed(src, colon, fi, &ctx.descs[fi], ctx.dst, Some(ctx.arena))? };
-        } else {
-            pat_field.push(LearnedKey::Skipped(key));
+            next = field + 1;
         }
+        pos = json_after_ws(src, json_after(src, json_after_ws(src, end), b':')?);
+        if FEW > 0 {
+            keys.set(at, LearnedKey { text: &src[start..pos], field });
+        }
+        pos = unsafe { json_decode_field(p, ctx, field, pos, parents, *depth)? };
+        at += 1;
     }
-    if seen.all_required_seen(ctx.descs) {
-        Some(())
-    } else {
-        None // a declared field is missing
-    }
+    p.pos = pos + 1;
+    seen.all_required_seen(ctx.descs).then_some(())
 }
 
-// Keep the existing budget on early schema errors. Long values or skipped
-// fields must not inflate the staging hint beyond the validated row count.
-fn json_staging_hint(len: usize, rows: usize, stride: usize) -> usize {
-    rows.min(len / 24).saturating_mul(stride).min(1 << 30)
+/// Decode the value at `pos` into the declared field `field`, or skip it if there is none, and
+/// give the place after it. The cursor of the parser is not used and left anywhere.
+///
+/// # Safety
+/// As for [`json_decode_row`].
+#[inline(always)]
+unsafe fn json_decode_field<D: FieldDst>(
+    p: &mut JsonParser,
+    ctx: &DecodeCtx<D>,
+    field: Option<usize>,
+    pos: usize,
+    parents: &mut Vec<u8>,
+    depth: usize,
+) -> Option<usize> {
+    let Some(field) = field else {
+        p.pos = pos;
+        p.skip_nested(parents, depth)?;
+        return Some(p.pos);
+    };
+    let d = ctx.descs.get(field)?;
+    let kind = (d.tag >> 8) & 0xff;
+    let width = field_width(d, kind)?;
+    let out = unsafe { ctx.dst.field_ptr(field, d, width)? };
+    // An optional field keeps its zeroed `None` for `null`.
+    if d.opt_tag >= 0 && p.src.get(pos..)?.starts_with(b"null") {
+        return Some(pos + 4);
+    }
+    let end = unsafe { write_value(p.src, pos, p.arena, kind, width, d, out)? };
+    if d.opt_tag >= 0 {
+        unsafe { *ctx.dst.byte_ptr(d.opt_tag, 1)? = 1 };
+    }
+    Some(end.get())
 }
 
 /// Parse the JSON array of objects in `input` into a freshly heap-allocated owned `array<Struct>`
 /// (AoS), writing the materialized `{ptr, len}` (len = element count) to `out` (MMv2 slice 8d,
-/// the draft.md §19 headline). Each object is decoded by [`parse_object`] per the `fields`
+/// the draft.md §19 headline). Each object is decoded by [`json_decode_row`] per the `fields`
 /// descriptors; clean str fields are zero-copy {ptr,len} views into input, while escaped selected
 /// fields are materialized in the caller arena. The result is owned (the buffer is freed by the
 /// generated Drop) and region-tied to its borrowed input/arena sources. Returns 0 on success, 1 on a parse error (leaving
@@ -5743,125 +6765,105 @@ pub unsafe extern "C" fn align_rt_json_decode_struct_array(
     if !validate_utf8(src) {
         return 1;
     }
-    // The lean SIMD index omits commas and value tokens. Authenticate complete
-    // syntax and direct-object membership before any decoded owner is staged.
-    let Some(rows) = json_record_array_count(src) else { return 1 };
-    let Ok(expected_rows) = i64::try_from(rows) else {
-        return 1;
-    };
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
-    let phf_seed = phf_seed as u64;
-    let esz = elem_size.max(0) as usize;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut count: i64 = 0;
-
-    // Stage 1: index the whole input once (SIMD); stage 2 is a Mison-style speculative walk.
-    // Borrowed strings point into src, so growing a short reservation is safe.
-    let mut idx: Vec<u32> = Vec::new();
-    json_decode_index(src, &mut idx);
-    buf.reserve_exact(json_staging_hint(src.len(), rows, esz));
-
-    // Bracket depth tracks structure (1 = the array, 2 = a record, 3+ = a nested value). A record's
-    // direct colon offsets use the consumed index prefix as scratch. There
-    // cannot be more direct colons than index entries consumed. Neither
-    // destination needs the old positions after reaching the record end.
-    let mut learned = false;
-    let mut pat_field = Vec::new();
-    let mut record_start = 0;
-    let mut ncols = 0;
-    let mut seen = SeenSet::new(descs.len());
-    let mut eoff = 0usize;
-    let mut depth: i32 = 0;
-    let mut started = false;
-    let mut array_close = 0usize;
-    let ok = (|| -> Option<()> {
-        for k in 0..idx.len() {
-            let pos = idx[k] as usize;
-            match src[pos] {
-                b'[' => {
-                    depth += 1;
-                    if depth == 1 {
-                        started = true;
-                    }
-                }
-                b'{' => {
-                    depth += 1;
-                    if depth == 2 {
-                        eoff = buf.len();
-                        buf.resize(eoff + esz, 0);
-                        record_start = pos;
-                        ncols = 0;
-                    }
-                }
-                b':' if depth == 2 => {
-                    idx[ncols] = idx[k];
-                    ncols += 1;
-                }
-                b'}' => {
-                    if depth == 2 {
-                        let eptr = unsafe { buf.as_mut_ptr().add(eoff) };
-                        let dst = AosDst { eptr, esz: esz as i64 };
-                        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let rec_cols = &idx[..ncols];
-                        let spec = learned
-                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
-                        if !spec {
-                            // Speculation can have written one or more owning fields before a key or
-                            // value disproves the learned layout. Fallback reuses the same row slot;
-                            // release those partial owners before it writes again.
-                            unsafe { drop_decoded_owned(eptr, descs, None) };
-                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            learned = true;
-                        }
-                        count += 1;
-                    }
-                    depth -= 1;
-                }
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        // The top-level array has closed; any further structural token is trailing
-                        // garbage (e.g. a second `[...]`), so reject it directly.
-                        if k != idx.len() - 1 {
-                            return None;
-                        }
-                        array_close = pos;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if !started || depth != 0 || count != expected_rows {
-            return None;
-        }
-        // No non-whitespace may follow the array's closing `]` (catches non-structural junk like `]x`).
-        if src[array_close + 1..].iter().any(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
-            return None;
-        }
-        Some(())
-    })();
-    if ok.is_none() {
-        // The Vec is only staging storage. Any array/union buffers nested in completed or partial
-        // rows must be deep-freed before dropping that Vec on the decode Err path.
-        unsafe { drop_decoded_staged_rows(&mut buf, esz, descs) };
+    let mut stage = RowStage::new(elem_size, 8, descs);
+    let mut p = JsonParser { src, pos: 0, arena };
+    p.ws();
+    let rows = json_decode_rows(&mut p, descs.len(), usize::MAX, |p, _, scratch| {
+        let dst = AosDst { eptr: stage.next_row(p), esz: elem_size };
+        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
+        unsafe { json_decode_row(p, &ctx, scratch) }
+    });
+    if rows.is_none() || !p.at_end() {
         return 1;
     }
-
-    // Materialize into a fresh heap buffer (owned; freed by the generated `Drop`). An empty array
-    // allocates nothing — `align_rt_alloc(0)` returns null and `free(null)` is a no-op.
-    let total = buf.len() as i64;
-    let dst = align_rt_alloc(total);
-    if total > 0 {
-        unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, buf.len()) };
-    }
-    unsafe { *out = AlignStr { ptr: dst, len: count } };
+    unsafe { *out = stage.publish() };
     0
 }
 
+/// The capacity which replaces a full one of `rows` rows of `width` bytes, at `most` that many
+/// times, judged by the text they took. A large one only doubles: the rows after a run of short
+/// ones may be long and few.
+fn json_row_capacity(p: &JsonParser<'_>, rows: usize, width: usize, most: usize) -> usize {
+    const LARGE: usize = 1 << 26;
+    let most = if rows.saturating_mul(width) < LARGE { most } else { 2 };
+    let share = (p.src.len() / p.pos.max(1)).saturating_add(1).min(most);
+    rows.saturating_mul(share).max(1)
+}
+
+/// The rows of an owned array which is still being read, in the storage the array will have.
+/// Dropping it releases that storage and everything the rows own.
+struct RowStage<'d> {
+    data: *mut u8,
+    /// Complete rows and the one being written.
+    rows: usize,
+    capacity: usize,
+    esz: usize,
+    /// How many times the storage may grow at once.
+    most: usize,
+    descs: &'d [JsonField],
+}
+
+impl<'d> RowStage<'d> {
+    fn new(esz: i64, most: usize, descs: &'d [JsonField]) -> Self {
+        let esz = usize::try_from(esz).unwrap_or(0);
+        Self { data: core::ptr::null_mut(), rows: 0, capacity: 0, esz, most, descs }
+    }
+
+    /// Append a zeroed row.
+    #[inline]
+    fn next_row(&mut self, p: &JsonParser<'_>) -> *mut u8 {
+        if self.rows == self.capacity {
+            self.resize(json_row_capacity(p, self.rows, self.esz, self.most));
+        }
+        // SAFETY: the storage has room for `capacity` rows.
+        let row = unsafe { self.data.add(self.rows * self.esz) };
+        unsafe { row.write_bytes(0, self.esz) };
+        self.rows += 1;
+        row
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resize(&mut self, capacity: usize) {
+        let bytes = capacity.checked_mul(self.esz).and_then(|bytes| i64::try_from(bytes).ok());
+        let Some(bytes) = bytes else { align_rt_alloc_size_fail() };
+        self.data = if self.data.is_null() {
+            align_rt_alloc(bytes)
+        } else {
+            unsafe { align_rt_realloc(self.data, bytes) }
+        };
+        self.capacity = capacity;
+    }
+
+    /// Hand the storage over without the unused part. An empty array has none.
+    fn publish(mut self) -> AlignStr {
+        if self.rows != self.capacity {
+            self.resize(self.rows);
+        }
+        let array = AlignStr { ptr: self.data, len: self.rows.cast_signed() as i64 };
+        core::mem::forget(self);
+        array
+    }
+}
+
+impl Drop for RowStage<'_> {
+    fn drop(&mut self) {
+        if !self.data.is_null() {
+            // SAFETY: every row was zeroed before it was written.
+            unsafe {
+                let rows = core::slice::from_raw_parts_mut(self.data, self.rows * self.esz);
+                drop_decoded_staged_rows(rows, self.esz, self.descs);
+                align_rt_free(self.data);
+            }
+        }
+    }
+}
+
 /// Decode ONE JSON object at `*cursor` in `input` into the `out_row` struct slot, advancing `*cursor`
-/// past it — the streaming step of a `json.scan(view)` fused terminal (J5). Reuses the same
-/// [`parse_object`] descriptor decode as the array path (the row IS one element); the row's `str`
+/// past it — the streaming step of a `json.scan(view)` fused terminal (J5). Reuses the
+/// [`parse_object`] descriptor decode of a single record (the row IS one record); the row's `str`
 /// fields are zero-copy views into `input`. Handles **both** a top-level JSON array and NDJSON by
 /// treating a leading `[`, inter-value `,`, and whitespace (incl. newlines) as skippable separators
 /// and `]` / end-of-input as terminators. Returns `0` (a row was decoded), `1` (the stream is
@@ -5891,8 +6893,8 @@ pub unsafe extern "C" fn align_rt_json_scan_next(
     // A well-formed cursor is a non-negative byte offset we wrote on the previous step; clamp
     // defensively (negative / >usize on a 32-bit target → treat as exhausted at end-of-input).
     let start = usize::try_from(unsafe { *cursor }).unwrap_or(usize::MAX).min(src.len());
-    // On the first step (cursor == 0), validate UTF-8 once. String-token grammar is validated by
-    // string_body/skip_string while each row is decoded; scanner rows have no arena, so an escaped
+    // On the first step (cursor == 0), validate UTF-8 once. String-token grammar is validated where
+    // each token is read or skipped while a row is decoded; scanner rows have no arena, so an escaped
     // selected string returns the normal malformed-row status without hidden allocation.
     if start == 0 && !validate_utf8(src) {
         return 2;
@@ -5962,11 +6964,10 @@ fn soa_column_start(off: usize, width: usize, first: bool) -> Option<usize> {
 }
 
 /// `json.decode(input)` straight into a column-major `soa<Struct>` (the direct-fill rail) — no AoS
-/// intermediate, no transpose. The shared grammar pass counts exact direct object members, so
-/// column offsets can be computed before allocation. One SIMD structural-index walk then
-/// decodes each record's values directly into its columns via the shared
-/// [`json_speculate`]/[`json_fallback`] writers with a [`SoaDst`]. The column buffer is bump-allocated
-/// from `arena` (so the result is region-tied and bulk-freed, like the transpose path it replaces).
+/// intermediate, no transpose. The place of a column depends on the number of rows, which is known
+/// at the end of the text, so [`json_decode_row`] fills a private [`SoaStage`] whose columns are then
+/// copied. The final buffer is bump-allocated from `arena` (so the result is region-tied and
+/// bulk-freed, like the transpose path it replaces).
 /// Writes the soa `{ptr, len}` view (len = row count) to `out`. Returns 0 on success, 1 on a parse
 /// error (leaving `out` as the caller-zeroed `{null,0}`). An empty array allocates nothing.
 ///
@@ -5995,80 +6996,68 @@ pub unsafe extern "C" fn align_rt_json_decode_soa(
     if !validate_utf8(src) {
         return 1;
     }
-    let Some(n_rows) = json_record_array_count(src) else { return 1 };
     let descs: &[JsonField] = unsafe { safe_slice(fields, n_fields) };
     let phf = unsafe { phf_slice(phf, phf_len) };
-    let phf_seed = phf_seed as u64;
-
-    let mut idx: Vec<u32> = Vec::new();
-    json_decode_index(src, &mut idx);
-
-    // An empty array allocates nothing — the soa view is `{null, 0}`.
-    if n_rows == 0 {
-        unsafe { *out = AlignStr { ptr: core::ptr::null_mut(), len: 0 } };
-        return 0;
-    }
-
-    // Lay out the columns for `n_rows` rows and bump-allocate the buffer from the arena.
     let widths: Vec<usize> = descs.iter().map(|d| (d.tag & 0xff) as usize).collect();
-    let Some((cols, total, max_align)) = soa_layout(&widths, n_rows) else {
-        return 1; // byte size overflowed usize — reject rather than under-allocate
-    };
-    if i64::try_from(total).is_err() {
-        return 1; // size doesn't fit the i64 arena ABI
+    let width = widths.iter().sum();
+    let mut stage = SoaStage::default();
+    let mut p = JsonParser { src, pos: 0, arena };
+    p.ws();
+    let rows = json_decode_rows(&mut p, descs.len(), usize::MAX, |p, row, scratch| {
+        if row == stage.capacity {
+            stage.grow(&widths, row, json_row_capacity(p, row, width, 8))?;
+        }
+        let dst = SoaDst { base: stage.bytes.as_mut_ptr(), row, cols: &stage.cols };
+        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed: phf_seed as u64 };
+        unsafe { json_decode_row(p, &ctx, scratch) }
+    });
+    let Some(rows) = rows.filter(|_| p.at_end()) else { return 1 };
+    // An empty array allocates nothing — the soa view is `{null, 0}`.
+    let mut base = core::ptr::null_mut();
+    if rows != 0 {
+        // A size which overflows is rejected rather than under-allocated.
+        let Some((cols, total, max_align)) = soa_layout(&widths, rows) else { return 1 };
+        if i64::try_from(total).is_err() {
+            return 1; // size doesn't fit the i64 arena ABI
+        }
+        base = unsafe { (&mut *arena).alloc_uninit(total, max_align.max(1)) };
+        unsafe { stage.copy_columns(&cols, rows, base) };
     }
-    let base = unsafe { (&mut *arena).alloc_uninit(total, max_align.max(1)) };
+    unsafe { *out = AlignStr { ptr: base, len: rows as i64 } };
+    0
+}
 
-    // As in AoS, collect direct colons into the consumed index prefix.
-    let mut learned = false;
-    let mut pat_field = Vec::new();
-    let mut record_start = 0;
-    let mut ncols = 0;
-    let mut seen = SeenSet::new(descs.len());
-    let mut row: usize = 0;
-    let mut depth: i32 = 0;
-    let fill_ok = (|| -> Option<()> {
-        for k in 0..idx.len() {
-            let pos = idx[k] as usize;
-            match src[pos] {
-                b'[' => depth += 1,
-                b'{' => {
-                    depth += 1;
-                    if depth == 2 {
-                        record_start = pos;
-                        ncols = 0;
-                    }
-                }
-                b':' if depth == 2 => {
-                    idx[ncols] = idx[k];
-                    ncols += 1;
-                }
-                b'}' => {
-                    if depth == 2 {
-                        let dst = SoaDst { base, row, cols: &cols };
-                        let ctx = DecodeCtx { descs, dst: &dst, phf, phf_seed, arena };
-                        let rec_cols = &idx[..ncols];
-                        let spec = learned
-                            && unsafe { json_speculate(src, record_start, rec_cols, &pat_field, &ctx) };
-                        if !spec {
-                            unsafe { json_fallback(src, rec_cols, &ctx, &mut seen, &mut pat_field)? };
-                            learned = true;
-                        }
-                        row += 1;
-                    }
-                    depth -= 1;
-                }
-                b']' => depth -= 1,
-                _ => {}
+/// The columns of the rows read so far. Their final places depend on the number of rows.
+#[derive(Default)]
+struct SoaStage {
+    bytes: Vec<u8>,
+    cols: Vec<(usize, usize)>,
+    capacity: usize,
+}
+
+impl SoaStage {
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, widths: &[usize], rows: usize, capacity: usize) -> Option<()> {
+        let (cols, total, _) = soa_layout(widths, capacity)?;
+        let mut bytes = Vec::with_capacity(total);
+        // SAFETY: both layouts hold `rows` rows of the same columns.
+        unsafe { self.copy_columns(&cols, rows, bytes.as_mut_ptr()) };
+        *self = Self { bytes, cols, capacity };
+        Some(())
+    }
+
+    /// Copy the first `rows` rows of every column to the layout `cols` at `base`.
+    ///
+    /// # Safety
+    /// The rows are initialized here, and `base` has room for them in the layout `cols`.
+    unsafe fn copy_columns(&self, cols: &[(usize, usize)], rows: usize, base: *mut u8) {
+        for (&(from, width), &(to, _)) in self.cols.iter().zip(cols) {
+            unsafe {
+                base.add(to).copy_from_nonoverlapping(self.bytes.as_ptr().add(from), rows * width);
             }
         }
-        Some(())
-    })();
-    if fill_ok.is_none() || row != n_rows {
-        return 1;
     }
-    unsafe { *out = AlignStr { ptr: base, len: row as i64 } };
-    0
 }
 
 // Scalar roots and primitive-array roots share exactly this closed native target domain.
@@ -6094,10 +7083,11 @@ pub unsafe extern "C" fn align_rt_json_decode_str_array(
     if !validate_utf8(src) { return 1; }
     let mut parser = JsonParser { src, pos: 0, arena };
     let Some(headers) = parse_borrowed_string_array(&mut parser) else { return 1; };
+    let headers = headers.as_slice();
     parser.ws();
     if parser.pos != src.len() { return 1; }
     let Ok(count) = i64::try_from(headers.len()) else { return 1; };
-    unsafe { out.write(publish_scalar_array(&headers, count)) };
+    unsafe { out.write(publish_scalar_array(headers, count)) };
     0
 }
 
@@ -6135,29 +7125,10 @@ pub unsafe extern "C" fn align_rt_json_decode_array(
         }
         return unsafe { items.publish(out) }.map_or(1, |()| 0);
     }
-    let width = (elem_tag & 0xff) as usize;
-    let signed = (elem_tag & 0x1_0000) != 0;
-    let mut bytes = StagedArray::<u8, 32>::new(0);
-    let mut count = 0;
-    let mut p = JsonParser::new(src);
-    // The validated tag fixes both the range check and the append width.
-    let parsed = parse_array_elements(&mut p, |p| {
-        match elem_tag {
-            0x101 => bytes.push(u8::from(p.boolean()?)),
-            0x204 => bytes.extend_from_slice(&p.number_f32()?.to_le_bytes()),
-            0x208 => bytes.extend_from_slice(&p.number()?.to_le_bytes()),
-            8 => bytes.extend_from_slice(&p.integer_field(8, false)?.to_le_bytes()),
-            0x10008 => bytes.extend_from_slice(&p.integer_field(8, true)?.to_le_bytes()),
-            _ => bytes.extend_from_slice(&p.integer_field(width, signed)?.to_le_bytes()[..width]),
-        }
-        count += 1;
-        Some(())
-    });
-    p.ws();
-    if parsed.is_none() || p.pos != src.len() {
+    let Some(array) = decode_scalar_elements(&mut JsonParser::new(src), elem_tag, true) else {
         return 1;
-    }
-    unsafe { out.write(publish_scalar_array(bytes.as_slice(), count)) };
+    };
+    unsafe { out.write(array) };
     0
 }
 
@@ -6195,7 +7166,7 @@ pub unsafe extern "C" fn align_rt_json_decode_scalar(input: *const u8, input_len
     let width = (elem_tag & 0xff) as i64;
     let ed = JsonField { name_ptr: core::ptr::null(), name_len: 0, tag: elem_tag, offset: 0, sub: core::ptr::null(), opt_tag: -1 };
     let ok = (|| -> Option<()> {
-        unsafe { write_value(&mut p, kind, width, &ed, out)? };
+        p.pos = unsafe { write_value(p.src, p.pos, p.arena, kind, width, &ed, out)? }.get();
         p.ws();
         (p.pos == src.len()).then_some(())
     })();
@@ -7210,257 +8181,6 @@ pub unsafe extern "C" fn align_rt_gather_i64(base: *const u8, n: i64, stride: i6
     }
 }
 
-// ===================== JSON SIMD index (simdjson-style stage 1) =====================
-//
-// Stage 1 of the two-stage JSON decoder: scan the input and emit the byte positions of the
-// structural punctuation that lies OUTSIDE string literals. String interiors are masked (a `:`
-// inside `"a:b"` is not structure) via a carry-less-multiply prefix-XOR of the quote bitmap, and
-// `\"` / `\\` escapes are handled (an escaped quote is not a delimiter). Stage 2 (the decoder) walks
-// this index instead of stepping byte-by-byte.
-//
-// The live indexer is the **lean** `json_decode_index` below — it emits only `{ } [ ] :` (no quotes,
-// no commas), ~⅓ the tokens for object-heavy input, and keys / string values are recovered by a short
-// raw-byte scan-back. The fast paths are AVX2 (x86_64, carry-less-multiply prefix-XOR) and NEON
-// (aarch64, baseline shift-XOR), each runtime-safe with a scalar reference / fallback that is also the
-// oracle the SIMD is differentially tested against. (The earlier quote+comma `json_structural_index`
-// was removed once the lean index superseded it — it never had a live consumer.)
-//
-// `prefix_xor` (AVX2) / `prefix_xor_portable` (NEON) and `find_escaped` are the shared bit-twiddling
-// helpers used by both SIMD index paths.
-
-/// prefix-XOR of a 64-bit mask: bit i = XOR of bits 0..=i. Via carry-less multiply by all-ones — the
-/// classic simdjson trick for turning a quote bitmap into an "inside string" mask.
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "pclmulqdq,sse2")]
-unsafe fn prefix_xor(bitmask: u64) -> u64 {
-    use core::arch::x86_64::*;
-    let m = _mm_set_epi64x(0, bitmask as i64);
-    let ones = _mm_set1_epi8(-1);
-    _mm_cvtsi128_si64(_mm_clmulepi64_si128(m, ones, 0)) as u64
-}
-
-/// The escaped-character mask for a 64-bit `backslash` bitmap (simdjson's odd/even backslash-run
-/// analysis). A character is "escaped" iff it is preceded by an odd-length run of backslashes.
-/// `prev_escaped` carries a pending escape across the 64-byte block boundary (0 or 1).
-/// Pure bitwise — shared by the AVX2 and NEON indexers (no architecture intrinsics).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline]
-fn find_escaped(backslash: u64, prev_escaped: &mut u64) -> u64 {
-    let pe = *prev_escaped;
-    // A backslash already consumed as the *escaped* char of a prior run can't start a new one.
-    let backslash = backslash & !pe;
-    let follows_escape = (backslash << 1) | pe;
-    const EVEN: u64 = 0x5555_5555_5555_5555;
-    let odd_starts = backslash & !EVEN & !follows_escape;
-    let (seq_even, carry) = odd_starts.overflowing_add(backslash);
-    *prev_escaped = carry as u64;
-    let invert = seq_even << 1;
-    (EVEN ^ invert) & follows_escape
-}
-
-/// A **lean** decode index for the two-stage `array<Struct>` decoder: emits only `{ } [ ] :`
-/// (structure + field separators) outside strings — **not** quotes or commas. The decoder navigates
-/// records by the braces and fields by the colons, and recovers keys / `str` values by a short scan
-/// of the raw bytes around the colon (so the quotes need not be in the index). Emitting only colons
-/// (~⅓ the tokens of a quote+comma index) is the win — the index size dominates the decode
-/// (`docs/open-questions.md` "JSON two-stage SIMD decode" autopsy), so the smaller index is faster.
-#[cfg_attr(not(test), allow(dead_code))]
-fn json_decode_index_scalar(src: &[u8], out: &mut Vec<u32>) {
-    out.clear();
-    out.reserve(src.len() / 12);
-    let mut in_string = false;
-    let mut esc = false;
-    for (i, &b) in src.iter().enumerate() {
-        if b == b'"' && !esc {
-            in_string = !in_string;
-        } else if !in_string && matches!(b, b'{' | b'}' | b'[' | b']' | b':') {
-            out.push(i as u32);
-        }
-        esc = b == b'\\' && !esc;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,pclmulqdq")]
-unsafe fn json_decode_index_avx2(src: &[u8], out: &mut Vec<u32>) {
-    use core::arch::x86_64::*;
-    out.clear();
-    out.reserve(src.len() / 12);
-    let n = src.len();
-    let eqm = |v: __m256i, c: u8| -> u32 { _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(c as i8))) as u32 };
-    // Structure + field separators only — no `,`, and quotes are masking-only (never emitted).
-    let op_bits = |v: __m256i| -> u32 { eqm(v, b'{') | eqm(v, b'}') | eqm(v, b'[') | eqm(v, b']') | eqm(v, b':') };
-
-    let mut string_carry: u64 = 0;
-    let mut escape_carry: u64 = 0;
-    let mut i = 0usize;
-    while i + 64 <= n {
-        let p = unsafe { src.as_ptr().add(i) };
-        let lo = unsafe { _mm256_loadu_si256(p as *const __m256i) };
-        let hi = unsafe { _mm256_loadu_si256(p.add(32) as *const __m256i) };
-        let quote = (eqm(lo, b'"') as u64) | ((eqm(hi, b'"') as u64) << 32);
-        let backslash = (eqm(lo, b'\\') as u64) | ((eqm(hi, b'\\') as u64) << 32);
-        let op = (op_bits(lo) as u64) | ((op_bits(hi) as u64) << 32);
-
-        let escaped = find_escaped(backslash, &mut escape_carry);
-        let real_quote = quote & !escaped;
-        let in_string = unsafe { prefix_xor(real_quote) } ^ string_carry;
-        string_carry = (in_string as i64 >> 63) as u64;
-
-        let mut bits = op & !in_string;
-        while bits != 0 {
-            out.push(i as u32 + bits.trailing_zeros());
-            bits &= bits - 1;
-        }
-        i += 64;
-    }
-    let mut in_string = string_carry & 1 == 1;
-    let mut esc = escape_carry & 1 == 1;
-    while i < n {
-        let b = unsafe { *src.get_unchecked(i) };
-        if b == b'"' && !esc {
-            in_string = !in_string;
-        } else if !in_string && matches!(b, b'{' | b'}' | b'[' | b']' | b':') {
-            out.push(i as u32);
-        }
-        esc = b == b'\\' && !esc;
-        i += 1;
-    }
-}
-
-/// Inclusive prefix-XOR of a 64-bit mask (bit i = parity of bits 0..=i), via the Kogge-Stone
-/// shift-XOR ladder — six dependent `u64` ops, pure baseline (no PMULL). The AVX2 path uses
-/// `pclmulqdq` for the same result; the NEON path uses this because PMULL (`vmull_p64`) is the
-/// optional `aes` crypto feature, not ARMv8-A baseline, and the prefix-XOR is not the hot cost
-/// (the per-byte movemask dominates) — so a branch-free baseline ladder is the cleaner choice.
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn prefix_xor_portable(mut x: u64) -> u64 {
-    x ^= x << 1;
-    x ^= x << 2;
-    x ^= x << 4;
-    x ^= x << 8;
-    x ^= x << 16;
-    x ^= x << 32;
-    x
-}
-
-/// NEON decode index — the aarch64 counterpart to [`json_decode_index_avx2`], emitting the same
-/// lean `{ } [ ] :` positions. NEON is ARMv8-A baseline, so this needs no runtime feature detection.
-/// It processes 64 bytes per block as four 16-byte vectors, builds a 16-bit movemask per vector
-/// (bit-weight AND + across-lane `vaddv`), combines them into the same 64-bit masks the AVX2 path
-/// uses, then shares [`find_escaped`] and uses [`prefix_xor_portable`] in place of `pclmulqdq`.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn json_decode_index_neon(src: &[u8], out: &mut Vec<u32>) {
-    use core::arch::aarch64::*;
-    out.clear();
-    out.reserve(src.len() / 12);
-    let n = src.len();
-
-    // Per-lane bit weights 1,2,4,…,128 (repeated over the two 8-lane halves): AND a 0x00/0xFF compare
-    // mask with these, then `vaddv` each half → one byte whose bit i is set iff lane i matched. A
-    // local `static` guarantees a single `.rodata` instance (a `const` could be re-materialized on
-    // the stack per call; `static` + `as_ptr()` cannot).
-    static WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
-    let bit_weights: uint8x16_t = unsafe { vld1q_u8(WEIGHTS.as_ptr()) };
-    // Closures inherit the fn's `neon` feature, so the pure (memory-free) intrinsics are callable
-    // without `unsafe` (only the pointer loads below are `unsafe`).
-    let movemask16 = |cmp: uint8x16_t| -> u32 {
-        let masked = vandq_u8(cmp, bit_weights);
-        (vaddv_u8(vget_low_u8(masked)) as u32) | ((vaddv_u8(vget_high_u8(masked)) as u32) << 8)
-    };
-    let eqm = |v: uint8x16_t, c: u8| -> u32 { movemask16(vceqq_u8(v, vdupq_n_u8(c))) };
-    // Structure + field separators only — no `,`, and quotes are masking-only (never emitted). OR the
-    // five 0x00/0xFF compare masks lane-wise *before* the movemask → one `vaddv` pair per vector
-    // instead of five (the across-lane add is the cost); identical result, since a lane is set iff it
-    // matched any of the five.
-    let op_bits = |v: uint8x16_t| -> u32 {
-        let m = vorrq_u8(
-            vorrq_u8(vorrq_u8(vceqq_u8(v, vdupq_n_u8(b'{')), vceqq_u8(v, vdupq_n_u8(b'}'))), vorrq_u8(vceqq_u8(v, vdupq_n_u8(b'[')), vceqq_u8(v, vdupq_n_u8(b']')))),
-            vceqq_u8(v, vdupq_n_u8(b':')),
-        );
-        movemask16(m)
-    };
-
-    let mut string_carry: u64 = 0;
-    let mut escape_carry: u64 = 0;
-    let mut i = 0usize;
-    while i + 64 <= n {
-        let p = unsafe { src.as_ptr().add(i) };
-        let v0 = unsafe { vld1q_u8(p) };
-        let v1 = unsafe { vld1q_u8(p.add(16)) };
-        let v2 = unsafe { vld1q_u8(p.add(32)) };
-        let v3 = unsafe { vld1q_u8(p.add(48)) };
-        // Combine four 16-bit movemasks into one 64-bit mask, mirroring the AVX2 lo/hi packing.
-        let quote = (eqm(v0, b'"') as u64) | ((eqm(v1, b'"') as u64) << 16) | ((eqm(v2, b'"') as u64) << 32) | ((eqm(v3, b'"') as u64) << 48);
-        let backslash = (eqm(v0, b'\\') as u64) | ((eqm(v1, b'\\') as u64) << 16) | ((eqm(v2, b'\\') as u64) << 32) | ((eqm(v3, b'\\') as u64) << 48);
-        let op = (op_bits(v0) as u64) | ((op_bits(v1) as u64) << 16) | ((op_bits(v2) as u64) << 32) | ((op_bits(v3) as u64) << 48);
-
-        let escaped = find_escaped(backslash, &mut escape_carry);
-        let real_quote = quote & !escaped;
-        let in_string = prefix_xor_portable(real_quote) ^ string_carry;
-        string_carry = (in_string as i64 >> 63) as u64;
-
-        let mut bits = op & !in_string;
-        if bits != 0 {
-            // Dense NEON blocks can amortize the Vec capacity check across
-            // eight real positions. Never publish padding for a partial batch.
-            let base = i as u32; // full block below the checked 4 GiB limit
-            while bits.count_ones() >= 8 {
-                let batch: [u32; 8] = core::array::from_fn(|_| {
-                    let pos = base + bits.trailing_zeros();
-                    bits &= bits - 1;
-                    pos
-                });
-                out.extend_from_slice(&batch);
-            }
-            while bits != 0 {
-                out.push(base + bits.trailing_zeros());
-                bits &= bits - 1;
-            }
-        }
-        i += 64;
-    }
-    // Scalar tail, continuing the carried state — identical semantics to `json_decode_index_scalar`.
-    let mut in_string = string_carry & 1 == 1;
-    let mut esc = escape_carry & 1 == 1;
-    while i < n {
-        let b = unsafe { *src.get_unchecked(i) };
-        if b == b'"' && !esc {
-            in_string = !in_string;
-        } else if !in_string && matches!(b, b'{' | b'}' | b'[' | b']' | b':') {
-            out.push(i as u32);
-        }
-        esc = b == b'\\' && !esc;
-        i += 1;
-    }
-}
-
-/// Fill `out` with the lean decode-index positions (`{ } [ ] :`). Runtime-dispatched: AVX2 +
-/// `pclmulqdq` on x86_64 when present, the always-baseline NEON path on aarch64, else the scalar
-/// reference.
-fn json_decode_index(src: &[u8], out: &mut Vec<u32>) {
-    if src.len() > u32::MAX as usize {
-        panic_abort("JSON input exceeds the 4 GiB decode-index limit");
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("pclmulqdq") {
-            unsafe { json_decode_index_avx2(src, out) };
-            return;
-        }
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        // NEON is ARMv8-A baseline — unconditionally available on every aarch64 target.
-        unsafe { json_decode_index_neon(src, out) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    json_decode_index_scalar(src, out);
-}
-
 // ── UTF-8 validation (draft §7/§12: a `str`/`string` is always valid UTF-8) ──────────────────────
 // Every I/O surface that hands out a `str` — `fs.read_file`, `fs.read_file_view` (mmap + fallback),
 // and `json.decode` — runs its bytes through here before publishing either a clean input view or
@@ -7769,129 +8489,6 @@ fn validate_utf8(bytes: &[u8]) -> bool {
     validate_utf8_scalar(bytes)
 }
 
-/// Validate every JSON string token in src, including tokens ignored by a projected typed decode.
-fn validate_json_string_grammar(src: &[u8]) -> bool {
-    let mut pos = 0;
-    while let Some(rel) = memchr::memchr(b'"', &src[pos..]) {
-        let start = pos + rel;
-        let Some(end) = json_string::json_string_end(src, start) else { return false };
-        pos = end;
-    }
-    true
-}
-
-/// Validate one complete object array before indexed decoding and count its
-/// direct rows. Lexical skipping converts no numbers and materializes no text.
-fn json_record_array_count(src: &[u8]) -> Option<usize> {
-    let mut p = JsonParser { src, pos: 0, arena: core::ptr::null_mut() };
-    p.ws();
-    p.expect(b'[')?;
-    p.ws();
-    let mut rows = 0usize;
-    if p.peek() != Some(b']') {
-        let mut parents = Vec::new();
-        loop {
-            p.expect(b'{')?;
-            rows = rows.checked_add(1)?;
-            p.ws();
-            if p.peek() == Some(b'}') {
-                p.pos += 1;
-            } else {
-                p.skip_record_members(&mut parents)?;
-            }
-            p.ws();
-            if p.peek() != Some(b',') {
-                break;
-            }
-            p.pos += 1;
-            p.ws();
-        }
-    }
-    p.expect(b']')?;
-    p.ws();
-    (p.pos == src.len()).then_some(rows)
-}
-
-/// The key `"..."` immediately before the colon at byte position `cpos`, scanned from the raw bytes
-/// (the lean index holds no quotes). Skips whitespace, then the closing quote, back to the opening
-/// quote. Returns the validated raw body, including an escaped key, so the caller can compare its
-/// decoded semantic bytes without allocating scratch storage.
-#[inline]
-fn key_before_colon(src: &[u8], cpos: usize) -> Option<&[u8]> {
-    let mut e = cpos;
-    while e > 0 && matches!(src[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
-        e -= 1;
-    }
-    if e == 0 || src[e - 1] != b'"' {
-        return None;
-    }
-    let close = e - 1;
-    let mut s = close;
-    while s > 0 {
-        s -= 1;
-        if src[s] != b'"' {
-            continue;
-        }
-        let mut slashes = 0;
-        let mut q = s;
-        while q > 0 && src[q - 1] == b'\\' {
-            slashes += 1;
-            q -= 1;
-        }
-        if slashes % 2 == 0 {
-            break;
-        }
-    }
-    if s == 0 {
-        return None;
-    }
-    // If the opening quote we stopped at is itself escaped (`\"`), the scan-back found a wrong,
-    // shorter key that could silently match a declared field — reject it (so the record errors).
-    // This O(1) check covers the dangerous case. A backslash inside a key is otherwise handled by
-    // the validated semantic matcher; clean keys retain the original hot-path behavior.
-    if s >= 2 && src[s - 2] == b'\\' {
-        return None;
-    }
-    let raw = &src[s + 1..close];
-    json_unescaped_len(raw)?;
-    Some(raw)
-}
-
-// Compare only a complete quoted spelling. A quote escaped inside a
-// longer key cannot stand in for the opening delimiter.
-#[inline]
-fn raw_key_matches(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
-    // Skip whitespace between the key string and the colon (`"k" :` is legal).
-    let mut e = cpos;
-    while e > 0 && matches!(src[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
-        e -= 1;
-    }
-    let nl = name.len();
-    let Some(open) = e.checked_sub(nl + 2) else { return false };
-    open >= start
-        && src[open] == b'"'
-        && (open == 0 || src[open - 1] != b'\\')
-        && src[e - 1] == b'"'
-        && src[open + 1..e - 1] == *name
-}
-
-/// Speculation-path key verify: is the key right before the colon at `cpos` semantically equal to
-/// `name`? Clean keys use the bounded direct compare; escaped keys are decoded on the comparison path
-/// without materializing them. Any drift returns `false` and lets the caller use the fallback.
-#[inline]
-fn key_matches_before_colon(src: &[u8], start: usize, cpos: usize, name: &[u8]) -> bool {
-    if raw_key_matches(src, start, cpos, name) {
-        return true;
-    }
-    // Only a key that could contain an escape needs the slower semantic matcher. The direct clean-key
-    // match above is the normal Mison path; malformed or structurally mismatched keys fall through
-    // so an escaped key that decodes to `name` still succeeds and every other drift falls back.
-    let Some(raw) = key_before_colon(src, cpos) else {
-        return false;
-    };
-    raw.contains(&b'\\') && json_string_equals(raw, name)
-}
-
 /// Resolve a raw JSON key body to a descriptor. Clean keys use the existing PHF fast path; escaped
 /// keys are compared semantically without changing descriptor layout.
 unsafe fn find_field_token(descs: &[JsonField], raw: &[u8], phf: Option<&[i32]>, phf_seed: u64) -> Option<usize> {
@@ -7899,6 +8496,28 @@ unsafe fn find_field_token(descs: &[JsonField], raw: &[u8], phf: Option<&[i32]>,
         return unsafe { find_field(descs, raw, phf, phf_seed) };
     }
     descs.iter().position(|d| json_string_equals(raw, unsafe { field_name(d) }))
+}
+
+/// The place after the whitespace at `pos`.
+#[inline(always)]
+fn json_after_ws(src: &[u8], mut pos: usize) -> usize {
+    while matches!(src.get(pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        pos += 1;
+    }
+    pos
+}
+
+/// The place after the key at `pos` if it is `name`, spelled without an escape.
+#[inline(always)]
+fn json_after_key(src: &[u8], pos: usize, name: &[u8]) -> Option<usize> {
+    let rest = src.get(json_after(src, pos, b'"')?..)?;
+    (rest.get(name.len()) == Some(&b'"') && starts_with_name(rest, name)).then_some(pos + name.len() + 2)
+}
+
+/// The place after `byte`, which has to be at `pos`.
+#[inline(always)]
+fn json_after(src: &[u8], pos: usize, byte: u8) -> Option<usize> {
+    (src.get(pos) == Some(&byte)).then_some(pos + 1)
 }
 
 /// A minimal JSON scanner over a byte slice (just what `json.decode` needs: objects with
@@ -7918,9 +8537,12 @@ impl<'a> JsonParser<'a> {
         self.src.get(self.pos).copied()
     }
     fn ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
+        self.pos = json_after_ws(self.src, self.pos);
+    }
+    /// Whether only whitespace is left.
+    fn at_end(&mut self) -> bool {
+        self.ws();
+        self.pos == self.src.len()
     }
     fn expect(&mut self, c: u8) -> Option<()> {
         if self.peek() == Some(c) {
@@ -7931,200 +8553,130 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    #[inline(always)]
     fn string_token(&mut self) -> Option<JsonStringBody<'a>> {
         let (body, next) = json_string_span(self.src, self.pos)?;
         self.pos = next;
         Some(body)
     }
 
-    /// Read and validate a JSON string body, returning the raw bytes between its quotes.
-    fn string_body(&mut self) -> Option<&'a [u8]> {
-        Some(self.string_token()?.raw)
+    /// Clean strings borrow the input. Escaped selected strings use the active arena.
+    #[inline(always)]
+    fn string_value(&mut self) -> Option<AlignStr> {
+        match json_short_string(self.src, self.pos)? {
+            Ok(text) => {
+                self.pos += text.len() + 2;
+                Some(str_subview(text))
+            }
+            Err(rest) => {
+                let clean = json_clean_run(rest);
+                let (text, raw) = if *rest.get(clean.len)? == b'"' {
+                    (str_subview(rest.get(..clean.len)?), clean.len)
+                } else {
+                    Self::escaped_string_value(rest, clean, self.arena)?
+                };
+                self.pos += raw + 2;
+                Some(text)
+            }
+        }
     }
 
-    /// Clean strings borrow the input. Escaped selected strings use the active arena.
-    fn string_value(&mut self) -> Option<AlignStr> {
-        let token = self.string_token()?;
-        let Some(len) = token.escaped_len else { return Some(str_subview(token.raw)); };
-        if self.arena.is_null() { return None; }
-        let dst = unsafe { (&mut *self.arena).alloc_uninit(len, 1) };
-        let output = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-        json_unescape_to(token.raw, output)?;
-        Some(AlignStr { ptr: dst, len: len as i64 })
+    /// The text of the string whose body begins with `src` and has its first escape after `clean`,
+    /// and how long the body is. The text is written into the free bytes of the active block of the
+    /// arena while the end of the string is looked for, and is allocated once its length is known.
+    #[inline(never)]
+    fn escaped_string_value(src: &[u8], clean: JsonCleanRun, arena: *mut Arena) -> Option<(AlignStr, usize)> {
+        // SAFETY: an arena which is there is live, and the parser has no other reference to it.
+        let arena = unsafe { arena.as_mut() }?;
+        let (start, room) = arena.spare();
+        if room.len() < src.len().min(JSON_ARENA_ROOM) {
+            return Self::framed_string_value(src, clean, Some(arena));
+        }
+        let (text, raw) = json_escaped_text(src, clean, room)?;
+        let len = text.len();
+        let dst = arena.alloc_uninit(len, 1);
+        // SAFETY: the range has `len` bytes. It begins at `start` if they fit there, and is in
+        // another block if not.
+        unsafe { text.put(start, dst)? };
+        Some((AlignStr { ptr: dst, len: i64::try_from(len).ok()? }, raw))
+    }
+
+    /// As [`Self::escaped_string_value`], by way of the frame: the text is allocated once its
+    /// length is known and copied there. Without an arena the caller owns it.
+    #[inline(never)]
+    fn framed_string_value(src: &[u8], clean: JsonCleanRun, arena: Option<&mut Arena>) -> Option<(AlignStr, usize)> {
+        let mut room = [core::mem::MaybeUninit::uninit(); JSON_TEXT_ROOM];
+        let (text, raw) = json_escaped_text(src, clean, &mut room)?;
+        let size = text.len();
+        let len = i64::try_from(size).ok()?;
+        let owned = arena.is_none();
+        let dst = arena.map_or_else(|| align_rt_alloc(len), |arena| arena.alloc_uninit(size, 1));
+        // SAFETY: the new range has as many bytes as the text.
+        if unsafe { text.put(room.as_ptr().cast(), dst) }.is_none() {
+            if owned {
+                unsafe { align_rt_free(dst) };
+            }
+            return None;
+        }
+        Some((AlignStr { ptr: dst, len }, raw))
     }
 
     /// Owned strings retain neither the input nor the current arena.
+    #[inline(always)]
     fn owned_string_value(&mut self) -> Option<AlignStr> {
-        let token = self.string_token()?;
-        let len = token.escaped_len.unwrap_or(token.raw.len());
-        let len_i64 = i64::try_from(len).ok()?;
-        let dst = align_rt_alloc(len_i64);
-        if len > 0 {
-            if token.escaped_len.is_some() {
-                let output = unsafe { core::slice::from_raw_parts_mut(dst, len) };
-                if json_unescape_to(token.raw, output).is_none() {
-                    unsafe { align_rt_free(dst) };
-                    return None;
+        let text = match json_short_string(self.src, self.pos)? {
+            Ok(text) => text,
+            Err(rest) => {
+                let clean = json_clean_run(rest);
+                if *rest.get(clean.len)? != b'"' {
+                    let (text, raw) = Self::framed_string_value(rest, clean, None)?;
+                    self.pos += raw + 2;
+                    return Some(text);
                 }
-            } else {
-                unsafe { core::ptr::copy_nonoverlapping(token.raw.as_ptr(), dst, len) };
+                rest.get(..clean.len)?
             }
-        }
-        Some(AlignStr { ptr: dst, len: len_i64 })
+        };
+        self.pos += text.len() + 2;
+        let len = i64::try_from(text.len()).ok()?;
+        let dst = align_rt_alloc(len);
+        // SAFETY: the new allocation has as many bytes as the text.
+        unsafe { copy_text(text.as_ptr(), dst, text.len()) };
+        Some(AlignStr { ptr: dst, len })
     }
 
-    fn integer(&mut self) -> Option<i64> {
-        let neg = self.peek() == Some(b'-');
-        if neg {
-            self.pos += 1;
-        }
-        let digits = self.pos;
-        // Accumulate digits directly in one pass (no UTF-8 validation, no generic `parse`) — the
-        // hot path for integer fields. Accumulate as a *negative* magnitude so `i64::MIN` stays
-        // representable; `checked_*` rejects overflow (matching the old `parse::<i64>()` reject).
-        let mut v: i64 = 0;
-        while let Some(c @ b'0'..=b'9') = self.peek() {
-            match v.checked_mul(10).and_then(|x| x.checked_sub((c - b'0') as i64)) {
-                Some(nv) => {
-                    v = nv;
-                    self.pos += 1;
-                }
-                // Overflow: consume the rest of the digits (so the parser ends up past the whole
-                // number, matching the old `parse` behavior) and then reject. No branch is added to
-                // the success path — this arm is the cold error edge.
-                None => {
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                    return None;
-                }
-            }
-        }
-        if self.pos == digits || (self.pos - digits > 1 && self.src.get(digits) == Some(&b'0')) {
-            return None;
-        }
-        if neg { Some(v) } else { v.checked_neg() }
-    }
-    /// Parse a non-negative JSON integer into the **full `u64` range** (unsigned accumulate +
-    /// `checked_*`). Used only for a width-8 *unsigned* (`u64`) field, where `[0, u64::MAX]` must all
-    /// be accepted — the `i64` [`integer`] path caps at `i64::MAX`, so a value in `(i64::MAX, u64::MAX]`
-    /// (e.g. `i64::MAX + 1`) is representable here but not there. A leading `-` (a `u64` rejects every
-    /// negative) or an overflow past `u64::MAX` is rejected (`None`); either way the cursor is left
-    /// past the whole number token (matching [`integer`]), so a failed parse aborts the record cleanly.
-    fn integer_unsigned(&mut self) -> Option<u64> {
-        // A `u64` field rejects any negative. Consume a leading `-` and its digits (so the cursor
-        // ends past the whole number token, matching `integer`'s overflow arm) and then reject.
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            return None;
-        }
-        let digits = self.pos;
-        let mut v: u64 = 0;
-        while let Some(c @ b'0'..=b'9') = self.peek() {
-            match v.checked_mul(10).and_then(|x| x.checked_add((c - b'0') as u64)) {
-                Some(nv) => {
-                    v = nv;
-                    self.pos += 1;
-                }
-                // Overflow past `u64::MAX`: consume the rest of the digits (so the cursor ends past
-                // the whole number, matching `integer`) and reject. Cold error edge.
-                None => {
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                    return None;
-                }
-            }
-        }
-        if self.pos == digits || (self.pos - digits > 1 && self.src.get(digits) == Some(&b'0')) {
-            return None;
-        }
-        Some(v)
-    }
-    /// Parse a JSON integer for a target field of `w` bytes and signedness `signed`, returning the
-    /// little-endian bit pattern to write as a `u64` (the caller stores its low `w` bytes). An
-    /// out-of-range value is rejected (`None`). A width-8 *unsigned* (`u64`) field routes to
-    /// [`integer_unsigned`] so the full `[0, u64::MAX]` range is accepted; every other width and every
-    /// signed field reuses the `i64` [`integer`] path + [`int_in_range`] (preserving the negative /
-    /// overflow / `i64::MIN`-edge handling), then reinterprets the `i64` as its `u64` bit pattern
-    /// (`i64 as u64` — the low `w` bytes are identical two's-complement). Single-sourced so the three
-    /// integer write sites (`parse_object` / `write_field_indexed` / `decode_array`) stay consistent.
-    #[inline]
+    /// Read an integer for a field of `w` bytes, as its low bytes. `None`, with the cursor where it
+    /// was, for one which the field cannot hold.
+    #[inline(always)]
     fn integer_field(&mut self, w: usize, signed: bool) -> Option<u64> {
-        if !signed && w == 8 {
-            self.integer_unsigned()
-        } else {
-            let v = self.integer()?;
-            if !int_in_range(v, w, signed) {
-                return None;
-            }
-            Some(v as u64)
-        }
+        let (value, end) = json_number::integer(self.src, self.pos, w, signed)?;
+        self.pos = end;
+        Some(value)
     }
-    /// Advance the cursor over a JSON number token (`-?int(.digits)?([eE][+-]?digits)?`),
-    /// returning its byte span, or `None` (restoring the cursor) when the cursor is not at a valid
-    /// number. Enforces the JSON grammar's mandatory digits — at least one in the integer part, and
-    /// at least one after a `.` or in an exponent — so malformed forms (`-`, `.5`, `1.`, `1e`,
-    /// `1e+`) are rejected rather than half-consumed. Shared by [`number`] (which parses the span)
-    /// and [`skip_number`] (which discards it), so the two accept exactly the same language.
+    /// Advance the cursor over a JSON number token and return its byte span, or `None` with the
+    /// cursor where it was. Used by [`skip_number`], which discards the span. [`number`] checks
+    /// the same grammar while it reads the digits
+    /// (`json_number_one_pass_matches_span_then_round` holds the two together).
     fn number_span(&mut self) -> Option<&'a [u8]> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        // Integer part: at least one digit (else a lone `-`, or a leading `.`).
-        let int_start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        if self.pos == int_start || (self.pos - int_start > 1 && self.src.get(int_start) == Some(&b'0')) {
-            self.pos = start;
-            return None;
-        }
-        // Fraction: a `.` must be followed by at least one digit (rejects `1.`).
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let frac_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == frac_start {
-                self.pos = start;
-                return None;
-            }
-        }
-        // Exponent: `[eE][+-]?` must be followed by at least one digit (rejects `1e`, `1e+`).
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp_start = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
-                self.pos = start;
-                return None;
-            }
-        }
-        Some(&self.src[start..self.pos])
+        self.pos = json_number_end(self.src, start)?;
+        self.src.get(start..self.pos)
     }
     /// Read a JSON number as `f64`.
+    #[inline(always)]
     fn number(&mut self) -> Option<f64> {
-        let span = self.number_span()?;
-        json_number::f64(span)
+        let (value, end) = json_number::read::<f64>(self.src, self.pos)?;
+        self.pos = end;
+        value.is_finite().then_some(value)
     }
     /// Parse directly at binary32 precision; rounding via binary64 is not equivalent.
+    #[inline(always)]
     fn number_f32(&mut self) -> Option<f32> {
-        let span = self.number_span()?;
-        json_number::f32(span)
+        let (value, end) = json_number::read::<f32>(self.src, self.pos)?;
+        self.pos = end;
+        value.is_finite().then_some(value)
     }
     /// Skip a JSON number **lexically** — advance over the token without parsing it to `f64`.
-    /// Used by [`skip_value`] for unknown numeric fields, whose value is discarded; lexical skip
+    /// Used by [`Self::skip_nested`] for unknown numeric fields, whose value is discarded; lexical skip
     /// is ~3x faster than a full parse (verified by `work/skip_number_probe.rs`).
     fn skip_number(&mut self) -> Option<()> {
         self.number_span().map(|_| ())
@@ -8155,10 +8707,30 @@ impl<'a> JsonParser<'a> {
             None
         }
     }
-    /// After the opening brace of a nonempty row. A nested value always
-    /// returns to its parent's delimiter check, so only the closer is saved.
-    fn skip_record_members(&mut self, parents: &mut Vec<u8>) -> Option<()> {
-        let mut close = b'}';
+    /// Validate and skip one value without native recursion. It may lie in up to `depth`
+    /// containers of the skipped text. `parents` is scratch space, empty before and after a success.
+    fn skip_nested(&mut self, parents: &mut Vec<u8>, depth: usize) -> Option<()> {
+        let close = match self.peek()? {
+            b'"' => return self.skip_string(),
+            b'-' | b'0'..=b'9' => return self.skip_number(),
+            b't' | b'f' => return self.boolean().map(|_| ()),
+            b'n' => return self.skip_null(),
+            b'[' => b']',
+            b'{' => b'}',
+            _ => return None,
+        };
+        self.pos += 1;
+        self.ws();
+        if self.peek() == Some(close) {
+            self.pos += 1;
+            return Some(());
+        }
+        self.skip_members(close, parents, depth)
+    }
+
+    /// After the opening bracket of a nonempty container which ends with `close`. A nested value
+    /// always returns to its parent's delimiter check, so only the closer is saved.
+    fn skip_members(&mut self, mut close: u8, parents: &mut Vec<u8>, depth: usize) -> Option<()> {
         loop {
             if close == b'}' {
                 self.skip_string()?;
@@ -8178,6 +8750,9 @@ impl<'a> JsonParser<'a> {
                     // An empty container is legal only here, never after a comma.
                     if self.peek() != Some(child) {
                         parents.push(close);
+                        if parents.len() >= depth {
+                            return None;
+                        }
                         close = child;
                         continue;
                     }
@@ -8200,79 +8775,6 @@ impl<'a> JsonParser<'a> {
             }
         }
     }
-
-    /// Skip a value of an unknown key — number / string / bool / null / nested object / nested
-    /// array — so a narrow struct decodes from JSON carrying fields it does not declare (the
-    /// "declare only what you need" projection rail). Recursion is depth-bounded so adversarially
-    /// nested input is rejected rather than overflowing the stack.
-    fn skip_value(&mut self) -> Option<()> {
-        self.skip_value_depth(0)
-    }
-    fn skip_value_depth(&mut self, depth: u32) -> Option<()> {
-        // Bound nesting so a pathological `[[[[…` cannot exhaust the native stack.
-        const MAX_DEPTH: u32 = 128;
-        if depth > MAX_DEPTH {
-            return None;
-        }
-        match self.peek() {
-            Some(b't' | b'f') => self.boolean().map(|_| ()),
-            Some(b'n') => self.skip_null(),
-            Some(b'-' | b'0'..=b'9') => self.skip_number(),
-            Some(b'"') => self.skip_string(),
-            Some(b'{') => self.skip_object(depth),
-            Some(b'[') => self.skip_array(depth),
-            _ => None,
-        }
-    }
-    /// Skip a `{ "key": value, ... }` object, discarding every member (keys via [`skip_string`],
-    /// values recursively). Mirrors the whitespace handling of the real object parser.
-    fn skip_object(&mut self, depth: u32) -> Option<()> {
-        self.expect(b'{')?;
-        self.ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Some(());
-        }
-        loop {
-            self.ws();
-            self.skip_string()?; // member key
-            self.ws();
-            self.expect(b':')?;
-            self.ws();
-            self.skip_value_depth(depth + 1)?; // member value
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Some(());
-                }
-                _ => return None,
-            }
-        }
-    }
-    /// Skip a `[ value, ... ]` array, discarding every element recursively.
-    fn skip_array(&mut self, depth: u32) -> Option<()> {
-        self.expect(b'[')?;
-        self.ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Some(());
-        }
-        loop {
-            self.ws();
-            self.skip_value_depth(depth + 1)?; // element
-            self.ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Some(());
-                }
-                _ => return None,
-            }
-        }
-    }
 }
 
 // ===================== json.doc — schema-unknown lazy document view (J4) =====================
@@ -8286,7 +8788,7 @@ impl<'a> JsonParser<'a> {
 // navigation hop at one nesting level is O(1) (a whole level is a linear walk — `elems()`, a later
 // slice, materializes it). This is deliberately NOT a serde-style per-node heap value tree.
 
-/// One tape node (16 bytes). Built by a full recursive-descent validate+emit pass over the input.
+/// One tape node (16 bytes). [`doc_nodes`] validates the whole input and writes them in one pass.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DocNode {
@@ -8372,150 +8874,299 @@ pub struct DocHandle {
 }
 
 /// Read 4 hex digits of a `\uXXXX` escape starting at `raw[i]`, or `None` if short / non-hex.
+/// The four are one word and no branch is taken on any of them: which of them are letters is
+/// not known before they are read.
+#[inline]
 fn json_hex4(raw: &[u8], i: usize) -> Option<u32> {
-    let bytes = raw.get(i..i + 4)?;
-    let mut v = 0u32;
-    for &b in bytes {
-        v = v * 16 + (b as char).to_digit(16)?;
+    const EACH: u32 = 0x0101_0101;
+    const TOP: u32 = 0x80 * EACH;
+    let word = u32::from_le_bytes(*raw.get(i..)?.first_chunk()?);
+    if word & TOP != 0 {
+        return None;
     }
-    Some(v)
+    // A byte under 0x80 with `0x80 - low` added has its top bit set from `low` on, and with
+    // `0x7f - high` added only above `high`; neither sum reaches the byte beside it.
+    let between = |bytes: u32, low: u32, high: u32| (bytes + (0x80 - low) * EACH) & !(bytes + (0x7f - high) * EACH);
+    let digits = between(word, 0x30, 0x39);
+    let letters = between(word | (0x20 * EACH), 0x61, 0x66);
+    if (digits | letters) & TOP != TOP {
+        return None;
+    }
+    // A letter has the bit of 0x40 and is nine more than its low four bits.
+    let [a, b, c, d] = ((word & (0x0f * EACH)) + 9 * (word >> 6 & EACH)).to_le_bytes();
+    Some(u32::from(a) << 12 | u32::from(b) << 8 | u32::from(c) << 4 | u32::from(d))
 }
 
-/// Validate and emit one node per value, including object keys. No decoded
-/// string storage is needed until an escaped string is actually selected.
-struct DocBuilder<'a> {
-    p: JsonParser<'a>,
-    nodes: Vec<DocNode>,
+/// The end of the digits at `at`.
+#[inline(always)]
+fn json_digits_end(src: &[u8], mut at: usize) -> usize {
+    while matches!(src.get(at), Some(b'0'..=b'9')) {
+        at += 1;
+    }
+    at
 }
 
-impl<'a> DocBuilder<'a> {
-    #[inline]
-    fn push_string(&mut self) -> Option<()> {
-        let start = u32::try_from(self.p.pos.checked_add(1)?).ok()?;
-        let token = self.p.string_token()?;
-        let len = u32::try_from(token.raw.len()).ok()?;
-        let tag = match token.escaped_len {
-            None => DOC_STR,
-            Some(decoded) => DocNode::string_tag(len, u32::try_from(decoded).ok()?)?,
-        };
-        self.push(tag, start, len);
-        Some(())
+/// The end of the digits at `at`. How many there are has no pattern: a word of them is looked at
+/// without a branch on any.
+#[inline(always)]
+fn json_long_digits_end(src: &[u8], mut at: usize) -> usize {
+    while let Some(word) = src.get(at..).and_then(|rest| rest.first_chunk()) {
+        let word = u64::from_le_bytes(*word);
+        // As in `eight_decimal_digits`: exact up to the first byte which is no digit.
+        let other = (word.wrapping_sub(0x3030_3030_3030_3030) | word.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080;
+        if other != 0 {
+            return at + usize::try_from(other.trailing_zeros() / 8).unwrap_or(0);
+        }
+        at += 8;
     }
+    while matches!(src.get(at), Some(b'0'..=b'9')) {
+        at += 1;
+    }
+    at
+}
 
-    /// Parse one JSON value at the cursor, emitting its subtree. Depth-bounded like [`skip_value`].
-    fn value(&mut self, depth: u32) -> Option<()> {
-        const MAX_DEPTH: u32 = 128;
-        if depth > MAX_DEPTH {
+/// The end of the JSON number at `start` (`-?int(.digits)?([eE][+-]?digits)?`), or `None` where
+/// there is none. The digits which the grammar demands are there: at least one in the integer
+/// part, and at least one after a `.` or in an exponent, so `-`, `.5`, `1.`, `1e` and `1e+` are
+/// refused rather than read in part.
+#[inline(always)]
+fn json_number_end(src: &[u8], start: usize) -> Option<usize> {
+    let first = start + usize::from(src.get(start) == Some(&b'-'));
+    let mut end = json_digits_end(src, first);
+    if end == first || (end - first > 1 && src.get(first) == Some(&b'0')) {
+        return None;
+    }
+    if src.get(end) == Some(&b'.') {
+        let fraction = end + 1;
+        end = json_long_digits_end(src, fraction);
+        if end == fraction {
             return None;
         }
-        self.p.ws();
-        match self.p.peek()? {
-            b'{' => self.object(depth),
-            b'[' => self.array(depth),
-            b'"' => self.push_string(),
-            b't' | b'f' => {
-                let v = self.p.boolean()?;
-                self.push(DOC_BOOL, v as u32, 0);
-                Some(())
-            }
-            b'n' => {
-                self.p.skip_null()?;
-                self.push(DOC_NULL, 0, 0);
-                Some(())
+    }
+    if matches!(src.get(end), Some(b'e' | b'E')) {
+        let exponent = end + 1 + usize::from(matches!(src.get(end + 1), Some(b'+' | b'-')));
+        end = json_digits_end(src, exponent);
+        if end == exponent {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+/// The nodes which a document has on the stack before it takes storage for them.
+const DOC_STAGE_NODES: usize = 64;
+/// The most nodes which storage is taken for because the text before was like that: 16 MiB.
+const DOC_MOST_NODES_AHEAD: usize = 1 << 20;
+
+type DocStage = [core::mem::MaybeUninit<DocNode>; DOC_STAGE_NODES];
+
+/// The nodes of a document while it is read: on the stack, and in a vector once they are more.
+/// Either way a node is reached by one pointer.
+struct DocNodes<'a> {
+    first: *mut DocNode,
+    len: usize,
+    room: usize,
+    /// Empty while the nodes are on the stack. Its length is zero until they are complete.
+    heap: Vec<DocNode>,
+    /// How long the document is.
+    text: usize,
+    stage: core::marker::PhantomData<&'a mut DocNode>,
+}
+
+impl<'a> DocNodes<'a> {
+    fn new(stage: &'a mut DocStage, text: usize) -> Self {
+        Self { first: stage.as_mut_ptr().cast(), len: 0, room: DOC_STAGE_NODES, heap: Vec::new(), text, stage: core::marker::PhantomData }
+    }
+
+    /// Add a node, `read` bytes into the document.
+    #[inline(always)]
+    fn push(&mut self, node: DocNode, read: usize) {
+        if self.len == self.room {
+            self.grow(read);
+        }
+        // SAFETY: `first` has room for `room` nodes, on the stack or in `heap`, and `len` is less.
+        unsafe { self.first.add(self.len).write(node) };
+        self.len += 1;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, read: usize) {
+        // The text read so far says how many nodes the rest of it has, an eighth added. A text
+        // which begins sparse is not believed: the room at least doubles. A valid one needs no
+        // more than a node for each two bytes of the rest, which are its first one and a comma,
+        // or for the first in a container the end of that, and the node which finds no room now.
+        let rest = self.text.saturating_sub(read);
+        let like = self.len.saturating_mul(rest) / read.max(1);
+        let more = like.saturating_add(like / 8).min(DOC_MOST_NODES_AHEAD).max(self.len).min(rest / 2 + 1);
+        let mut heap = core::mem::take(&mut self.heap);
+        if heap.capacity() == 0 {
+            heap.reserve_exact(self.len + more);
+            heap.extend_from_slice(self.as_slice());
+        } else {
+            // SAFETY: `first` is the storage of `heap`, and its first `len` nodes are written.
+            unsafe { heap.set_len(self.len) };
+            heap.reserve_exact(more);
+        }
+        heap.clear();
+        self.first = heap.as_mut_ptr();
+        self.room = heap.capacity();
+        self.heap = heap;
+    }
+
+    fn as_slice(&self) -> &[DocNode] {
+        // SAFETY: the first `len` nodes are written, and only through this value.
+        unsafe { core::slice::from_raw_parts(self.first, self.len) }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, node: usize) -> Option<&mut DocNode> {
+        // SAFETY: as for `as_slice`. The borrow is of this value.
+        (node < self.len).then(|| unsafe { &mut *self.first.add(node) })
+    }
+
+    /// The nodes as a vector, where they are in one.
+    fn into_heap(mut self) -> Option<Vec<DocNode>> {
+        if self.heap.capacity() == 0 {
+            return None;
+        }
+        // SAFETY: `first` is the storage of `heap`, and its first `len` nodes are written.
+        unsafe { self.heap.set_len(self.len) };
+        Some(self.heap)
+    }
+}
+
+/// The container which is being read. One which has another open in it waits in its own node:
+/// its count and its width are there, and in place of the node after it the node which it is in.
+struct DocLevel {
+    node: usize,
+    object: bool,
+    /// The members or elements before the current one, and the nodes of each as
+    /// [`DocNode::b`] has them.
+    count: u32,
+    stride: u32,
+    /// The first node of the current one: its key, or its value.
+    start: usize,
+}
+
+/// Validate one value and emit a node for each value in it, including object keys. No decoded
+/// string storage is needed until an escaped string is actually selected. The parser is a
+/// local value and a container is no call: the place in the text, which each token waits for,
+/// stays in a register.
+fn doc_nodes<'a>(src: &[u8], stage: &'a mut DocStage) -> Option<DocNodes<'a>> {
+    /// The containers which a value may lie in.
+    const MAX_DEPTH: u32 = 128;
+    let mut p = JsonParser::new(src);
+    let mut nodes = DocNodes::new(stage, src.len());
+    let mut level = DocLevel { node: 0, object: false, count: 0, stride: 0, start: 0 };
+    let mut depth = 0;
+    'value: loop {
+        p.ws();
+        let node = nodes.len;
+        match p.peek()? {
+            b'"' => doc_string(&mut p, &mut nodes)?,
+            opener @ (b'{' | b'[') => {
+                let object = opener == b'{';
+                p.pos += 1;
+                p.ws();
+                doc_push(&mut nodes, p.pos, if object { DOC_OBJECT } else { DOC_ARRAY }, 0, 0)?;
+                if p.peek() != Some(if object { b'}' } else { b']' }) {
+                    if depth == MAX_DEPTH {
+                        return None;
+                    }
+                    if depth != 0 {
+                        let outer = nodes.get_mut(level.node)?;
+                        (outer.a, outer.b) = (level.count, level.stride);
+                        nodes.get_mut(node)?.next = u32::try_from(level.node).ok()?;
+                    }
+                    depth += 1;
+                    level = DocLevel { node, object, count: 0, stride: 0, start: node + 1 };
+                    if object {
+                        doc_key(&mut p, &mut nodes)?;
+                    }
+                    continue 'value;
+                }
+                p.pos += 1;
             }
             b'-' | b'0'..=b'9' => {
-                let start = self.p.pos;
-                self.p.number_span()?;
-                self.push(DOC_NUMBER, start as u32, (self.p.pos - start) as u32);
-                Some(())
+                let end = json_number_end(src, p.pos)?;
+                doc_push(&mut nodes, p.pos, DOC_NUMBER, u32::try_from(p.pos).ok()?, u32::try_from(end - p.pos).ok()?)?;
+                p.pos = end;
             }
-            _ => None,
+            b't' | b'f' => {
+                let truth = p.boolean()?;
+                doc_push(&mut nodes, p.pos, DOC_BOOL, u32::from(truth), 0)?;
+            }
+            b'n' => {
+                p.skip_null()?;
+                doc_push(&mut nodes, p.pos, DOC_NULL, 0, 0)?;
+            }
+            _ => return None,
         }
-    }
-
-    /// Push a scalar/leaf node whose subtree is just itself (`next = idx + 1`).
-    fn push(&mut self, tag: u32, a: u32, b: u32) {
-        let next = self.nodes.len() as u32 + 1;
-        self.nodes.push(DocNode { tag, next, a, b });
-    }
-
-    // A mismatch is permanent since every child occupies at least one node.
-    fn child_stride(&self, start: usize, count: u32, previous: u32) -> Option<u32> {
-        let width = u32::try_from(self.nodes.len() - start).ok()?;
-        Some(if count == 0 || width == previous { width } else { 0 })
-    }
-
-    fn object(&mut self, depth: u32) -> Option<()> {
-        let oi = self.nodes.len();
-        self.nodes.push(DocNode { tag: DOC_OBJECT, next: 0, a: 0, b: 0 }); // patched below
-        self.p.expect(b'{')?;
-        self.p.ws();
-        let mut count = 0u32;
-        let mut stride = 0;
-        if self.p.peek() == Some(b'}') {
-            self.p.pos += 1;
-        } else {
-            loop {
-                let start = self.nodes.len();
-                self.p.ws();
-                // Member key: an emitted `Str` node immediately preceding the value subtree. Its
-                // `next` points at the value (`idx + 1`), so a whole member is `[key, value…]`.
-                self.push_string()?;
-                self.p.ws();
-                self.p.expect(b':')?;
-                self.value(depth + 1)?;
-                stride = self.child_stride(start, count, stride)?;
-                count = count.checked_add(1)?;
-                self.p.ws();
-                match self.p.peek() {
-                    Some(b',') => self.p.pos += 1,
-                    Some(b'}') => {
-                        self.p.pos += 1;
-                        break;
-                    }
-                    _ => return None,
+        // A value is complete, and with it each container which it is the last of.
+        while depth != 0 {
+            // A mismatch is permanent since every child occupies at least one node.
+            let width = u32::try_from(nodes.len - level.start).ok()?;
+            level.stride = if level.count == 0 || width == level.stride { width } else { 0 };
+            level.count = level.count.checked_add(1)?;
+            p.ws();
+            let after = p.peek()?;
+            p.pos += 1;
+            if after == b',' {
+                level.start = nodes.len;
+                if level.object {
+                    doc_key(&mut p, &mut nodes)?;
                 }
+                continue 'value;
+            }
+            if after != if level.object { b'}' } else { b']' } {
+                return None;
+            }
+            let next = u32::try_from(nodes.len).ok()?;
+            let closed = nodes.get_mut(level.node)?;
+            let outer = usize::try_from(core::mem::replace(&mut closed.next, next)).ok()?;
+            (closed.a, closed.b) = (level.count, level.stride);
+            depth -= 1;
+            if depth != 0 {
+                let DocNode { tag, a, b, .. } = *nodes.get_mut(outer)?;
+                let object = tag == DOC_OBJECT;
+                // The container which is complete is the value of the current one: a member
+                // begins with its key, the node before.
+                level = DocLevel { node: outer, object, count: a, stride: b, start: level.node - usize::from(object) };
             }
         }
-        let end = self.nodes.len() as u32;
-        self.nodes[oi].next = end;
-        self.nodes[oi].a = count;
-        self.nodes[oi].b = stride;
-        Some(())
+        p.ws();
+        return (p.pos == src.len()).then_some(nodes);
     }
+}
 
-    fn array(&mut self, depth: u32) -> Option<()> {
-        let ai = self.nodes.len();
-        self.nodes.push(DocNode { tag: DOC_ARRAY, next: 0, a: 0, b: 0 }); // patched below
-        self.p.expect(b'[')?;
-        self.p.ws();
-        let mut count = 0u32;
-        let mut stride = 0;
-        if self.p.peek() == Some(b']') {
-            self.p.pos += 1;
-        } else {
-            loop {
-                let start = self.nodes.len();
-                self.value(depth + 1)?; // element subtree (skips leading ws itself)
-                stride = self.child_stride(start, count, stride)?;
-                count = count.checked_add(1)?;
-                self.p.ws();
-                match self.p.peek() {
-                    Some(b',') => self.p.pos += 1,
-                    Some(b']') => {
-                        self.p.pos += 1;
-                        break;
-                    }
-                    _ => return None,
-                }
-            }
-        }
-        let end = self.nodes.len() as u32;
-        self.nodes[ai].next = end;
-        self.nodes[ai].a = count;
-        self.nodes[ai].b = stride;
-        Some(())
-    }
+/// A node whose subtree is itself.
+#[inline(always)]
+fn doc_push(nodes: &mut DocNodes<'_>, read: usize, tag: u32, a: u32, b: u32) -> Option<()> {
+    let next = u32::try_from(nodes.len + 1).ok()?;
+    nodes.push(DocNode { tag, next, a, b }, read);
+    Some(())
+}
+
+#[inline(always)]
+fn doc_string(p: &mut JsonParser<'_>, nodes: &mut DocNodes<'_>) -> Option<()> {
+    let start = u32::try_from(p.pos + 1).ok()?;
+    let token = p.string_token()?;
+    let len = u32::try_from(token.raw.len()).ok()?;
+    let tag = match token.escaped_len {
+        None => DOC_STR,
+        Some(decoded) => DocNode::string_tag(len, u32::try_from(decoded).ok()?)?,
+    };
+    doc_push(nodes, p.pos, tag, start, len)
+}
+
+/// The key of a member and its colon: a string node directly before the value.
+#[inline(always)]
+fn doc_key(p: &mut JsonParser<'_>, nodes: &mut DocNodes<'_>) -> Option<()> {
+    p.ws();
+    doc_string(p, nodes)?;
+    p.ws();
+    p.expect(b':')
 }
 
 /// `json.doc(s)` — parse `input` into an arena-backed tape. On success writes the root `{ tape, 0 }`
@@ -8542,43 +9193,36 @@ pub unsafe extern "C" fn align_rt_json_doc_parse(input: *const u8, input_len: i6
     if !validate_utf8(src) {
         return AL_INVALID;
     }
-    let mut db = DocBuilder { p: JsonParser::new(src), nodes: Vec::new() };
-    let ok = (|| -> Option<()> {
-        db.value(0)?;
-        db.p.ws();
-        if db.p.pos != src.len() {
-            return None; // trailing garbage
-        }
-        // A node count past `u32::MAX` cannot be addressed by the `u32` sibling-skip offsets.
-        if db.nodes.len() > u32::MAX as usize {
-            return None;
-        }
-        Some(())
-    })();
-    if ok.is_none() {
-        return AL_INVALID;
-    }
-    let n = db.nodes.len();
+    let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
+    let Some(nodes) = doc_nodes(src, &mut stage) else { return AL_INVALID };
+    let n = nodes.len;
     let Some(bytes) = n.checked_mul(core::mem::size_of::<DocNode>()) else { return AL_INVALID };
     let arena_ref = unsafe { &mut *arena };
     let header = |a: &mut Arena| {
         a.alloc_uninit(core::mem::size_of::<DocTape>(), core::mem::align_of::<DocTape>()).cast::<DocTape>()
     };
-    if bytes >= CHUNK {
-        db.nodes.shrink_to_fit();
-    }
-    let (nodes_ptr, tape_ptr) = if bytes >= CHUNK && db.nodes.capacity() == n {
-        // Moving the Vec into the arena preserves the pointer. Only the header needs bump
-        // storage. The sealed allocation never becomes a source of mutable arena bytes.
-        let tape = header(arena_ref);
-        let ptr = db.nodes.as_ptr();
-        arena_ref.resources.push(ArenaResource::DocNodes { _nodes: db.nodes });
-        (ptr, tape)
-    } else {
+    let mut copied = |nodes: &[DocNode]| {
         // A successful document has at least its root node.
         let dst = arena_ref.alloc_uninit(bytes, core::mem::align_of::<DocNode>()).cast::<DocNode>();
-        unsafe { core::ptr::copy_nonoverlapping(db.nodes.as_ptr(), dst, n) };
+        unsafe { core::ptr::copy_nonoverlapping(nodes.as_ptr(), dst, n) };
         (dst.cast_const(), header(arena_ref))
+    };
+    let (nodes_ptr, tape_ptr) = if bytes < CHUNK {
+        copied(nodes.as_slice())
+    } else {
+        // So many nodes are not on the stack.
+        let Some(mut nodes) = nodes.into_heap() else { return AL_INVALID };
+        nodes.shrink_to_fit();
+        if nodes.capacity() == n {
+            // Moving the Vec into the arena preserves the pointer. Only the header needs bump
+            // storage. The sealed allocation never becomes a source of mutable arena bytes.
+            let tape = header(arena_ref);
+            let ptr = nodes.as_ptr();
+            arena_ref.resources.push(ArenaResource::DocNodes { _nodes: nodes });
+            (ptr, tape)
+        } else {
+            copied(&nodes)
+        }
     };
     unsafe {
         tape_ptr.write(DocTape { input_ptr: input, input_len: len, nodes: nodes_ptr, nodes_len: n, arena });
@@ -9035,10 +9679,16 @@ pub unsafe extern "C" fn align_rt_builder_into_string_stack(b: *mut Builder) -> 
 pub unsafe extern "C" fn align_rt_json_builder_finish(b: *mut Builder, out: *mut AlignStr) -> i32 {
     let start = b.addr();
     let dest = out.addr();
-    let Some(end) = start.checked_add(64) else { return AL_INVALID; };
+    let Some(end) = start.checked_add(BUILDER_HEADER_BYTES) else { return AL_INVALID; };
     let Some(dest_end) = dest.checked_add(16) else { return AL_INVALID; };
     if b.is_null() || out.is_null() || !start.is_multiple_of(16) || !dest.is_multiple_of(8)
         || (start < dest_end && dest < end) {
+        return AL_INVALID;
+    }
+    // Nor may the output lie in the storage after the header while the text is still there:
+    // clearing the output would overwrite it.
+    let buf = unsafe { &(*b).buf };
+    if buf.borrowed && buf.ptr.addr() < dest_end && dest < buf.ptr.addr().saturating_add(buf.cap) {
         return AL_INVALID;
     }
     let b = unsafe { b.read() };
@@ -9051,8 +9701,9 @@ pub unsafe extern "C" fn align_rt_json_builder_finish(b: *mut Builder, out: *mut
     0
 }
 
-/// Convert a builder header by value into an owned Align string by transferring its C-allocator
-/// buffer. Capacity slack is harmless because Align owned values use size-less C `free`.
+/// Convert a builder header by value into an owned Align string: its C-allocator buffer is
+/// transferred, and a text still in the storage of its header is copied into an allocation of
+/// exactly its length. Capacity slack is harmless because Align owned values use size-less C `free`.
 unsafe fn builder_into_string_value(b: Builder) -> AlignStr {
     let len = b.buf.len() as i64;
     if len == 0 {
@@ -12640,7 +13291,7 @@ fn owned_str_copy(v: &[u8]) -> AlignStr {
         align_rt_alloc_size_fail();
     };
     let dst = align_rt_alloc(len);
-    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), dst, n) };
+    unsafe { copy_whole_text(v.as_ptr(), dst, n) };
     AlignStr { ptr: dst, len }
 }
 
@@ -14485,7 +15136,7 @@ pub unsafe extern "C" fn align_rt_hex_decode(ptr: *const u8, len: i64, out: *mut
 }
 
 /// An RFC 3986 §2.3 *unreserved* byte — the set percent-encoding leaves untouched.
-fn is_unreserved(b: u8) -> bool {
+const fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
@@ -14511,13 +15162,7 @@ fn escaped_byte_count<const SLASH: bool, const SPACE: bool>(data: &[u8]) -> usiz
     for chunk in data.chunks(128) {
         let mut count = 0u8;
         for &byte in chunk {
-            // Spell the same unreserved set as independent lane comparisons for
-            // vector reduction; writers retain their scalar short-circuit test.
-            let unescaped = ((byte | 0x20).wrapping_sub(b'a') <= 25)
-                | (byte.wrapping_sub(b'0') <= 9)
-                | (byte == b'-') | (byte == b'.') | (byte == b'_') | (byte == b'~')
-                | (SLASH && byte == b'/') | (SPACE && byte == b' ');
-            count += u8::from(!unescaped);
+            count += u8::from(!percent_plain::<SLASH, SPACE>(byte));
         }
         total += usize::from(count);
     }
@@ -14526,8 +15171,39 @@ fn escaped_byte_count<const SLASH: bool, const SPACE: bool>(data: &[u8]) -> usiz
 
 /// Write `data` percent-encoded into `out` (exactly [`percent_encoded_len`] bytes). Upper-case hex
 /// digits, which RFC 3986 §2.1 states producers SHOULD use.
-fn percent_encode_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    percent_encode_into_with_slash(data, out, false);
+fn percent_encode_into<const SLASH: bool, const SPACE: bool>(
+    data: &[u8],
+    out: &mut [core::mem::MaybeUninit<u8>],
+) {
+    escape_into(data, out, const { &percent_escapes(SLASH, SPACE) }, percent_plain::<SLASH, false>);
+}
+
+/// Spell the unreserved set as independent lane comparisons for vector reduction.
+#[inline(always)]
+fn percent_plain<const SLASH: bool, const SPACE: bool>(byte: u8) -> bool {
+    ((byte | 0x20).wrapping_sub(b'a') <= 25)
+        | (byte.wrapping_sub(b'0') <= 9)
+        | (byte == b'-') | (byte == b'.') | (byte == b'_') | (byte == b'~')
+        | (SLASH && byte == b'/') | (SPACE && byte == b' ')
+}
+
+/// `preserve_slash` copies `/`. `form` turns a space into `+`.
+const fn percent_escapes(preserve_slash: bool, form: bool) -> EscapeTable<4> {
+    const HEX: [u8; 16] = *b"0123456789ABCDEF";
+    let mut table = [[0; 4]; 256];
+    let mut index = 0;
+    while index < 256 {
+        let byte = index as u8;
+        table[index] = if is_unreserved(byte) || (preserve_slash && byte == b'/') {
+            [byte, 0, 0, 1]
+        } else if form && byte == b' ' {
+            [b'+', 0, 0, 1]
+        } else {
+            [b'%', HEX[index >> 4], HEX[index & 15], 3]
+        };
+        index += 1;
+    }
+    table
 }
 
 /// Admit only complete same-width chunks; the first expanding chunk stays with the scalar writer.
@@ -14575,11 +15251,7 @@ fn escaped_sparse_into<const SLASH: bool, const SPACE: bool>(
         }
         // A chunk expands by two bytes per escape, at most 384 output bytes.
         let (expanded, rest) = out.split_at_mut(chunk.len() + 2 * escapes);
-        if SPACE {
-            form_encode_into(chunk, expanded);
-        } else {
-            percent_encode_into_with_slash(chunk, expanded, SLASH);
-        }
+        percent_encode_into::<SLASH, SPACE>(chunk, expanded);
         out = rest;
         start = offset + chunk.len();
     }
@@ -14594,28 +15266,7 @@ fn percent_encode_expanded_into<const SLASH: bool>(data: &[u8], out: &mut [core:
     if sparse_expansion(data.len(), remaining.len()) {
         return escaped_sparse_into::<SLASH, false>(data, remaining);
     }
-    if SLASH {
-        percent_encode_into_with_slash(data, remaining, true);
-    } else {
-        percent_encode_into(data, remaining);
-    }
-}
-
-fn percent_encode_into_with_slash(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>], preserve_slash: bool) {
-    const HEX: [u8; 16] = *b"0123456789ABCDEF";
-    let mut o = 0;
-    for &b in data {
-        if is_unreserved(b) || (preserve_slash && b == b'/') {
-            out[o].write(b);
-            o += 1;
-        } else {
-            out[o].write(b'%');
-            out[o + 1].write(HEX[(b >> 4) as usize]);
-            out[o + 2].write(HEX[(b & 0x0f) as usize]);
-            o += 3;
-        }
-    }
-    assert_eq!(o, out.len(), "percent destination length mismatch");
+    percent_encode_into::<SLASH, false>(data, remaining);
 }
 
 /// Decode one admitted two-byte escape using the shared case-insensitive hex table.
@@ -14684,20 +15335,79 @@ fn percent_decode_runs<const BULK_RUNS: bool>(input: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// The HTML entity a byte must become, or `None` when it may be copied through. Escaping all five of
+/// The replacement of each byte and, in the last place, its length. Every entry fills `W` bytes, so
+/// the writer stores a whole entry and advances by the length without a branch.
+type EscapeTable<const W: usize> = [[u8; W]; 256];
+
+/// Copy whole blocks which `plain` accepts and look up every byte of the others. `out` must have
+/// exactly the escaped length.
+#[inline(always)]
+fn escape_into<const W: usize>(
+    data: &[u8],
+    out: &mut [core::mem::MaybeUninit<u8>],
+    table: &EscapeTable<W>,
+    plain: impl Fn(u8) -> bool,
+) {
+    // Lanes are combined without a short circuit, so that the reduction can vectorize.
+    let is_plain = |block: &[u8]| block.iter().fold(0, |any, &byte| any | u8::from(!plain(byte))) == 0;
+    let mut rest = data;
+    let mut o = 0;
+    while let Some((block, after)) = rest.split_first_chunk::<8>() {
+        // Each input byte still to come owns at least one output byte. They cover the unused
+        // part of the last entry.
+        if after.len() < W {
+            break;
+        }
+        rest = after;
+        if is_plain(block) {
+            out[o..][..8].write_copy_of_slice(block);
+            o += 8;
+            while let Some((run, after)) = rest.split_first_chunk::<32>() {
+                if !is_plain(run) {
+                    break;
+                }
+                out[o..][..32].write_copy_of_slice(run);
+                o += 32;
+                rest = after;
+            }
+        } else {
+            for &byte in block {
+                let entry = &table[usize::from(byte)];
+                out[o..][..W].write_copy_of_slice(entry);
+                o += usize::from(entry[W - 1]);
+            }
+        }
+    }
+    for &byte in rest {
+        let entry = &table[usize::from(byte)];
+        for &escaped in &entry[..usize::from(entry[W - 1])] {
+            out[o].write(escaped);
+            o += 1;
+        }
+    }
+    assert_eq!(o, out.len(), "escaped destination length mismatch");
+}
+
+/// The entity of each HTML byte, or the byte itself. Escaping all five of
 /// `& < > " '` makes one output safe in BOTH an element-text and a quoted-attribute context, so a
 /// caller never has to pick a variant (the mistake that produces XSS). `'` uses the numeric `&#39;`
 /// because the named `&apos;` is not in HTML 4.
-fn html_entity(b: u8) -> Option<&'static [u8]> {
-    match b {
-        b'&' => Some(b"&amp;"),
-        b'<' => Some(b"&lt;"),
-        b'>' => Some(b"&gt;"),
-        b'"' => Some(b"&quot;"),
-        b'\'' => Some(b"&#39;"),
-        _ => None,
+const HTML_ESCAPES: EscapeTable<8> = {
+    let mut table = [[0; 8]; 256];
+    let mut index = 0;
+    while index < 256 {
+        table[index] = match index as u8 {
+            b'&' => *b"&amp;\0\0\x05",
+            b'<' => *b"&lt;\0\0\0\x04",
+            b'>' => *b"&gt;\0\0\0\x04",
+            b'"' => *b"&quot;\0\x06",
+            b'\'' => *b"&#39;\0\0\x05",
+            byte => [byte, 0, 0, 0, 0, 0, 0, 1],
+        };
+        index += 1;
     }
-}
+    table
+};
 
 /// Escaped length of `data`; `None` on overflow (the caller aborts before allocating).
 fn html_escaped_len(data: &[u8]) -> Option<usize> {
@@ -14707,12 +15417,10 @@ fn html_escaped_len(data: &[u8]) -> Option<usize> {
         // vectorize; checked arithmetic still owns the complete output extent.
         let mut additional = 0u8;
         for &byte in chunk {
-            additional += match byte {
-                b'<' | b'>' => 3,
-                b'&' | b'\'' => 4,
-                b'"' => 5,
-                _ => 0,
-            };
+            // Independent lane comparisons. A `match` becomes a table load for each byte.
+            additional += u8::from((byte == b'<') | (byte == b'>')) * 3
+                + u8::from((byte == b'&') | (byte == b'\'')) * 4
+                + u8::from(byte == b'"') * 5;
         }
         length = length.checked_add(usize::from(additional))?;
     }
@@ -14721,68 +15429,9 @@ fn html_escaped_len(data: &[u8]) -> Option<usize> {
 
 /// Write `data` HTML-escaped into `out` (exactly [`html_escaped_len`] bytes).
 fn html_escape_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    if data.len() < 80 {
-        html_escape_runs::<false>(data, out);
-    } else {
-        html_escape_runs::<true>(data, out);
-    }
-}
-
-fn html_entity_in_window(window: &[u8]) -> Option<usize> {
-    let prefix = window.len().min(16);
-    for (index, &byte) in window[..prefix].iter().enumerate() {
-        if html_entity(byte).is_some() { return Some(index); }
-    }
-    let tail = &window[prefix..];
-    let markup = memchr::memchr3(b'&', b'<', b'>', tail).unwrap_or(tail.len());
-    let first = memchr::memchr2(b'"', b'\'', &tail[..markup]).unwrap_or(markup);
-    (first < tail.len()).then_some(prefix + first)
-}
-
-/// Both discriminator searches are bounded together, including when only quotes occur.
-/// The search callback lets the owner count actual window extents without a timing gate.
-fn html_literal_run(data: &[u8], mut find: impl FnMut(&[u8]) -> Option<usize>) -> usize {
-    let mut offset = 0;
-    for window in data.chunks(256) {
-        if let Some(index) = find(window) {
-            return offset + index;
-        }
-        offset += window.len();
-    }
-    offset
-}
-
-fn html_escape_runs<const BULK_RUNS: bool>(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    let mut i = 0;
-    let mut o = 0;
-    let mut ordinary = 0;
-    while i < data.len() {
-        let b = data[i];
-        i += 1;
-        match html_entity(b) {
-            Some(ent) => {
-                for &e in ent {
-                    out[o].write(e);
-                    o += 1;
-                }
-                ordinary = 0;
-            }
-            None => {
-                out[o].write(b);
-                o += 1;
-                if BULK_RUNS { ordinary += 1; }
-                if BULK_RUNS && ordinary == 16 && data.len() - i >= 64 {
-                    let tail = &data[i..];
-                    let copied = html_literal_run(tail, html_entity_in_window);
-                    out[o..][..copied].write_copy_of_slice(&tail[..copied]);
-                    i += copied;
-                    o += copied;
-                    ordinary = 0;
-                }
-            }
-        }
-    }
-    assert_eq!(o, out.len(), "html destination length mismatch");
+    escape_into(data, out, &HTML_ESCAPES, |byte| {
+        (byte != b'&') & (byte != b'<') & (byte != b'>') & (byte != b'"') & (byte != b'\'')
+    });
 }
 
 /// `encoding.html_escape(data)` — replace `& < > " '` with their HTML entities so the result is safe
@@ -14811,7 +15460,7 @@ pub unsafe extern "C" fn align_rt_html_escape(ptr: *const u8, len: i64) -> Align
         }
         unsafe { core::slice::from_raw_parts(ptr, len) }
     };
-    if core::str::from_utf8(data).is_err() {
+    if !validate_utf8(data) {
         panic_abort("html escape input is not valid text");
     }
     let Some(out_len) = html_escaped_len(data) else {
@@ -14883,7 +15532,8 @@ struct TemplateHtmlState {
     cap: usize,
 }
 
-/// Validate scalar shell state before any payload access.
+/// Validate scalar shell state before any payload access. The payload itself is not read: each
+/// append admits only complete UTF-8, and only the finisher publishes the text.
 ///
 /// # Safety
 /// `builder` must be a live, uniquely borrowed pointer returned by
@@ -14945,10 +15595,6 @@ unsafe fn template_html_state(builder: *mut TemplateHtmlBuilder) -> TemplateHtml
         if template_html_ranges_overlap(payload_range, shell_range) {
             template_html_abort("template html builder payload aliases shell");
         }
-        let payload = unsafe { core::slice::from_raw_parts(ptr, len) };
-        if core::str::from_utf8(payload).is_err() {
-            template_html_abort("template html builder payload is not utf-8");
-        }
     }
     TemplateHtmlState { ptr, len, cap }
 }
@@ -14992,7 +15638,7 @@ unsafe fn template_html_input<'a>(
         }
     }
     let input = unsafe { core::slice::from_raw_parts(ptr, len) };
-    if core::str::from_utf8(input).is_err() {
+    if !validate_utf8(input) {
         template_html_abort("template html input is not utf-8");
     }
     input
@@ -15113,6 +15759,9 @@ pub unsafe extern "C" fn align_rt_template_html_into_string_v1(
     builder_ptr: *mut TemplateHtmlBuilder,
 ) -> AlignStr {
     let state = unsafe { template_html_state(builder_ptr) };
+    if state.len != 0 && !validate_utf8(unsafe { core::slice::from_raw_parts(state.ptr, state.len) }) {
+        template_html_abort("template html builder payload is not utf-8");
+    }
     let builder = unsafe { &mut *builder_ptr };
     let ptr = state.ptr;
     let len = i64::try_from(state.len)
@@ -15174,29 +15823,7 @@ fn form_encode_expanded_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]
     if sparse_expansion(data.len(), remaining.len()) {
         return escaped_sparse_into::<false, true>(data, remaining);
     }
-    form_encode_into(data, remaining);
-}
-
-/// Write `data` form-urlencoded into `out` (exactly [`form_encoded_len`] bytes): space becomes `+`,
-/// every other non-unreserved byte becomes `%XX`.
-fn form_encode_into(data: &[u8], out: &mut [core::mem::MaybeUninit<u8>]) {
-    const HEX: [u8; 16] = *b"0123456789ABCDEF";
-    let mut o = 0;
-    for &b in data {
-        if b == b' ' {
-            out[o].write(b'+');
-            o += 1;
-        } else if is_unreserved(b) {
-            out[o].write(b);
-            o += 1;
-        } else {
-            out[o].write(b'%');
-            out[o + 1].write(HEX[(b >> 4) as usize]);
-            out[o + 2].write(HEX[(b & 0x0f) as usize]);
-            o += 3;
-        }
-    }
-    assert_eq!(o, out.len(), "form destination length mismatch");
+    percent_encode_into::<false, true>(data, remaining);
 }
 
 /// Decode `application/x-www-form-urlencoded`: `+` is a space, `%XX` is a byte, everything else
@@ -18182,7 +18809,7 @@ pub unsafe extern "C" fn align_rt_command_run(c: *mut Command, out: *mut *mut Ru
     };
     let stdout = stdout.into_vec();
     let stderr = stderr.into_vec();
-    if std::str::from_utf8(&stdout).is_err() || std::str::from_utf8(&stderr).is_err() {
+    if !validate_utf8(&stdout) || !validate_utf8(&stderr) {
         return AL_INVALID;
     }
     shell.status = code;
@@ -18329,41 +18956,109 @@ pub unsafe extern "C" fn align_rt_run_bytes_free(o: *mut RunBytes) {
     }
 }
 
-/// A bump allocator (`docs/impl/06-runtime-std.md` §3). Memory is carved from a list of
-/// fixed-size chunks; individual allocations are never freed — the whole arena is
-/// released at once by [`align_rt_arena_end`]. Chunk buffers are heap-stable (the outer
-/// `Vec` growing never moves an inner buffer), so returned pointers stay valid until end.
-enum ArenaChunk {
-    Zeroed(Vec<u8>),
-    Uninit(Vec<core::mem::MaybeUninit<u8>>),
+/// The beginning of each block which an arena or a task group has allocated. The bytes which the
+/// block hands out follow it.
+#[repr(C, align(16))]
+struct BlockHeader {
+    /// The block which was allocated before this one, or null.
+    before: *mut BlockHeader,
+    /// The whole allocation, with this header.
+    size: usize,
 }
 
-impl ArenaChunk {
+const BLOCK_HEADER: usize = core::mem::size_of::<BlockHeader>();
+
+/// The blocks of an arena or a task group (`docs/impl/06-runtime-std.md` §3), each of which names
+/// the one before it. A block never moves, and all are released together.
+struct Blocks {
+    last: *mut BlockHeader,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The blocks which this thread allocated for arenas and task groups and has not freed. A test of one
+    /// thread reads it around what it does, in every build of the tests.
+    static ARENA_BLOCKS_LIVE: core::cell::Cell<isize> = const { core::cell::Cell::new(0) };
+}
+
+impl Blocks {
+    const EMPTY: Self = Self { last: core::ptr::null_mut() };
+
+    /// Allocate a block of `size` bytes, which hold the header and what the block hands out. The
+    /// latter begins at the result and is zero if asked for.
+    fn add(&mut self, size: usize, zeroed: bool) -> *mut u8 {
+        let layout = match std::alloc::Layout::from_size_align(size, core::mem::align_of::<BlockHeader>()) {
+            Ok(layout) if size > BLOCK_HEADER => layout,
+            _ => align_rt_alloc_size_fail(),
+        };
+        // The allocator has zeroed pages for a large block. Clearing it here would touch them all.
+        // SAFETY: the layout is not empty.
+        let block = unsafe { if zeroed { std::alloc::alloc_zeroed(layout) } else { std::alloc::alloc(layout) } };
+        if block.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let header = block.cast::<BlockHeader>();
+        // SAFETY: the allocation is aligned for a header and larger than one.
+        let first = unsafe {
+            header.write(BlockHeader { before: self.last, size });
+            header.add(1).cast()
+        };
+        self.last = header;
+        #[cfg(test)]
+        ARENA_BLOCKS_LIVE.with(|live| live.set(live.get() + 1));
+        first
+    }
+
+    /// Release every block.
+    fn clear(&mut self) {
+        while !self.last.is_null() {
+            let block = self.last;
+            // SAFETY: `add` made this block with this layout, and nothing else releases it.
+            unsafe {
+                let BlockHeader { before, size } = block.read();
+                self.last = before;
+                let layout = std::alloc::Layout::from_size_align_unchecked(size, core::mem::align_of::<BlockHeader>());
+                std::alloc::dealloc(block.cast(), layout);
+            }
+            // A block may outlive the thread-local of the thread which ends.
+            #[cfg(test)]
+            let _ = ARENA_BLOCKS_LIVE.try_with(|live| live.set(live.get() - 1));
+        }
+    }
+
+    /// The bytes which each block hands out, in the order of their allocation.
+    #[cfg(test)]
+    fn ranges(&self) -> Vec<(usize, usize)> {
+        let (mut ranges, mut block) = (Vec::new(), self.last.cast_const());
+        while !block.is_null() {
+            let BlockHeader { before, size } = unsafe { block.read() };
+            ranges.push((block.addr() + BLOCK_HEADER, size - BLOCK_HEADER));
+            block = before;
+        }
+        ranges.reverse();
+        ranges
+    }
+
+    /// The size of each allocation, in their order.
+    #[cfg(test)]
+    fn sizes(&self) -> Vec<usize> {
+        self.ranges().into_iter().map(|(_, len)| len + BLOCK_HEADER).collect()
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
-        match self {
-            ArenaChunk::Zeroed(data) => data.len(),
-            ArenaChunk::Uninit(data) => data.len(),
-        }
+        self.ranges().len()
     }
 
-    fn as_ptr(&self) -> *const u8 {
-        match self {
-            ArenaChunk::Zeroed(data) => data.as_ptr(),
-            ArenaChunk::Uninit(data) => data.as_ptr().cast::<u8>(),
-        }
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.last.is_null()
     }
+}
 
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        match self {
-            ArenaChunk::Zeroed(data) => data.as_mut_ptr(),
-            ArenaChunk::Uninit(data) => data.as_mut_ptr().cast::<u8>(),
-        }
-    }
-
-    /// Whether bytes at and after the arena's monotonic bump cursor are still untouched zeroes.
-    /// Previously allocated prefixes may be dirty; reset drops every chunk instead of rewinding it.
-    fn unused_suffix_is_zeroed(&self) -> bool {
-        matches!(self, ArenaChunk::Zeroed(_))
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -18378,13 +19073,17 @@ enum ArenaResource {
 }
 
 pub struct Arena {
-    // Chunk capacity is raw backing storage, not an initialized byte slice. Individual allocation
-    // classes decide whether the requested range must be zeroed; spare capacity is never exposed.
-    chunks: Vec<ArenaChunk>,
-    /// Byte offset into the last chunk.
-    off: usize,
+    bump: Bump,
+    /// Every block but the first, which follows this header: in the same C allocation, or in
+    /// the frame which holds both.
+    blocks: Blocks,
     /// Storage outside the bump allocator, tied to the same reset/end boundary.
     resources: Vec<ArenaResource>,
+    /// The bytes of the first block, which follows this header.
+    first: u32,
+    /// The header and its first block lie in the frame of the function which opened the arena.
+    /// The end of the arena leaves them alone.
+    framed: bool,
 }
 
 impl Arena {
@@ -18401,138 +19100,216 @@ impl Arena {
     }
 }
 
+/// An arena whose active block has fewer free bytes, as a new one has, gets the text of a JSON
+/// string by way of the frame, unless they are as many as the rest of the input.
+const JSON_ARENA_ROOM: usize = 512;
+/// The bytes of a frame which the text of a JSON string is read into.
+const JSON_TEXT_ROOM: usize = 4096;
 const CHUNK: usize = 64 * 1024;
-const TG_FIRST_CHUNK: usize = 1024;
+/// An arena header with its first block.
+const ARENA_BYTES: usize = 256;
+const ARENA_FIRST: usize = ARENA_BYTES - core::mem::size_of::<Arena>();
+#[repr(C, align(16))]
+struct ArenaStorage {
+    header: Arena,
+    first: [core::mem::MaybeUninit<u8>; ARENA_FIRST],
+}
+
+impl Arena {
+    /// The unused first block of `first` bytes, which is never initialized.
+    ///
+    /// # Safety
+    /// `header` must point to an allocation which holds this header and then that many bytes.
+    /// The block pointer comes from the allocation, not from a reference to the header, so later
+    /// header borrows do not affect it.
+    unsafe fn first_bump(header: *mut Self, first: u32) -> Bump {
+        let block = unsafe { header.add(1) }.cast::<u8>();
+        Bump { block, len: usize::try_from(first).unwrap_or(0), off: 0, zeroed: false }
+    }
+
+    /// Write the header of an arena whose first block has `first` bytes.
+    ///
+    /// # Safety
+    /// As [`Arena::first_bump`], and `header` must be valid for writing.
+    unsafe fn open(header: *mut Self, first: u32, framed: bool) -> *mut Self {
+        unsafe {
+            header.write(Self { bump: Self::first_bump(header, first), blocks: Blocks::EMPTY, resources: Vec::new(), first, framed });
+        }
+        header
+    }
+}
+const _: () = assert!(core::mem::size_of::<ArenaStorage>() == ARENA_BYTES);
+
+const FIRST_CHUNK: usize = 1024;
 const TG_MAX_FLOOR: usize = 16 * 1024;
 
-// The caller owns the descriptors. Allocations may be in use on other threads,
-// so access only the descriptors and unused suffixes of their backing storage.
-trait ArenaChunks {
-    fn descriptors(&mut self) -> &mut [ArenaChunk];
-    fn push_chunk(&mut self, chunk: ArenaChunk);
+/// The active block of an arena or a task group. Its owner keeps the block alive. Allocations may be
+/// in use on other threads, so only the unused bytes behind the cursor are ever touched.
+struct Bump {
+    block: *mut u8,
+    len: usize,
+    off: usize,
+    /// The unused bytes are still zero, as the C allocator returned them.
+    zeroed: bool,
+}
 
-    fn alloc_class<const FIRST: usize>(
+impl Bump {
+    /// No active block.
+    const EMPTY: Self = Self { block: core::ptr::null_mut(), len: 0, off: 0, zeroed: false };
+
+    /// Each request gets its own aligned range, which stays in place until the owner drops its
+    /// blocks.
+    #[inline]
+    fn alloc<const MAX_FLOOR: usize>(
         &mut self,
-        cursor: &mut usize,
         size: usize,
         align: usize,
         zeroed: bool,
+        blocks: &mut Blocks,
     ) -> *mut u8 {
         // The bit-trick below requires a power-of-two alignment; normalize so a future
         // ABI passing odd alignments stays correct.
         let align = align.max(1).next_power_of_two();
         if size == 0 {
-            // Zero-size fast path: return a canonical dangling pointer without touching chunk
-            // storage at all -- no chunk is fetched (a size-0 request must never trigger a fresh
-            // 64 KiB zeroed `CHUNK` allocation) and the bump cursor (`cursor`) is not advanced,
-            // so it can never collide with a real allocation that follows. `align` itself (a
-            // nonzero power of two after normalization above) is used as the pointer value: it is
-            // trivially non-null and trivially aligned to `align` (a number is always a multiple
-            // of itself). This is safe precisely because a 0-byte allocation carries no bytes --
-            // codegen never emits a load/store through it (mirrors Rust's own
-            // `NonNull::dangling()` convention for zero-sized types). Distinct from the rejected
-            // "arena pool + re-zero" idea: this path never reuses or pools chunk memory, it simply
-            // never allocates any for a request that needs zero bytes.
+            // Codegen never loads or stores through a pointer to zero bytes, so any aligned
+            // non-null value will do, as with `NonNull::dangling()`. No block is fetched and the
+            // cursor stays.
             return align as *mut u8;
         }
-        let need = size;
-        // Align against the chunk's *absolute* base address, not the chunk-relative
-        // offset: a `Vec<u8>` buffer is only guaranteed 1-byte aligned, so a multiple of
-        // `align` measured from the chunk start need not be an aligned address. Returning
-        // an unaligned pointer is UB for the typed loads/stores codegen emits.
-        let aligned_off = |base: usize, off: usize| -> usize {
-            let addr = (base + off + align - 1) & !(align - 1);
-            addr - base
-        };
-        let mut floor = FIRST;
-        if let Some(chunk) = self.descriptors().last_mut() {
-            let off = aligned_off(chunk.as_ptr() as usize, *cursor);
-            if off + need <= chunk.len() {
-                let zero_spare = chunk.unused_suffix_is_zeroed();
-                let ptr = unsafe { chunk.as_mut_ptr().add(off) };
-                *cursor = off + need;
-                if zeroed && !zero_spare {
-                    unsafe { core::ptr::write_bytes(ptr, 0, size) };
-                }
-                return ptr;
+        // Align the absolute address. A block is only as aligned as the C allocator makes it.
+        let skip = (self.block.addr() + self.off).wrapping_neg() & (align - 1);
+        if let Some(need) = size.checked_add(skip)
+            && need <= self.len - self.off
+        {
+            // SAFETY: the range lies in the unused part of the active block.
+            let ptr = unsafe { self.block.add(self.off + skip) };
+            self.off += need;
+            if zeroed && !self.zeroed {
+                unsafe { core::ptr::write_bytes(ptr, 0, size) };
             }
-            // Task groups often need only a few slots. Grow from the active block
-            // on a miss, ignoring intervening spills. Ordinary arenas stay at CHUNK.
-            if FIRST < CHUNK {
-                floor = chunk.len().saturating_mul(4).min(TG_MAX_FLOOR);
-            }
+            return ptr;
         }
-        // A fresh chunk: size it so an aligned `need` always fits (+align worst case).
-        let Some(cap) = need.checked_add(align) else {
+        self.alloc_in_new_block::<MAX_FLOOR>(size, align, zeroed, blocks)
+    }
+
+    #[inline(never)]
+    fn alloc_in_new_block<const MAX_FLOOR: usize>(
+        &mut self,
+        size: usize,
+        align: usize,
+        zeroed: bool,
+        blocks: &mut Blocks,
+    ) -> *mut u8 {
+        // Size the block so that an aligned range always fits behind its header.
+        let Some(need) = size.checked_add(align).and_then(|need| need.checked_add(BLOCK_HEADER)) else {
             align_rt_alloc_size_fail();
         };
-        let cap = floor.max(cap);
-        let chunk = if zeroed {
-            // Preserve the platform allocator's lazy-zero/calloc behavior for a fresh large
-            // conservative allocation. An explicit exact-range memset here would fault every page.
-            ArenaChunk::Zeroed(vec![0u8; cap])
+        // A large request gets a block of its own. The active block keeps its cursor, so the unused
+        // rest of it is not stranded.
+        let large = size >= CHUNK;
+        let len = if large {
+            need
         } else {
-            let mut data = Vec::<core::mem::MaybeUninit<u8>>::with_capacity(cap);
-            // `MaybeUninit<u8>` has no initialization invariant, so publishing this logical length
-            // is sound and performs no blanket memset of the fresh chunk.
-            unsafe { data.set_len(cap) };
-            ArenaChunk::Uninit(data)
+            // Most arenas and task groups need only a few slots, so grow from the active block.
+            // The next size which fits leaves room for a header or a neighbour.
+            let mut floor = (self.len + BLOCK_HEADER).saturating_mul(4).clamp(FIRST_CHUNK, MAX_FLOOR);
+            while floor < need && floor < MAX_FLOOR {
+                floor = (floor * 4).min(MAX_FLOOR);
+            }
+            floor.max(need)
         };
-        // A large spill should not strand the ordinary block's unused suffix.
-        // Keep the active block last and its cursor intact. Moving Vec handles
-        // does not move their backing allocations or expose uninitialized bytes.
-        self.push_chunk(chunk);
-        let chunks = self.descriptors();
-        let previous = chunks.len() - 1;
-        let chunk = &mut chunks[previous];
-        let off = aligned_off(chunk.as_ptr() as usize, 0);
-        let ptr = unsafe { chunk.as_mut_ptr().add(off) };
-        if need >= CHUNK && previous != 0 {
-            chunks.swap(previous - 1, previous);
-        } else {
-            *cursor = off + need;
+        let block = blocks.add(len, zeroed);
+        let skip = block.addr().wrapping_neg() & (align - 1);
+        // SAFETY: `skip < align`, and the block holds `size + align` bytes.
+        let ptr = unsafe { block.add(skip) };
+        if !large {
+            *self = Self { block, len: len - BLOCK_HEADER, off: skip + size, zeroed };
         }
         ptr
     }
 }
 
-impl ArenaChunks for Vec<ArenaChunk> {
-    fn descriptors(&mut self) -> &mut [ArenaChunk] {
-        self
+#[cfg(test)]
+impl Arena {
+    fn first_block(&self) -> usize {
+        core::ptr::from_ref(self).addr() + core::mem::size_of::<Self>()
     }
 
-    fn push_chunk(&mut self, chunk: ArenaChunk) {
-        self.push(chunk);
+    fn holds(&self, ptr: *const u8, len: usize) -> bool {
+        let first = (self.first_block(), usize::try_from(self.first).unwrap_or(0));
+        self.blocks.ranges().into_iter().chain([first]).any(|(start, size)| {
+            ptr.addr() >= start && ptr.addr().checked_add(len).is_some_and(|end| end <= start + size)
+        })
     }
 }
 
 impl Arena {
-    fn alloc_class<const FIRST: usize>(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
-        self.chunks.alloc_class::<FIRST>(&mut self.off, size, align, zeroed)
+    #[inline]
+    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+        self.bump.alloc::<CHUNK>(size, align, zeroed, &mut self.blocks)
+    }
+
+    /// The free bytes of the active block. A caller which writes there and then allocates what it
+    /// wrote, with an alignment of one, gets the same bytes if they fit. The pointer to their
+    /// beginning comes from the block, so it may read what was written through the slice.
+    fn spare(&mut self) -> (*const u8, &mut [core::mem::MaybeUninit<u8>]) {
+        self.bump.zeroed = false;
+        let free = self.bump.len - self.bump.off;
+        if free == 0 {
+            return (core::ptr::null(), &mut []);
+        }
+        // SAFETY: the range is the unused part of the active block, which nobody else has.
+        unsafe {
+            let start = self.bump.block.add(self.bump.off);
+            (start, core::slice::from_raw_parts_mut(start.cast(), free))
+        }
     }
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
     fn alloc_uninit(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class::<CHUNK>(size, align, false)
+        self.alloc_class(size, align, false)
     }
 
     /// Conservative allocation class: initialize exactly the requested range, never the chunk's
     /// untouched spare capacity.
     fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class::<CHUNK>(size, align, true)
+        self.alloc_class(size, align, true)
     }
 }
 
 /// Open a new arena. The returned handle is freed by [`align_rt_arena_end`].
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_arena_begin() -> *mut Arena {
-    Box::into_raw(Box::new(Arena { chunks: Vec::new(), off: 0, resources: Vec::new() }))
+    let storage = Box::into_raw(Box::<ArenaStorage>::new_uninit()).cast::<Arena>();
+    // SAFETY: the fresh allocation holds the header and the first block.
+    unsafe { Arena::open(storage, u32::try_from(ARENA_FIRST).unwrap_or(0), false) }
+}
+
+/// Open a new arena in `bytes` bytes of the frame of the caller: the header, and the rest as the
+/// first block. [`align_rt_arena_end`] ends it and leaves the storage alone. Storage which cannot
+/// hold a header gives an arena of its own, as [`align_rt_arena_begin`] does.
+///
+/// # Safety
+/// `storage` must be null or valid for writing `bytes` bytes, and must stay in place until the
+/// arena has ended.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_arena_begin_frame(storage: *mut u8, bytes: i64) -> *mut Arena {
+    let first = usize::try_from(bytes)
+        .ok()
+        .and_then(|bytes| bytes.checked_sub(core::mem::size_of::<Arena>()))
+        .and_then(|first| u32::try_from(first).ok());
+    let (Some(first), true) = (first, !storage.is_null() && storage.addr().is_multiple_of(core::mem::align_of::<Arena>())) else {
+        return align_rt_arena_begin();
+    };
+    // SAFETY: the caller provides `bytes` bytes, which hold the header and `first` bytes more.
+    unsafe { Arena::open(storage.cast(), first, true) }
 }
 
 /// Bump-allocate `size` bytes (with `align`) from the arena.
 ///
 /// # Safety
-/// `arena` must be null or a valid pointer returned by [`align_rt_arena_begin`] and not yet ended.
+/// `arena` must be null or a valid pointer returned by [`align_rt_arena_begin`] or
+/// [`align_rt_arena_begin_frame`] and not yet ended.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, align: i64) -> *mut u8 {
     // Null-safe like every other runtime entry point: a null arena handle must not be dereferenced.
@@ -18559,29 +19336,38 @@ pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, alig
 /// Bulk-release every allocation, keeping the arena for reuse.
 ///
 /// # Safety
-/// `arena` must be a non-null, valid pointer returned by [`align_rt_arena_begin`] and not yet
-/// ended; no allocation from it may still be in use afterward (they are all released).
+/// `arena` must be a non-null, valid pointer returned by [`align_rt_arena_begin`] or
+/// [`align_rt_arena_begin_frame`] and not yet ended; no allocation from it may still be in use
+/// afterward (they are all released).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_reset(arena: *mut Arena) {
+    let bump = unsafe { Arena::first_bump(arena, (*arena).first) };
     let arena = unsafe { &mut *arena };
     arena.release_resources();
-    arena.chunks.clear();
-    arena.off = 0;
+    arena.blocks.clear();
+    arena.bump = bump;
 }
 
 /// Release every allocation and the arena itself.
 ///
 /// # Safety
-/// `arena` must be a non-null pointer returned by [`align_rt_arena_begin`] and not yet ended; this
-/// call consumes it (frees the `Arena` object), so `arena` must not be used again afterward.
+/// `arena` must be a non-null pointer returned by [`align_rt_arena_begin`] or
+/// [`align_rt_arena_begin_frame`] and not yet ended. This call consumes it: it drops the header,
+/// and frees it unless it lies in the frame of its function, so `arena` must not be used again
+/// afterward.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_arena_end(arena: *mut Arena) {
-    let mut arena = unsafe { Box::from_raw(arena) };
     // Release every `fs.read_file_view` mapping before the arena's own memory is dropped. This is the
     // munmap path for *all* arena exits — the block end, an early `return`, and `?` all lower to
     // `ArenaEnd(handle)` (`align_mir::emit_exit_cleanup`), which codegen lowers to this call.
-    arena.release_resources();
-    drop(arena);
+    unsafe {
+        (*arena).release_resources();
+        let framed = (*arena).framed;
+        core::ptr::drop_in_place(arena);
+        if !framed {
+            drop(Box::from_raw(arena.cast::<core::mem::MaybeUninit<ArenaStorage>>()));
+        }
+    }
 }
 
 // Structured tasks publish initialized descriptors at spawn. Only the caller touches the group
@@ -18759,26 +19545,10 @@ impl TgGeneration {
     }
 }
 
-// Only private slots use this cursor. Task groups never register mappings or
-// document resources and usually need just one chunk.
-type TaskChunks = TgEntries<ArenaChunk, Vec<ArenaChunk>>;
-
-impl ArenaChunks for TaskChunks {
-    fn descriptors(&mut self) -> &mut [ArenaChunk] {
-        match self {
-            Self::Inline(first) => first.as_mut_slice(),
-            Self::Heap(items) => items,
-        }
-    }
-
-    fn push_chunk(&mut self, chunk: ArenaChunk) {
-        self.push(chunk, Vec::push);
-    }
-}
-
 pub struct TaskGroup {
-    chunks: TaskChunks,
-    off: usize,
+    // Only private slots use this cursor and its blocks.
+    blocks: Blocks,
+    bump: Bump,
     // Caller-owned records survive waits; workers only touch the separately allocated slots.
     result_cleanup: TgEntries<TgCleanup, Vec<TgCleanup>>,
     generation: Option<std::sync::Arc<TgGeneration>>,
@@ -18788,8 +19558,8 @@ pub struct TaskGroup {
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_tg_begin() -> *mut TaskGroup {
     Box::into_raw(Box::new(TaskGroup {
-        chunks: TaskChunks::default(),
-        off: 0,
+        blocks: Blocks::EMPTY,
+        bump: Bump::EMPTY,
         generation: None,
         result_cleanup: TgEntries::default(),
     }))
@@ -18807,7 +19577,7 @@ pub unsafe extern "C" fn align_rt_tg_alloc(tg: *mut TaskGroup, size: i64, align:
     let Ok(size_u) = safe_len(size) else { return core::ptr::null_mut() };
     let Ok(align_u) = safe_len(align) else { return core::ptr::null_mut() };
     let tg = unsafe { &mut *tg };
-    tg.chunks.alloc_class::<TG_FIRST_CHUNK>(&mut tg.off, size_u, align_u, true)
+    tg.bump.alloc::<TG_MAX_FLOOR>(size_u, align_u, true, &mut tg.blocks)
 }
 
 /// Publish one fully initialized task for execution before returning to the caller.
@@ -20343,10 +21113,14 @@ unsafe fn array_builder_free_strings_value(b: ArrayBuilder) {
         let base = b.data as *const AlignStr;
         for i in 0..b.len {
             let entry = unsafe { core::ptr::read_unaligned(base.add(i)) };
+            #[cfg(feature = "alloc-count")]
+            requested_live_remove(0, entry.ptr as *mut u8);
             unsafe { owned_raw_free(entry.ptr as *mut u8) };
             #[cfg(test)]
             LIVE_ARRAY_BUILDER_STRINGS.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(feature = "alloc-count")]
+        requested_live_remove(0, b.data);
         unsafe { owned_raw_free(b.data) };
     }
 }
@@ -20716,38 +21490,82 @@ pub unsafe extern "C" fn align_rt_crypto_random(b: *mut Buffer) {
 // ---------------------------------------------------------------------------------------------
 // std.crypto — sha1 / sha256 / sha512 via OpenSSL libcrypto (EVP). The keystone-library
 // strategy (crypto.md): reuse the existing engine rather than self-host a hash. All three
-// digests share one wrapper over the EVP one-shot digest `EVP_Q_digest` (OpenSSL >= 3.0), which
-// fetches the algorithm by name and hashes the whole input in a single call — no `EVP_MD_CTX`
-// lifecycle to leak. The driver always links `-lcrypto` (crypto.md: a universal system lib in the
+// digests share one wrapper over the EVP one-shot digest `EVP_Digest`, which hashes the whole
+// input in a single call — no `EVP_MD_CTX` lifecycle to leak. Each algorithm is fetched by name
+// once per process (OpenSSL >= 3.0). The driver always links `-lcrypto` (crypto.md: a universal system lib in the
 // `-lz`/`-lzstd` always-link class). A digest failure here has no valid-input case (hashing any
 // byte string succeeds) — an `rc != 1` is an engine/programming error and **aborts** (the
 // total-or-abort class, like `rand.sample`'s bounds check), never a silent wrong digest.
 // ---------------------------------------------------------------------------------------------
 
 /// Longest EVP digest (`EVP_MAX_MD_SIZE` in `openssl/evp.h` — SHA-512's 64 bytes). The output
-/// buffer is sized to this so `EVP_Q_digest` can never overrun it, whatever algorithm is named.
+/// buffer is sized to this so `EVP_Digest` can never overrun it, whatever algorithm is named.
 const EVP_MAX_MD_SIZE: usize = 64;
 
 #[link(name = "crypto")]
 unsafe extern "C" {
-    /// `EVP_Q_digest(libctx, name, propq, data, datalen, md, mdlen)` — one-shot message digest
-    /// (OpenSSL >= 3.0). Fetches the digest named `name` (e.g. `"SHA256"`), hashes `datalen` bytes
-    /// at `data`, writes the digest to `md` and its length to `*mdlen`. Returns `1` on success, `0`
-    /// on failure. `libctx`/`propq` are null for the default library context / no property query.
-    fn EVP_Q_digest(
-        libctx: *mut c_void,
-        name: *const c_char,
-        propq: *const c_char,
+    /// `EVP_MD_fetch(libctx, algorithm, properties)` — fetch a digest implementation by name
+    /// (`"SHA256"`). Null `libctx`/`properties` are the default context and no property query.
+    fn EVP_MD_fetch(libctx: *mut c_void, algorithm: *const c_char, properties: *const c_char) -> *mut c_void;
+    /// Free an `EVP_MD*` from [`EVP_MD_fetch`]. A null argument is a no-op.
+    fn EVP_MD_free(md: *mut c_void);
+    /// `EVP_Digest(data, count, md, size, type, impl)` — one-shot message digest. Writes the digest
+    /// to `md` and its length to `*size`. Returns `1` on success, `0` on failure.
+    fn EVP_Digest(
         data: *const c_void,
-        datalen: usize,
+        count: usize,
         md: *mut u8,
-        mdlen: *mut usize,
+        size: *mut c_uint,
+        kind: *const c_void,
+        engine: *mut c_void,
     ) -> c_int;
 }
 
-/// Shared one-shot EVP digest, param-swapped by `name` (`c"SHA1"` / `c"SHA256"` / `c"SHA512"`) and its expected
+/// An OpenSSL object which the process makes once and then only reads. Looking an algorithm up by
+/// name costs more than hashing a short input. The object lives until the process ends; OpenSSL
+/// counts the references its contexts take.
+struct Engine(core::sync::atomic::AtomicPtr<c_void>);
+
+impl Engine {
+    const fn new() -> Self {
+        Self(core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()))
+    }
+
+    /// The object, or null when `make` fails. A failure is not kept.
+    fn get(&self, make: impl FnOnce() -> *mut c_void, free: unsafe extern "C" fn(*mut c_void)) -> *mut c_void {
+        let ready = self.0.load(core::sync::atomic::Ordering::Acquire);
+        if !ready.is_null() {
+            return ready;
+        }
+        let made = make();
+        if made.is_null() {
+            return made;
+        }
+        use core::sync::atomic::Ordering::{AcqRel, Acquire};
+        match self.0.compare_exchange(core::ptr::null_mut(), made, AcqRel, Acquire) {
+            Ok(_) => made,
+            Err(first) => {
+                // Another thread published its object first.
+                unsafe { free(made) };
+                first
+            }
+        }
+    }
+}
+
+/// The SHA-256 implementation shared by the one-shot and incremental digests.
+fn sha256_engine() -> *mut c_void {
+    static ENGINE: Engine = Engine::new();
+    digest_engine(&ENGINE, c"SHA256")
+}
+
+fn digest_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
+    engine.get(|| unsafe { EVP_MD_fetch(core::ptr::null_mut(), name.as_ptr(), core::ptr::null()) }, EVP_MD_free)
+}
+
+/// Shared one-shot EVP digest, param-swapped by its fetched `kind` and its expected
 /// output length `expect_len` (20 / 32 / 64). Views the `{data_ptr, data_len}` byte argument (null /
-/// empty tolerated — the empty input is a valid, well-known hash), runs `EVP_Q_digest` into a stack
+/// empty tolerated — the empty input is a valid, well-known hash), runs `EVP_Digest` into a stack
 /// buffer, then copies the digest into a freshly heap-allocated owned `array<u8>` `{ptr, len}` (the
 /// caller's bound local `Drop`-frees it via `align_rt_free`, like `rand.sample`'s array).
 ///
@@ -20757,32 +21575,35 @@ unsafe extern "C" {
 ///
 /// # Safety
 /// `data_ptr`/`data_len` must be a valid `{ptr,len}` byte view (or null with a non-positive length);
-/// `name` must be a NUL-terminated OpenSSL digest name and `expect_len <= EVP_MAX_MD_SIZE`.
-unsafe fn crypto_digest(name: &core::ffi::CStr, expect_len: usize, data_ptr: *const u8, data_len: i64) -> AlignStr {
+/// `kind` must be null or a live fetched `EVP_MD` and `expect_len <= EVP_MAX_MD_SIZE`.
+unsafe fn crypto_digest(kind: *mut c_void, expect_len: usize, data_ptr: *const u8, data_len: i64) -> AlignStr {
     // `bytes_view` clamps null / out-of-range (32-bit) / negative to an empty slice — never
     // `from_raw_parts(null, 0)`, and its length is already a `usize` (no `as usize` truncation).
     let data = unsafe { bytes_view(data_ptr, data_len) };
     let mut md = [0u8; EVP_MAX_MD_SIZE];
-    let mut mdlen: usize = 0;
-    // An empty slice's `as_ptr()` is a non-null aligned dangling pointer; `datalen == 0` means
+    let mut mdlen: c_uint = 0;
+    // An empty slice's `as_ptr()` is a non-null aligned dangling pointer; `count == 0` means
     // OpenSSL never reads it, so the empty-input hash is well-defined.
-    let rc = unsafe {
-        EVP_Q_digest(
-            core::ptr::null_mut(),
-            name.as_ptr(),
-            core::ptr::null(),
-            data.as_ptr() as *const c_void,
-            data.len(),
-            md.as_mut_ptr(),
-            &mut mdlen,
-        )
+    let rc = if kind.is_null() {
+        0
+    } else {
+        unsafe {
+            EVP_Digest(
+                data.as_ptr() as *const c_void,
+                data.len(),
+                md.as_mut_ptr(),
+                &mut mdlen,
+                kind,
+                core::ptr::null_mut(),
+            )
+        }
     };
     if rc != 1 {
         panic_abort("crypto: EVP digest failed");
     }
     // Defensive: the digest length must be exactly what the caller's `array<u8>` type promises, so a
     // wrong-length digest can never underfill / over-read the allocation below.
-    if mdlen != expect_len {
+    if usize::try_from(mdlen) != Ok(expect_len) {
         panic_abort("crypto: EVP digest returned an unexpected length");
     }
     // Copy the digest into a fresh owned heap array (`expect_len > 0` -> non-null, or aborts on OOM).
@@ -20796,7 +21617,8 @@ unsafe fn crypto_digest(name: &core::ffi::CStr, expect_len: usize, data_ptr: *co
 /// data_ptr/data_len must describe a valid byte view, as for the other EVP digest operations.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_crypto_sha1(data_ptr: *const u8, data_len: i64) -> AlignStr {
-    unsafe { crypto_digest(c"SHA1",20,data_ptr,data_len) }
+    static ENGINE: Engine = Engine::new();
+    unsafe { crypto_digest(digest_engine(&ENGINE, c"SHA1"), 20, data_ptr, data_len) }
 }
 
 /// `crypto.sha256(data)` — the 32-byte SHA-256 digest of the byte view `data`, as an owned
@@ -20806,7 +21628,7 @@ pub unsafe extern "C" fn align_rt_crypto_sha1(data_ptr: *const u8, data_len: i64
 /// `data_ptr`/`data_len` must be a valid `{ptr,len}` byte view (or null with a non-positive length).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_crypto_sha256(data_ptr: *const u8, data_len: i64) -> AlignStr {
-    unsafe { crypto_digest(c"SHA256", 32, data_ptr, data_len) }
+    unsafe { crypto_digest(sha256_engine(), 32, data_ptr, data_len) }
 }
 
 /// `crypto.sha512(data)` — the 64-byte SHA-512 digest of the byte view `data`, as an owned
@@ -20816,38 +21638,36 @@ pub unsafe extern "C" fn align_rt_crypto_sha256(data_ptr: *const u8, data_len: i
 /// `data_ptr`/`data_len` must be a valid `{ptr,len}` byte view (or null with a non-positive length).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_crypto_sha512(data_ptr: *const u8, data_len: i64) -> AlignStr {
-    unsafe { crypto_digest(c"SHA512", 64, data_ptr, data_len) }
+    static ENGINE: Engine = Engine::new();
+    unsafe { crypto_digest(digest_engine(&ENGINE, c"SHA512"), 64, data_ptr, data_len) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // std.crypto (M11 Slice 3) — hmac_sha256 + hkdf_sha256 via OpenSSL libcrypto. The same
 // keystone-library strategy (crypto.md P5): borrow the constant-time-audited engine, own the
-// output. HMAC uses the EVP one-shot convenience `EVP_Q_mac` (OpenSSL >= 3.0 — no `EVP_MAC_CTX`
-// lifecycle to leak). HKDF uses the `EVP_KDF` provider path (`EVP_KDF_fetch("HKDF")` + an
-// `OSSL_PARAM` array; OpenSSL >= 3.0), which the crypto.md engine decision (>= 3.2 floor) covers.
+// output. HMAC copies one `EVP_MAC_CTX` made per process (OpenSSL >= 3.0). HKDF uses the `EVP_KDF`
+// provider path (`EVP_KDF_fetch("HKDF")` + an `OSSL_PARAM` array; OpenSSL >= 3.0), which the
+// crypto.md engine decision (>= 3.2 floor) covers.
 // ---------------------------------------------------------------------------------------------
 
 #[link(name = "crypto")]
 unsafe extern "C" {
-    /// `EVP_Q_mac(libctx, name, propq, subalg, params, key, keylen, data, datalen, out, outsize,
-    /// outlen)` — one-shot MAC (OpenSSL >= 3.0). `name` selects the MAC (`"HMAC"`); `subalg` selects
-    /// its sub-algorithm (the digest, `"SHA256"`). Writes the tag to `out` (capacity `outsize`) and
-    /// its length to `*outlen`. Returns the `out` pointer on success, `NULL` on failure. `libctx`/
-    /// `propq`/`params` are null for the default context / no property query / no extra params.
-    fn EVP_Q_mac(
-        libctx: *mut c_void,
-        name: *const c_char,
-        propq: *const c_char,
-        subalg: *const c_char,
-        params: *const OsslParam,
-        key: *const c_void,
-        keylen: usize,
-        data: *const u8,
-        datalen: usize,
-        out: *mut u8,
-        outsize: usize,
-        outlen: *mut usize,
-    ) -> *mut u8;
+    /// `EVP_MAC_fetch(libctx, algorithm, properties)` — fetch a MAC implementation by name
+    /// (`"HMAC"`). `NULL` on failure.
+    fn EVP_MAC_fetch(libctx: *mut c_void, algorithm: *const c_char, properties: *const c_char) -> *mut c_void;
+    /// Free an `EVP_MAC*`; a context keeps its own reference. A null argument is a no-op.
+    fn EVP_MAC_free(mac: *mut c_void);
+    /// `EVP_MAC_CTX_new(mac)` — a context without a key. `NULL` on failure.
+    fn EVP_MAC_CTX_new(mac: *mut c_void) -> *mut c_void;
+    /// Copy a context. `NULL` on failure.
+    fn EVP_MAC_CTX_dup(ctx: *const c_void) -> *mut c_void;
+    /// Free an `EVP_MAC_CTX*` and wipe the key it holds. A null argument is a no-op.
+    fn EVP_MAC_CTX_free(ctx: *mut c_void);
+    /// Set the parameters and the key. A null `key` keeps the present one, so it is never null here.
+    fn EVP_MAC_init(ctx: *mut c_void, key: *const u8, keylen: usize, params: *const OsslParam) -> c_int;
+    fn EVP_MAC_update(ctx: *mut c_void, data: *const u8, datalen: usize) -> c_int;
+    /// Write the tag to `out` (capacity `outsize`) and its length to `*outl`.
+    fn EVP_MAC_final(ctx: *mut c_void, out: *mut u8, outl: *mut usize, outsize: usize) -> c_int;
 
     /// `EVP_KDF_fetch(libctx, algorithm, properties)` — fetch a KDF implementation by name
     /// (`"HKDF"`). Returns a fetched `EVP_KDF*` (freed with [`EVP_KDF_free`]) or `NULL` on failure.
@@ -20937,10 +21757,33 @@ impl OsslParam {
     }
 }
 
+/// A context for HMAC-SHA-256 with a public key. It is only copied, and each copy gets its own key,
+/// so it never holds a secret. A strict FIPS provider rejects keys shorter than 14 bytes.
+fn hmac_sha256_engine() -> *mut c_void {
+    static ENGINE: Engine = Engine::new();
+    ENGINE.get(
+        || unsafe {
+            let mac = EVP_MAC_fetch(core::ptr::null_mut(), c"HMAC".as_ptr(), core::ptr::null());
+            if mac.is_null() {
+                return mac;
+            }
+            let ctx = EVP_MAC_CTX_new(mac);
+            EVP_MAC_free(mac);
+            let params = [OsslParam::utf8(c"digest", c"SHA256"), OsslParam::end()];
+            if !ctx.is_null() && EVP_MAC_init(ctx, [0_u8; 32].as_ptr(), 32, params.as_ptr()) != 1 {
+                EVP_MAC_CTX_free(ctx);
+                return core::ptr::null_mut();
+            }
+            ctx
+        },
+        EVP_MAC_CTX_free,
+    )
+}
+
 /// `crypto.hmac_sha256(key, data)` — the 32-byte HMAC-SHA-256 tag of the byte view `data` under
 /// `key`, as an owned `array<u8>` `{ptr,len}` (the `crypto.sha256` return shape; the bound local
-/// `Drop`-frees it). Empty `key` and empty `data` are both valid HMAC inputs. Wraps the EVP one-shot
-/// `EVP_Q_mac`. HMAC has no invalid-input case, so a NULL return (engine/programming error) or a tag
+/// `Drop`-frees it). Empty `key` and empty `data` are both valid HMAC inputs. Wraps `EVP_MAC`.
+/// HMAC has no invalid-input case, so a failure (engine/programming error) or a tag
 /// length != 32 **aborts** (the total-or-abort class, like `crypto.sha256`), never a silent wrong tag.
 ///
 /// # Safety
@@ -20959,23 +21802,18 @@ pub unsafe extern "C" fn align_rt_crypto_hmac_sha256(
     let data = unsafe { bytes_view(data_ptr, data_len) };
     let mut tag = [0u8; 32];
     let mut taglen: usize = 0;
-    let r = unsafe {
-        EVP_Q_mac(
-            core::ptr::null_mut(),
-            c"HMAC".as_ptr(),
-            core::ptr::null(),
-            c"SHA256".as_ptr(),
-            core::ptr::null(),
-            key.as_ptr() as *const c_void,
-            key.len(),
-            data.as_ptr(),
-            data.len(),
-            tag.as_mut_ptr(),
-            tag.len(),
-            &mut taglen,
-        )
+    // The slices are never null, also when empty, so `EVP_MAC_init` always takes the key.
+    let done = unsafe {
+        let template = hmac_sha256_engine();
+        let ctx = if template.is_null() { template } else { EVP_MAC_CTX_dup(template) };
+        let done = !ctx.is_null()
+            && EVP_MAC_init(ctx, key.as_ptr(), key.len(), core::ptr::null()) == 1
+            && EVP_MAC_update(ctx, data.as_ptr(), data.len()) == 1
+            && EVP_MAC_final(ctx, tag.as_mut_ptr(), &mut taglen, tag.len()) == 1;
+        EVP_MAC_CTX_free(ctx);
+        done
     };
-    if r.is_null() {
+    if !done {
         panic_abort("crypto: HMAC-SHA256 failed");
     }
     // Defensive: HMAC-SHA-256 is always 32 bytes; a mismatch would underfill the `array<u8>` the
@@ -20988,6 +21826,10 @@ pub unsafe extern "C" fn align_rt_crypto_hmac_sha256(
     AlignStr { ptr: out as *const u8, len: 32 }
 }
 
+fn kdf_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
+    engine.get(|| unsafe { EVP_KDF_fetch(core::ptr::null_mut(), name.as_ptr(), core::ptr::null()) }, EVP_KDF_free)
+}
+
 /// RFC 5869 `L` limit for HKDF-SHA-256: `255 * HashLen` = `255 * 32` = 8160 bytes. A requested output
 /// length above this is a caller error (`Error.Invalid`), rejected before any engine call.
 const HKDF_SHA256_MAX_LEN: i64 = 255 * 32;
@@ -20995,7 +21837,7 @@ const HKDF_SHA256_MAX_LEN: i64 = 255 * 32;
 /// Derive `len` bytes with HKDF-SHA-256 over `salt` / `ikm` / `info` (default extract-and-expand
 /// mode). Public param validation first (`len` in `1..=8160`), then the `EVP_KDF` provider path:
 /// `fetch("HKDF")` → `CTX_new` → `derive` with an `OSSL_PARAM` array (digest `"SHA256"`, `key` = ikm,
-/// `salt`, `info`). Frees the KDF + ctx on **every** path. Error split (crypto.md error policy):
+/// `salt`, `info`). Frees the ctx on **every** path. Error split (crypto.md error policy):
 /// - a genuine **engine** failure (`fetch` / `CTX_new` null, or the output allocation) → [`AL_CODE`];
 /// - a **param** rejection at `derive` (bad/rejected caller inputs) → [`AL_INVALID`].
 ///
@@ -21021,14 +21863,14 @@ fn hkdf_sha256_derive(salt: &[u8], ikm: &[u8], info: &[u8], len: i64) -> Result<
         OsslParam::end(),
     ];
 
-    let kdf = unsafe { EVP_KDF_fetch(core::ptr::null_mut(), c"HKDF".as_ptr(), core::ptr::null()) };
+    static ENGINE: Engine = Engine::new();
+    let kdf = kdf_engine(&ENGINE, c"HKDF");
     if kdf.is_null() {
         // The HKDF provider is unavailable — a genuine engine failure, not a caller error.
         return Err(AL_CODE);
     }
     let ctx = unsafe { EVP_KDF_CTX_new(kdf) };
     if ctx.is_null() {
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     // Own the exact-length output buffer via a fallible reserve (never `vec![0; len]`, which aborts
@@ -21036,14 +21878,12 @@ fn hkdf_sha256_derive(salt: &[u8], ikm: &[u8], info: &[u8], len: i64) -> Result<
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(out_len).is_err() {
         unsafe { EVP_KDF_CTX_free(ctx) };
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     buf.resize(out_len, 0);
     let rc = unsafe { EVP_KDF_derive(ctx, buf.as_mut_ptr(), out_len, params.as_ptr()) };
     // Free on every path (success and failure) — no leak.
     unsafe { EVP_KDF_CTX_free(ctx) };
-    unsafe { EVP_KDF_free(kdf) };
     if rc != 1 {
         // The engine rejected the (public-length-validated) params — a caller-input error.
         return Err(AL_INVALID);
@@ -21157,6 +21997,18 @@ unsafe extern "C" {
     fn OPENSSL_cleanse(ptr: *mut c_void, len: usize);
 }
 
+/// The process-wide slot of an AEAD cipher and its OpenSSL name.
+type AeadCipher = (&'static Engine, &'static core::ffi::CStr);
+
+static AES_256_GCM_ENGINE: Engine = Engine::new();
+static CHACHA20_POLY1305_ENGINE: Engine = Engine::new();
+const AES_256_GCM: AeadCipher = (&AES_256_GCM_ENGINE, c"AES-256-GCM");
+const CHACHA20_POLY1305: AeadCipher = (&CHACHA20_POLY1305_ENGINE, c"ChaCha20-Poly1305");
+
+fn cipher_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
+    engine.get(|| unsafe { EVP_CIPHER_fetch(core::ptr::null_mut(), name.as_ptr(), core::ptr::null()) }, EVP_CIPHER_free)
+}
+
 /// The engine steps of a seal, run with a live `ctx`/`cipher` — init, feed AAD, encrypt the whole
 /// plaintext into `out[..pt.len()]`, finalize, and append the 16-byte tag at `out[pt.len()..]`.
 /// Returns `true` only if every step succeeded and the stream AEAD produced exactly plaintext-length
@@ -21215,11 +22067,11 @@ unsafe fn aead_seal_run(
 }
 
 /// Seal (authenticated-encrypt) `pt` under `key`/`nonce` with associated data `aad`, param-swapped by
-/// the fetched `cipher_name`. Public validation first (P1): `key` == 32, `nonce` == 12, and `pt`/`aad`
+/// its cipher. Public validation first (P1): `key` == 32, `nonce` == 12, and `pt`/`aad`
 /// within the 1 GiB cap → else `Error.Invalid` (`AL_INVALID`) before any engine call. Then fetch the
-/// cipher, encrypt, and return the owned `ciphertext || tag` buffer. Frees the ctx + cipher on EVERY
+/// cipher, encrypt, and return the owned `ciphertext || tag` buffer. Frees the ctx on EVERY
 /// path. A seal failure *after* param validation is an engine error → `Error.Code` (`AL_CODE`).
-fn aead_seal(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], pt: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
+fn aead_seal((engine, name): AeadCipher, key: &[u8], nonce: &[u8], pt: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
     if key.len() != AEAD_KEY_LEN || nonce.len() != AEAD_NONCE_LEN {
         return Err(AL_INVALID);
     }
@@ -21232,13 +22084,12 @@ fn aead_seal(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], pt: &[u8],
     let pt_c = c_int::try_from(pt.len()).map_err(|_| AL_INVALID)?;
     let aad_c = c_int::try_from(aad.len()).map_err(|_| AL_INVALID)?;
 
-    let cipher = unsafe { EVP_CIPHER_fetch(core::ptr::null_mut(), cipher_name.as_ptr(), core::ptr::null()) };
+    let cipher = cipher_engine(engine, name);
     if cipher.is_null() {
         return Err(AL_CODE);
     }
     let ctx = unsafe { EVP_CIPHER_CTX_new() };
     if ctx.is_null() {
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_CODE);
     }
     // Own the exact-length output (ciphertext || tag) via a fallible reserve (never `vec![0; n]`,
@@ -21246,14 +22097,12 @@ fn aead_seal(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], pt: &[u8],
     let mut out: Vec<u8> = Vec::new();
     if out.try_reserve_exact(out_cap).is_err() {
         unsafe { EVP_CIPHER_CTX_free(ctx) };
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_CODE);
     }
     out.resize(out_cap, 0);
 
     let ok = unsafe { aead_seal_run(ctx, cipher, key, nonce, pt, aad, &mut out, pt_c, aad_c) };
     unsafe { EVP_CIPHER_CTX_free(ctx) };
-    unsafe { EVP_CIPHER_free(cipher) };
     if ok { Ok(out) } else { Err(AL_CODE) }
 }
 
@@ -21314,12 +22163,12 @@ unsafe fn aead_open_run(
 }
 
 /// Open (verify + authenticated-decrypt) the combined `ciphertext || tag` input `ct` under
-/// `key`/`nonce` with associated data `aad`, param-swapped by `cipher_name`. **All-or-nothing** (P2):
+/// `key`/`nonce` with associated data `aad`, param-swapped by its cipher. **All-or-nothing** (P2):
 /// on ANY failure — bad key/nonce length, a too-short/oversized input, an engine error, or (the
 /// common case) a tag mismatch — the staged plaintext is `OPENSSL_cleanse`d and freed, and the single
 /// opaque `Error.Invalid` (`AL_INVALID`) is returned; the failure modes are indistinguishable, and no
-/// unverified plaintext ever reaches the caller. Frees the ctx + cipher on EVERY path.
-fn aead_open(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
+/// unverified plaintext ever reaches the caller. Frees the ctx on EVERY path.
+fn aead_open((engine, name): AeadCipher, key: &[u8], nonce: &[u8], ct: &[u8], aad: &[u8]) -> Result<Vec<u8>, i32> {
     // Public validation (P1); every failure below is the single opaque `AL_INVALID` (P2).
     if key.len() != AEAD_KEY_LEN || nonce.len() != AEAD_NONCE_LEN {
         return Err(AL_INVALID);
@@ -21337,13 +22186,12 @@ fn aead_open(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], ct: &[u8],
     // `body` = the ciphertext, `tag` = the trailing 16 bytes.
     let (body, tag) = ct.split_at(body_len);
 
-    let cipher = unsafe { EVP_CIPHER_fetch(core::ptr::null_mut(), cipher_name.as_ptr(), core::ptr::null()) };
+    let cipher = cipher_engine(engine, name);
     if cipher.is_null() {
         return Err(AL_INVALID);
     }
     let ctx = unsafe { EVP_CIPHER_CTX_new() };
     if ctx.is_null() {
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_INVALID);
     }
     // Stage the WHOLE plaintext into an internal owned buffer (P2 — never streamed to the caller),
@@ -21351,14 +22199,12 @@ fn aead_open(cipher_name: &core::ffi::CStr, key: &[u8], nonce: &[u8], ct: &[u8],
     let mut plain: Vec<u8> = Vec::new();
     if plain.try_reserve_exact(body_len).is_err() {
         unsafe { EVP_CIPHER_CTX_free(ctx) };
-        unsafe { EVP_CIPHER_free(cipher) };
         return Err(AL_INVALID);
     }
     plain.resize(body_len, 0);
 
     let verified = unsafe { aead_open_run(ctx, cipher, key, nonce, body, aad, tag, &mut plain, body_c, aad_c) };
     unsafe { EVP_CIPHER_CTX_free(ctx) };
-    unsafe { EVP_CIPHER_free(cipher) };
 
     if verified {
         Ok(plain)
@@ -21395,7 +22241,7 @@ pub unsafe extern "C" fn align_rt_crypto_aes_gcm_seal(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let pt = unsafe { bytes_view(pt_ptr, pt_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_seal(c"AES-256-GCM", key, nonce, pt, aad), out) }
+    unsafe { publish_buffer(aead_seal(AES_256_GCM, key, nonce, pt, aad), out) }
 }
 
 /// `crypto.aes_gcm_open(key, nonce, ciphertext, aad)` — AES-256-GCM open (verify + decrypt) of a
@@ -21422,7 +22268,7 @@ pub unsafe extern "C" fn align_rt_crypto_aes_gcm_open(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let ct = unsafe { bytes_view(ct_ptr, ct_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_open(c"AES-256-GCM", key, nonce, ct, aad), out) }
+    unsafe { publish_buffer(aead_open(AES_256_GCM, key, nonce, ct, aad), out) }
 }
 
 /// `crypto.chacha20_poly1305_seal(key, nonce, plaintext, aad)` — ChaCha20-Poly1305 seal → an owned
@@ -21449,7 +22295,7 @@ pub unsafe extern "C" fn align_rt_crypto_chacha20_poly1305_seal(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let pt = unsafe { bytes_view(pt_ptr, pt_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_seal(c"ChaCha20-Poly1305", key, nonce, pt, aad), out) }
+    unsafe { publish_buffer(aead_seal(CHACHA20_POLY1305, key, nonce, pt, aad), out) }
 }
 
 /// `crypto.chacha20_poly1305_open(key, nonce, ciphertext, aad)` — ChaCha20-Poly1305 open of a combined
@@ -21476,7 +22322,7 @@ pub unsafe extern "C" fn align_rt_crypto_chacha20_poly1305_open(
     let nonce = unsafe { bytes_view(nonce_ptr, nonce_len) };
     let ct = unsafe { bytes_view(ct_ptr, ct_len) };
     let aad = unsafe { bytes_view(aad_ptr, aad_len) };
-    unsafe { publish_buffer(aead_open(c"ChaCha20-Poly1305", key, nonce, ct, aad), out) }
+    unsafe { publish_buffer(aead_open(CHACHA20_POLY1305, key, nonce, ct, aad), out) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -21507,7 +22353,7 @@ const ARGON2_MIN_OUT_LEN: i64 = 4;
 /// `parallelism` in `1..=2^24-1`; `t_cost` in `1..=2^32-1`; `m_cost` in `8*parallelism ..= 4 GiB-KiB`
 /// (the Argon2 minimum-memory rule + an OOM ceiling); `len` in `4 ..= 1 GiB`. Then the `EVP_KDF`
 /// provider path: `fetch("ARGON2ID")` → `CTX_new` → `derive` with an `OSSL_PARAM` array (octet
-/// `pass`/`salt`; `uint32` `iter`/`memcost`/`lanes`/`threads=1`). Frees the KDF + ctx on **every**
+/// `pass`/`salt`; `uint32` `iter`/`memcost`/`lanes`/`threads=1`). Frees the ctx on **every**
 /// path. Error split (crypto.md): a genuine **engine** failure (`fetch`/`CTX_new` null, or the output
 /// allocation) → [`AL_CODE`]; a **param** rejection at `derive` (e.g. a salt shorter than the RFC
 /// 8-byte Argon2 minimum, which is validated engine-side, not here) → [`AL_INVALID`], a single opaque
@@ -21552,14 +22398,14 @@ fn argon2id_derive(password: &[u8], salt: &[u8], m_cost: i64, t_cost: i64, paral
         OsslParam::end(),
     ];
 
-    let kdf = unsafe { EVP_KDF_fetch(core::ptr::null_mut(), c"ARGON2ID".as_ptr(), core::ptr::null()) };
+    static ENGINE: Engine = Engine::new();
+    let kdf = kdf_engine(&ENGINE, c"ARGON2ID");
     if kdf.is_null() {
         // The ARGON2ID provider is unavailable (OpenSSL < 3.2) — a genuine engine failure.
         return Err(AL_CODE);
     }
     let ctx = unsafe { EVP_KDF_CTX_new(kdf) };
     if ctx.is_null() {
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     // Own the exact-length output via a fallible reserve (never `vec![0; len]`, which aborts on OOM);
@@ -21567,14 +22413,12 @@ fn argon2id_derive(password: &[u8], salt: &[u8], m_cost: i64, t_cost: i64, paral
     let mut buf: Vec<u8> = Vec::new();
     if buf.try_reserve_exact(out_len).is_err() {
         unsafe { EVP_KDF_CTX_free(ctx) };
-        unsafe { EVP_KDF_free(kdf) };
         return Err(AL_CODE);
     }
     buf.resize(out_len, 0);
     let rc = unsafe { EVP_KDF_derive(ctx, buf.as_mut_ptr(), out_len, params.as_ptr()) };
     // Free on every path (success and failure) — no leak.
     unsafe { EVP_KDF_CTX_free(ctx) };
-    unsafe { EVP_KDF_free(kdf) };
     if rc != 1 {
         // The engine rejected the (public-validated) inputs — e.g. a salt shorter than the RFC
         // 8-byte Argon2 minimum. A caller-input error, mapped to a single opaque Error.Invalid.
@@ -23584,7 +24428,7 @@ impl HttpResponseDecoder {
         limit.min(HTTP_CLIENT_READ_CHUNK)
     }
 
-    /// SSE feeds one byte at a time, but payload-only framing may receive the remaining
+    /// SSE stops at every line end, but payload-only framing may receive the remaining
     /// source allowance into the already-owned scratch. Chunk framing keeps its existing
     /// receive policy so ahead-of-payload framing/error observation is unchanged.
     fn stream_sse_read_limit(&self, source_remaining: usize) -> usize {
@@ -24012,7 +24856,7 @@ pub unsafe extern "C" fn align_rt_http_resp_header(
     let want = unsafe { bytes_view(name_ptr, name_len) };
     for h in r.headers.as_slice() {
         let name = &r.buf[h.name_start..h.name_start + h.name_len];
-        if name.eq_ignore_ascii_case(want) {
+        if ascii_case_equal(name, want) {
             let vptr = unsafe { r.buf.as_ptr().add(h.value_start) };
             unsafe { *out = AlignStr { ptr: vptr, len: h.value_len as i64 } };
             return 1;
@@ -25872,7 +26716,7 @@ impl HttpReadStream {
             .is_some_and(|limit| self.decoder.streamed_body_len >= limit as u64)
     }
 
-    /// Advance the shared framing/transport owner once. SSE asks for one payload byte at a time so
+    /// Advance the shared framing/transport owner once. SSE asks for one payload byte at a line end so
     /// a blank-line publication cannot consume the following event; a zero output drives only HTTP
     /// framing at the exact SSE-work boundary, with one-byte wire reads preventing over-guard body
     /// co-reads.
@@ -25919,7 +26763,9 @@ impl HttpReadStream {
                         HttpBodyStep::Payload(written)
                     });
                 }
-                if written == output.len() {
+                // An empty output waits for the next payload byte. Framing which arrived in part
+                // is completed by further reads.
+                if written == output.len() && (written != 0 || self.decoder_needs_payload()) {
                     return Ok(if written == 0 {
                         HttpBodyStep::NeedPayload
                     } else {
@@ -26039,6 +26885,40 @@ impl HttpReadStream {
         }
     }
 
+    /// Append already received payload up to the next line end, chunk end or `allowance` to the
+    /// pending block. Such bytes publish nothing, so taking them together changes neither an event
+    /// boundary nor the result of a later failure. Zero leaves the next byte to the general step:
+    /// a line end, a possible byte order mark, chunk framing or an empty scratch.
+    fn take_sse_run(&mut self, allowance: usize) -> Result<usize, i32> {
+        if !self.decoder_needs_payload() {
+            return Ok(0);
+        }
+        let sse = self.sse.as_mut().ok_or(AL_INVALID)?;
+        if !sse.bom_decided || sse.skip_lf {
+            return Ok(0);
+        }
+        let received = &self.scratch[self.scratch_start..self.scratch_end];
+        let received = &received[..received.len().min(allowance)];
+        let run = memchr::memchr2(b'\r', b'\n', received).unwrap_or(received.len());
+        let Some(output) = sse.block.storage[sse.block.len..].get_mut(..run).filter(|_| run > 0) else {
+            return Ok(0);
+        };
+        let mut written = 0;
+        let consumed = match self.decoder.feed_stream(&received[..run], output, &mut written) {
+            Ok(consumed) => consumed,
+            Err(error) => return Err(self.fail_decode(error)),
+        };
+        // The decoder initialized the first `written` bytes of the spare block.
+        sse.block.len += written;
+        sse.line_has_content |= written > 0;
+        self.scratch_start += consumed;
+        if self.scratch_start == self.scratch_end {
+            self.scratch_start = 0;
+            self.scratch_end = 0;
+        }
+        Ok(written)
+    }
+
     fn next_sse(
         &mut self,
         output: &mut [core::mem::MaybeUninit<u8>],
@@ -26079,6 +26959,17 @@ impl HttpReadStream {
                 }
             }
 
+            match self.take_sse_run(allowance - processed) {
+                Ok(0) => {}
+                Ok(taken) => {
+                    processed += taken;
+                    continue;
+                }
+                Err(status) => {
+                    self.sse.as_mut().ok_or(AL_INVALID)?.discard_pending();
+                    return Err(status);
+                }
+            }
             let mut byte = [core::mem::MaybeUninit::<u8>::uninit(); 1];
             match self.read_body_step(&mut byte, usize::MAX, true, Some(allowance - processed)) {
                 Ok(HttpBodyStep::Payload(1)) => {
@@ -26368,9 +27259,7 @@ pub unsafe extern "C" fn align_rt_http_read_stream_header(
     };
     let bytes = stream.decoder.acc.as_slice();
     for header in head.headers.as_slice() {
-        if bytes[header.name_start..header.name_start + header.name_len]
-            .eq_ignore_ascii_case(name)
-        {
+        if ascii_case_equal(&bytes[header.name_start..header.name_start + header.name_len], name) {
             unsafe {
                 *out = AlignStr {
                     ptr: bytes.as_ptr().add(header.value_start),
@@ -28459,7 +29348,7 @@ pub unsafe extern "C" fn align_rt_http_ctx_header(
     let want = unsafe { bytes_view(name_ptr, name_len) };
     for h in &c.headers {
         let name = &c.buf[h.name_start..h.name_start + h.name_len];
-        if name.eq_ignore_ascii_case(want) {
+        if ascii_case_equal(name, want) {
             let vptr = unsafe { c.buf.as_ptr().add(h.value_start) };
             unsafe { *out = AlignStr { ptr: vptr, len: h.value_len as i64 } };
             return 1;
@@ -28548,7 +29437,7 @@ pub unsafe extern "C" fn align_rt_http_headers_count(
     let count = c
         .headers
         .iter()
-        .filter(|h| c.buf[h.name_start..h.name_start + h.name_len].eq_ignore_ascii_case(want))
+        .filter(|h| ascii_case_equal(&c.buf[h.name_start..h.name_start + h.name_len], want))
         .count();
     i64::try_from(count).unwrap_or_else(|_| panic_abort("http_headers.count: count exceeds i64"))
 }
@@ -28570,7 +29459,7 @@ pub unsafe extern "C" fn align_rt_http_headers_tokens_valid(
     };
     i32::from(c.headers.iter().all(|h| {
         let name = &c.buf[h.name_start..h.name_start + h.name_len];
-        if !name.eq_ignore_ascii_case(want) {
+        if !ascii_case_equal(name, want) {
             return true;
         }
         http_token_list_valid(&c.buf[h.value_start..h.value_start + h.value_len])
@@ -28642,7 +29531,7 @@ fn http_headers_contains_token_inner(
 ) -> i32 {
     for h in &c.headers {
         let name = &c.buf[h.name_start..h.name_start + h.name_len];
-        if !name.eq_ignore_ascii_case(want) {
+        if !ascii_case_equal(name, want) {
             continue;
         }
         let value = &c.buf[h.value_start..h.value_start + h.value_len];
@@ -30250,6 +31139,8 @@ const _: extern "C" fn(f32) -> i64 = align_rt_f32_text_len;
 const _: extern "C" fn(f64) -> i64 = align_rt_f64_text_len;
 const _: unsafe extern "C" fn(f32, *mut u8, i64) -> i64 = align_rt_f32_text_write;
 const _: unsafe extern "C" fn(f64, *mut u8, i64) -> i64 = align_rt_f64_text_write;
+const _: unsafe extern "C" fn(*const u8, i64, *mut f32) -> i32 = align_rt_f32_text_read;
+const _: unsafe extern "C" fn(*const u8, i64, *mut f64) -> i32 = align_rt_f64_text_read;
 const _: unsafe extern "C" fn(*const u8, i64, *mut i64) -> i32 = align_rt_str_parse_i64;
 const _: unsafe extern "C" fn(i32, *mut u32) -> i32 = align_rt_test_launch_recv_v1;
 const _: extern "C" fn(i32) -> i32 = align_rt_test_fd_cloexec_v1;
@@ -30535,6 +31426,58 @@ mod tests {
             runtime_only.is_empty(),
             "runtime exports with no codegen ABI registry row in runtime_abi.rs: {runtime_only:?}",
         );
+    }
+
+    #[test]
+    fn float_text_read_matches_the_nearest_value() {
+        fn f64_of(text: &str) -> Option<u64> {
+            let mut value = 7.0_f64;
+            let status = unsafe { align_rt_f64_text_read(text.as_ptr(), text.len() as i64, &mut value) };
+            assert!(status == 0 || (status == AL_INVALID && value == 7.0), "{text}");
+            (status == 0).then_some(value.to_bits())
+        }
+        fn f32_of(text: &str) -> Option<u32> {
+            let mut value = 7.0_f32;
+            let status = unsafe { align_rt_f32_text_read(text.as_ptr(), text.len() as i64, &mut value) };
+            assert!(status == 0 || (status == AL_INVALID && value == 7.0), "{text}");
+            (status == 0).then_some(value.to_bits())
+        }
+        let check = |text: &str| {
+            let wide = text.parse::<f64>().ok().filter(|value| value.is_finite()).map(f64::to_bits);
+            let narrow = text.parse::<f32>().ok().filter(|value| value.is_finite()).map(f32::to_bits);
+            assert_eq!(f64_of(text), wide, "{text}");
+            assert_eq!(f32_of(text), narrow, "{text}");
+        };
+        // The third is above a tie between two f32 values, but rounds to the tie as an f64.
+        for text in [
+            "0.3", "-0", "1.00000005960464477540", "1.7976931348623157e+308", "5e-324", "1e-400", "1e309",
+            "3.4028235e+38", "3.4028236e+38", "007.50", "1.", ".5", "+2", "1E5", "1e05",
+        ] {
+            check(text);
+        }
+        for text in ["", "-", "+", ".", "1.2.3", "1e", "1e+", "e5", " 1", "1 ", "0x1", "--1", "+-1", "1,5", "NaN", "inf"] {
+            assert_eq!((f64_of(text), f32_of(text)), (None, None), "{text}");
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let wide = f64::from_bits(state);
+            if wide.is_finite() {
+                check(&format!("{wide:e}"));
+                check(&format!("{:.*}", usize::from(state.to_le_bytes()[0] % 20), wide % 1e6));
+            }
+            let narrow = f32::from_bits(u32::try_from(state >> 32).unwrap());
+            if narrow.is_finite() {
+                assert_eq!(f32_of(&format!("{narrow}")), Some(narrow.to_bits()));
+            }
+        }
+        for (text, len) in [(core::ptr::null(), 1), (b"1".as_ptr(), -1)] {
+            let mut value = 7.0;
+            assert_eq!(unsafe { align_rt_f64_text_read(text, len, &mut value) }, AL_INVALID);
+            assert_eq!(value, 7.0);
+        }
     }
 
     #[cfg(feature = "alloc-count")]
@@ -30961,6 +31904,11 @@ mod tests {
             assert_eq!(&actual[1..1 + expected.len()], expected.as_bytes());
             assert_eq!(actual[0], 0xa5);
             assert!(actual[1 + expected.len()..].iter().all(|&byte| byte == 0xa5));
+            // A larger capacity is a bound and no room: the bytes after the text stay.
+            actual.fill(0xa5);
+            assert_eq!(write(value, actual[1..].as_mut_ptr(), length + 64), length, "{expected}");
+            assert_eq!(&actual[1..1 + expected.len()], expected.as_bytes());
+            assert!(actual[1 + expected.len()..].iter().all(|&byte| byte == 0xa5), "{expected}: wrote after the text");
 
             for capacity in [-1, 0, length - 1] {
                 actual.fill(0xa5);
@@ -34257,7 +35205,7 @@ mod tests {
                 p.pos += 1;
             } else {
                 loop {
-                    p.skip_value()?;
+                    p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH)?;
                     count = count.checked_add(1)?;
                     p.ws();
                     match p.peek() {
@@ -34869,6 +35817,18 @@ mod tests {
                 cases.push(v);
             }
         }
+        // Every length around the short blocks, with every byte to escape and those next to one in
+        // value at every position.
+        let near = [0x20, b'!', b'#', b'[', b']', 0x7f, 0x80, 0x9f, 0xa0, 0xa2, 0xdc, 0xff];
+        for n in 1..=36usize {
+            for pos in 0..n {
+                for byte in (0..0x20).chain([b'"', b'\\']).chain(near) {
+                    let mut v = vec![b'x'; n];
+                    v[pos] = byte;
+                    cases.push(v);
+                }
+            }
+        }
         // Single-hit-at-every-position sweep for a length that spans several full blocks: the hit
         // must be found at every offset, including exactly on and across the 16/32-byte boundaries.
         for pos in 0..96usize {
@@ -34881,8 +35841,8 @@ mod tests {
 
     #[test]
     fn json_body_growth_leaves_room_for_delimiters_within_limit() {
-        for write in [write_json_str_body as fn(&mut BuilderBuf, &[u8]), write_json_str_scalar] {
-            for len in [15, 16, 31, 32, 1024] {
+        for write in [(|buf, bytes| write_json_str_body(buf, bytes, 0)) as fn(&mut BuilderBuf, &[u8]), write_json_str_scalar] {
+            for len in [15, 16, 32, 63, 1024] {
                 let body = vec![b'a'; len];
                 let suffix = b"\"}]}";
                 let bytes = [b"\"".as_slice(), &body, suffix].concat();
@@ -34917,6 +35877,118 @@ mod tests {
                 assert_eq!(fits.as_slice(), &bytes[..len + 1]);
             }
         }
+        // The string itself, as a program writes it: a growth leaves room for three delimiters
+        // after its closing quote, as far as the limit has it.
+        for len in [0, 15, 16, 32, 63, 1024] {
+            let body = vec![b'a'; len];
+            let suffix = b"}]}";
+            let bytes = [b"\"".as_slice(), &body, b"\"", suffix].concat();
+            let exact = i64::try_from(bytes.len()).unwrap();
+            for limit in [exact, exact + 32, exact - 1] {
+                let mut buf = BuilderBuf::new_bounded(limit);
+                write_json_string(&mut buf, &body);
+                let cap = buf.cap;
+                for byte in suffix {
+                    buf.push(*byte);
+                }
+                assert_eq!(buf.cap, cap, "{len} under {limit}");
+                let limit_bytes = usize::try_from(limit).unwrap();
+                assert!(cap <= limit_bytes);
+                assert_eq!(buf.failed_limit(), limit < exact);
+                assert_eq!(buf.as_slice(), &bytes[..limit_bytes.min(bytes.len())]);
+            }
+        }
+    }
+
+    /// Every kind of field behind names of several lengths, in every room and under every limit.
+    #[test]
+    fn json_records_fill_every_room_and_keep_every_limit() {
+        #[repr(C)]
+        struct Record {
+            text: AlignStr,
+            inner: [i16; 2],
+            float: f64,
+            unsigned: u64,
+            signed: i64,
+            word: i32,
+            byte: u8,
+            tiny: i8,
+            yes: u8,
+            some: u8,
+        }
+        fn field(name: &'static str, tag: i32, offset: usize) -> JsonField {
+            JsonField {
+                name_ptr: name.as_ptr(), name_len: name.len() as i64, tag,
+                offset: offset as i64, sub: core::ptr::null(), opt_tag: -1,
+            }
+        }
+        const SIGNED: i32 = 1 << 16;
+        let inner = [field("x", SIGNED | 2, 0), field("y", SIGNED | 2, 2)];
+        let sub = JsonSubTable {
+            descs: inner.as_ptr(), n_fields: 2, store_size: 4, phf: core::ptr::null(), phf_len: 0, phf_seed: 0,
+        };
+        let empty = JsonSubTable {
+            descs: inner.as_ptr(), n_fields: 0, store_size: 4, phf: core::ptr::null(), phf_len: 0, phf_seed: 0,
+        };
+        let long = "a_name_which_is_longer_than_any_of_the_blocks_which_one_copy_of_a_name_moves_at_once";
+        use core::mem::offset_of;
+        let fields = [
+            field("unsigned", 8, offset_of!(Record, unsigned)),
+            field("text", (3 << 8) | 16, offset_of!(Record, text)),
+            field(long, SIGNED | 8, offset_of!(Record, signed)),
+            field("w", SIGNED | 4, offset_of!(Record, word)),
+            field("w_unsigned", 4, offset_of!(Record, word)),
+            field("b", 1, offset_of!(Record, byte)),
+            field("yes", (1 << 8) | 1, offset_of!(Record, yes)),
+            JsonField { opt_tag: offset_of!(Record, some) as i64, ..field("option", SIGNED | 1, offset_of!(Record, tiny)) },
+            field("owned_text", (8 << 8) | 16, offset_of!(Record, text)),
+            field("float", (2 << 8) | 8, offset_of!(Record, float)),
+            JsonField { sub: &sub, ..field("inner", 4 << 8, offset_of!(Record, inner)) },
+            JsonField { sub: &empty, ..field("empty", 4 << 8, offset_of!(Record, inner)) },
+            JsonField { offset: -1, ..field("wrong", 8, 0) },
+        ];
+        let numbers = [(0, 0), (7, -7), (9_999_999_999_999_999, -9_999_999_999_999_999),
+            (10_000_000_000_000_000, -10_000_000_000_000_000), (u64::MAX, i64::MIN), (42, i64::MAX)];
+        let texts = ["", "abc", "a text of some length", "quote \" and\nline", "\u{1}"];
+        let records: Vec<Record> = (0..30_usize)
+            .map(|at| Record {
+                text: AlignStr { ptr: texts[at % 5].as_ptr(), len: texts[at % 5].len() as i64 },
+                inner: [at as i16 - 9, i16::MIN], float: at as f64 + 0.5,
+                unsigned: numbers[at % 6].0, signed: numbers[at % 6].1,
+                word: [-1, 1, i32::MIN, i32::MAX][at % 4], byte: at as u8 * 8, tiny: 3 - at as i8, yes: at as u8 % 2, some: at as u8 / 2 % 2,
+            })
+            .collect();
+        let object = |at: usize| {
+            let r = &records[at];
+            let text = String::from_utf8(json_encode_reference(texts[at % 5].as_bytes())).unwrap();
+            let option = if r.some == 0 { String::new() } else { format!(",\"option\":{}", r.tiny) };
+            format!(
+                "{{\"unsigned\":{},\"text\":{text},\"{long}\":{},\"w\":{},\"w_unsigned\":{},\"b\":{},\"yes\":{}{option},\"owned_text\":{text},\"float\":{:?},\"inner\":{{\"x\":{},\"y\":-32768}},\"empty\":{{}},\"wrong\":null}}",
+                r.unsigned, r.signed, r.word, r.word.cast_unsigned(), r.byte, r.yes == 1, r.float, r.inner[0],
+            )
+        };
+        let size = size_of::<Record>();
+        for (first, count) in (0..30).map(|at| (at, 1)).chain([(0, 0), (4, 2), (9, 3)]) {
+            let want = format!("[{}]", (first..first + count).map(object).collect::<Vec<_>>().join(","));
+            let encode = |buf: BuilderBuf| {
+                let mut b = Builder { buf, arena: core::ptr::null_mut() };
+                unsafe { json_encode_objects(&mut b, records.as_ptr().add(first).cast(), count, &fields, size) };
+                b
+            };
+            for room in 0..want.len() + 40 {
+                let room_i64 = room as i64;
+                assert_eq!(encode(BuilderBuf::new(room_i64)).buf.as_slice(), want.as_bytes(), "room {room}");
+                // A bounded builder fails if and only if the text is longer, and writes nothing
+                // behind the storage which it was given.
+                let mut storage = vec![0xa5_u8; room + 32];
+                let b = encode(BuilderBuf::new_bounded(room_i64).in_storage(storage.as_mut_ptr(), room));
+                assert_eq!(b.buf.failed_limit(), room < want.len(), "limit {room}");
+                assert!(want.as_bytes().starts_with(b.buf.as_slice()));
+                assert!(b.buf.failed_limit() || b.buf.len() == want.len());
+                drop(b);
+                assert!(storage[room..].iter().all(|&byte| byte == 0xa5), "behind {room}");
+            }
+        }
     }
 
     #[test]
@@ -34939,33 +36011,46 @@ mod tests {
                 s.len()
             );
             // Every SIMD body writer the host provides, driven directly (not only via dispatch) so a
-            // path is covered even when the host would not select it at this length.
-            #[cfg(target_arch = "x86_64")]
-            {
-                assert_eq!(
-                    json_body_encode(|b, x| unsafe { write_json_str_sse2(b, x) }, s),
-                    want,
-                    "sse2 mismatch (len {})",
-                    s.len()
-                );
-                if is_x86_feature_detected!("avx2") {
+            // path is covered even when the host would not select it at this length. Each is driven
+            // from the beginning, and from the first block which is not clean where the text has
+            // clean blocks before one: the dispatch passes that count to the writer it selects,
+            // and a host with AVX2 never selects the SSE2 one.
+            let clean = json_clean_blocks(s);
+            let starts = if clean != 0 && clean < s.len() { vec![0, clean] } else { vec![0] };
+            for &start in &starts {
+                #[cfg(target_arch = "x86_64")]
+                {
                     assert_eq!(
-                        json_body_encode(|b, x| unsafe { write_json_str_avx2(b, x) }, s),
+                        json_body_encode(|b, x| unsafe { write_json_str_sse2(b, x, start) }, s),
                         want,
-                        "avx2 mismatch (len {})",
+                        "sse2 mismatch (len {}, from {start})",
+                        s.len()
+                    );
+                    if is_x86_feature_detected!("avx2") {
+                        assert_eq!(
+                            json_body_encode(|b, x| unsafe { write_json_str_avx2(b, x, start) }, s),
+                            want,
+                            "avx2 mismatch (len {}, from {start})",
+                            s.len()
+                        );
+                    }
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    assert_eq!(
+                        json_body_encode(|b, x| unsafe { write_json_str_neon(b, x, start) }, s),
+                        want,
+                        "neon mismatch (len {}, from {start})",
                         s.len()
                     );
                 }
             }
-            #[cfg(target_arch = "aarch64")]
-            {
-                assert_eq!(
-                    json_body_encode(|b, x| unsafe { write_json_str_neon(b, x) }, s),
-                    want,
-                    "neon mismatch (len {})",
-                    s.len()
-                );
-            }
+            assert_eq!(
+                json_body_encode(|b, x| write_json_str_body(b, x, clean.min(s.len() & !15)), s),
+                want,
+                "body mismatch (len {})",
+                s.len()
+            );
         }
     }
 
@@ -35001,7 +36086,7 @@ mod tests {
             buf.push(b'"');
             if !s.is_empty() {
                 if simd {
-                    write_json_str_body(buf, s);
+                    write_json_str_body(buf, s, 0);
                 } else {
                     write_json_str_scalar(buf, s);
                 }
@@ -35048,7 +36133,7 @@ mod tests {
                     buf.push(b'"');
                     if !data.is_empty() {
                         if simd {
-                            unsafe { write_json_str_avx2(buf, data) };
+                            unsafe { write_json_str_avx2(buf, data, 0) };
                         } else {
                             write_json_str_scalar(buf, data);
                         }
@@ -35096,7 +36181,7 @@ mod tests {
                     buf.push(b'"');
                     if !data.is_empty() {
                         if simd {
-                            unsafe { write_json_str_neon(buf, data) };
+                            unsafe { write_json_str_neon(buf, data, 0) };
                         } else {
                             write_json_str_scalar(buf, data);
                         }
@@ -35292,91 +36377,6 @@ mod tests {
         let nv = [10i64, 20, 30, 40, 50];
         let neg = run(&nk, &nv);
         assert_eq!(neg, std::collections::HashMap::from([(-3, 40), (-1, 70), (-2, 40)]));
-    }
-
-    #[test]
-    fn json_decode_index_simd_matches_scalar_oracle() {
-        // The SIMD decode index (AVX2 on x86_64, NEON on aarch64) must emit byte-for-byte the same
-        // lean `{ } [ ] :` positions as the scalar reference, including the string/escape masking and
-        // the 64-byte block carry (the same oracle discipline).
-        let check = |src: &[u8]| {
-            let mut want = Vec::new();
-            json_decode_index_scalar(src, &mut want);
-            let mut got = Vec::new();
-            json_decode_index(src, &mut got); // dispatch == oracle (it *is* the scalar path with no SIMD)
-            assert_eq!(got, want, "dispatch mismatch on {:?}", String::from_utf8_lossy(src));
-            #[cfg(target_arch = "x86_64")]
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("pclmulqdq") {
-                let mut g2 = Vec::new();
-                unsafe { json_decode_index_avx2(src, &mut g2) };
-                assert_eq!(g2, want, "avx2 mismatch on {:?}", String::from_utf8_lossy(src));
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                let mut g2 = Vec::new();
-                unsafe { json_decode_index_neon(src, &mut g2) }; // NEON is baseline — always exercised
-                assert_eq!(g2, want, "neon mismatch on {:?}", String::from_utf8_lossy(src));
-            }
-        };
-
-        let cases: &[&[u8]] = &[
-            b"",
-            b"{}",
-            b"[]",
-            b"{\"a\":1}",
-            b"[{\"active\":true,\"pay\":12},{\"active\":false,\"pay\":3}]",
-            b"{\"s\":\"a,b:c{}[]\"}",          // structural chars INSIDE a string — must be ignored
-            b"{\"s\":\"he said \\\"hi\\\"\"}", // escaped quotes \" inside the value
-            b"{\"s\":\"back\\\\slash\"}",      // escaped backslash \\
-            b"{\"a\":{\"b\":{\"c\":[1,2,3]}}}",
-            b"{\"k\":\"\"}",
-            b"\"\\\\\"",
-        ];
-        for c in cases {
-            check(c);
-        }
-
-        // Exercise every batch and tail count at a nonzero block offset.
-        for count in 0..=64 {
-            let mut src = [b' '; 129];
-            src[..64].fill(b'{');
-            src[64..64 + count].fill(b':');
-            src[128] = b']';
-            check(&src);
-        }
-
-        // Block-boundary stress across the first two 64-byte seams (escape + string carries).
-        for pad in 55..75usize {
-            let mut s = Vec::new();
-            s.push(b'{');
-            s.push(b'"');
-            s.extend(std::iter::repeat_n(b'x', pad));
-            s.extend_from_slice(b"\\\"end");
-            s.extend_from_slice(b"\":1}");
-            check(&s);
-            for run in 1..6usize {
-                let mut t = Vec::new();
-                t.extend_from_slice(b"{\"k\":\"");
-                t.extend(std::iter::repeat_n(b'y', pad));
-                t.extend(std::iter::repeat_n(b'\\', run));
-                t.extend_from_slice(b"\"}");
-                check(&t);
-            }
-        }
-
-        // Pseudo-random fuzz over a JSON-ish alphabet (so strings/escapes actually form).
-        let mut state: u64 = 0x0bad_c0de_dead_beef;
-        let alpha = b"{}[]:,\"\\ ab12tfnul";
-        for len in [16usize, 64, 65, 200, 1000, 4096] {
-            for _ in 0..40 {
-                let mut s = Vec::with_capacity(len);
-                for _ in 0..len {
-                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    s.push(alpha[((state >> 33) as usize) % alpha.len()]);
-                }
-                check(&s);
-            }
-        }
     }
 
     #[test]
@@ -36129,6 +37129,112 @@ mod tests {
         assert_eq!((nn, ov2[0]), (1, -5));
     }
 
+    /// An integer of any length gives what the parser of the standard library gives for its digits,
+    /// where a field of its width can hold that, with the rules of JSON on top: a digit is
+    /// required and a zero leads nothing. The cursor ends after the digits, or does not move.
+    #[test]
+    fn json_integer_of_any_length_matches_checked_parse() {
+        let mut seed = 0x1357_9bdf_0246_8ace_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % u64::try_from(below).unwrap_or(1)).unwrap_or(0)
+        };
+        let fields = [(1, true), (1, false), (2, true), (2, false), (4, true), (4, false), (8, true), (8, false)];
+        // At last the bytes next to the digits, then a digit and room for the widest look.
+        let after = ["", ",", "]", " ", "e5", ".5", ",12345678", "x1234567", "}        ", "\u{b0}\u{b9}\u{b3}\u{b2}０１２", "/1                       ", ":1                       "];
+        // The ends of every field and their neighbours, and lengths around the words of digits.
+        let mut limits: Vec<String> = [
+            "", "0", "00", "00000000", "000000000", "012345678", "99999999", "100000000", "9999999999999999", "10000000000000000",
+            "9999999999999999999", "10000000000000000000", "99999999999999999999", "0000000000000000001",
+        ].map(String::from).into();
+        for bits in [7, 8, 15, 16, 31, 32, 63, 64] {
+            limits.extend([-1, 0, 1].map(|by| ((1_i128 << bits) + by).to_string()));
+        }
+        let limits: Vec<(&str, &str, &str)> = limits
+            .iter()
+            .flat_map(|digits| after.iter().flat_map(move |&after| ["", "-"].map(|sign| (sign, digits.as_str(), after))))
+            .collect();
+        let mut accepted = [0; 8];
+        for round in 0..200_000 + limits.len() {
+            // Mostly within the twenty digits of a `u64`, sometimes far beyond them.
+            let length = if random(8) == 0 { random(41) } else { random(23) };
+            let zero = random(8) == 0;
+            let digits: String = (0..length).map(|at| if at == 0 && zero { '0' } else { char::from(b"0123456789"[random(10)]) }).collect();
+            let some = (["", "", "-"][random(3)], digits.as_str(), after[random(after.len())]);
+            let (sign, digits, after) = *limits.get(round).unwrap_or(&some);
+            let text = format!("{sign}{digits}{after}");
+            let valid = digits.len() == 1 || (digits.len() > 1 && !digits.starts_with('0'));
+            let value = format!("{sign}{digits}").parse::<i128>().ok().filter(|_| valid);
+            for (count, (width, signed)) in accepted.iter_mut().zip(fields) {
+                let bits = 8 * width - usize::from(signed);
+                let range = if signed { -(1_i128 << bits)..1 << bits } else { 0..1 << bits };
+                // The sign of a zero is refused by `u64` only.
+                let fits = |value: &i128| range.contains(value) && !(width == 8 && !signed && !sign.is_empty());
+                let want = value.filter(fits).map(|value| value.to_le_bytes().first_chunk().map_or(0, |low| u64::from_le_bytes(*low)));
+                let mut p = JsonParser::new(text.as_bytes());
+                assert_eq!(p.integer_field(width, signed), want, "{width} {signed} {text}");
+                assert_eq!(p.pos, if want.is_some() { sign.len() + digits.len() } else { 0 }, "{width} {signed} {text}");
+                *count += usize::from(want.is_some());
+            }
+        }
+        // Every field accepts and refuses many of them.
+        assert!(accepted.iter().all(|count| (10_000..190_000).contains(count)), "{accepted:?}");
+    }
+
+    /// An integer field of a record is written at its width: the bytes around it stay as they were.
+    #[test]
+    fn json_integer_fields_are_stored_at_their_width() {
+        for (width, value) in [(1_usize, 0x7f_i64), (2, 0x1234), (4, 0x1234_5678), (8, 0x1234_5678_9abc_def0)] {
+            for value in [value, -value, 5, 12] {
+                let field = JsonField {
+                    name_ptr: b"n".as_ptr(),
+                    name_len: 1,
+                    tag: i32::try_from(width).unwrap_or(0) | 1 << 16,
+                    offset: 8,
+                    sub: core::ptr::null(),
+                    opt_tag: -1,
+                };
+                // The blanks give each reader of the digits as many bytes as it asks for.
+                let text = format!("{{\"n\":{value}}}        ");
+                let mut row = [0xa5_u8; 24];
+                let mut want = row;
+                want[8..8 + width].copy_from_slice(&value.to_le_bytes()[..width]);
+                let mut p = JsonParser::new(text.as_bytes());
+                assert_eq!(unsafe { parse_object(&mut p, &[field], row.as_mut_ptr(), 24, None, 0) }, Some(()), "{text}");
+                assert_eq!(row, want, "{width} {text}");
+            }
+        }
+    }
+
+    /// A name of any length is found exactly where the text begins with it: a text which differs
+    /// in any one byte, or ends before the name does, is refused.
+    #[test]
+    fn json_key_name_comparison_of_every_length() {
+        let pattern: Vec<u8> = (0..64u8).map(|at| b'a' + at % 23).collect();
+        for len in 0..=40 {
+            let name = &pattern[..len];
+            for extra in [0, 1, 9] {
+                let mut text = pattern[..len + extra].to_vec();
+                assert!(starts_with_name(&text, name), "{len} {extra}");
+                for at in 0..len {
+                    text[at] ^= 0x20;
+                    assert!(!starts_with_name(&text, name), "{len} {extra} {at}");
+                    text[at] ^= 0x20;
+                }
+            }
+            for short in 0..len {
+                assert!(!starts_with_name(&pattern[..short], name), "{len} {short}");
+            }
+        }
+        // A key is taken only where the quote closes it.
+        for (text, taken) in [("\"id\":1", true), ("\"idx\":1", false), ("\"i\":1", false), ("\"id", false), ("id\":1", false), ("\"iD\":1", false)] {
+            assert_eq!(json_after_key(text.as_bytes(), 0, b"id"), taken.then_some(4), "{text}");
+        }
+        assert_eq!(json_after_key(b"\"id\"", 4, b"id"), None);
+    }
+
     #[test]
     fn json_number_parse_and_lexical_skip_agree_on_span() {
         // `skip_number` must advance the cursor over exactly the same token `number` parses, so
@@ -36152,7 +37258,8 @@ mod tests {
 
         // Not a valid JSON number: a lone `-`, a leading `.`, a dangling fraction (`1.`) or
         // exponent (`1e`, `1e+`) — each consumes nothing and fails, in BOTH `skip_number` and
-        // `number` (so the two agree on the accepted language, the point of sharing `number_span`).
+        // `number` (the two agree on the accepted language, which
+        // `json_number_one_pass_matches_span_then_round` holds over many more texts).
         for bad in ["-", ".5", "x", "1.", "1e", "1e+"] {
             let mut p = JsonParser { src: bad.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
             assert_eq!(p.skip_number(), None, "{bad:?} is not a JSON number");
@@ -36182,7 +37289,7 @@ mod tests {
             r#"{"s":"has } and ] and \" inside"}"#, // structural bytes inside a string must not end it
         ] {
             let mut p = JsonParser { src: s.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.skip_value(), Some(()), "skip_value should accept {s:?}");
+            assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), Some(()), "must accept {s:?}");
             assert_eq!(p.pos, s.len(), "whole value consumed for {s:?}");
         }
 
@@ -36190,24 +37297,34 @@ mod tests {
         // object value the cursor sits on the comma, ready for the next key.
         let s = r#"{"a":1},rest"#;
         let mut p = JsonParser { src: s.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.skip_value(), Some(()));
+        assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), Some(()));
         assert_eq!(&s.as_bytes()[p.pos..], b",rest", "stops at the object's close");
 
         // Malformed / truncated values fail (no panic, no run-off): unterminated string, object,
         // and array; a bare `}`/`]`; an unterminated escape.
         for bad in [r#""no end"#, "{", "[", "}", "]", r#""x\"#, r#"{"k":}"#, "[,]"] {
             let mut p = JsonParser { src: bad.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.skip_value(), None, "{bad:?} must not skip cleanly");
+            assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), None, "{bad:?} must not skip cleanly");
         }
 
-        // Depth guard: 200 nested arrays exceed MAX_DEPTH (128) → rejected, not a stack overflow.
+        // Depth guard: 200 nested arrays exceed the limit of 128 and are rejected.
         let deep = "[".repeat(200) + &"]".repeat(200);
         let mut p = JsonParser { src: deep.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.skip_value(), None, "over-deep nesting is rejected");
+        assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), None, "over-deep nesting is rejected");
         // Just within the limit skips fine.
         let ok_depth = "[".repeat(100) + &"]".repeat(100);
         let mut p = JsonParser { src: ok_depth.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.skip_value(), Some(()), "depth 100 is within the limit");
+        assert_eq!(p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH), Some(()), "depth 100 is within the limit");
+        // The value itself has depth 0, and no value may have a depth above 128.
+        for (open, close) in [("[", "]"), ("{\"k\":", "}")] {
+            for (containers, leaf, accepted) in [(129, "", true), (128, "1", true), (129, "1", false), (130, "", false)] {
+                let text = format!("{}{leaf}{}", open.repeat(containers), close.repeat(containers));
+                let text = if leaf.is_empty() { text.replacen("{\"k\":}", "{}", 1) } else { text };
+                let mut p = JsonParser { src: text.as_bytes(), pos: 0, arena: core::ptr::null_mut() };
+                let skipped = p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH);
+                assert_eq!(skipped.is_some(), accepted, "{containers} {open} {leaf}");
+            }
+        }
     }
 
     #[test]
@@ -36266,6 +37383,35 @@ mod tests {
             let (rc, got) = read("/proc/self/stat");
             assert_eq!(rc, 0, "/proc/self/stat readable via fallback");
             assert!(got.is_some_and(|b| !b.is_empty()), "/proc file returns content");
+        }
+    }
+
+    #[test]
+    fn whole_texts_are_copied_at_every_length_and_nothing_beside_them() {
+        #[repr(C, align(16))]
+        struct Storage([u8; 64 + 256]);
+        let source: Vec<u8> = (0..=u8::MAX).map(|at| at | 1).collect();
+        for len in 0..=200usize {
+            for start in [0, 1, 7] {
+                let text = &source[start..start + len];
+                let mut out = vec![0u8; len + 128];
+                // SAFETY: 64 bytes of `out` are on either side of the copy.
+                unsafe { copy_whole_text(text.as_ptr(), out.as_mut_ptr().add(64), len) };
+                assert_eq!(&out[64..64 + len], text, "{len}");
+                assert!(out[..64].iter().chain(&out[64 + len..]).all(|&byte| byte == 0), "{len}");
+                let size = i64::try_from(len).unwrap_or_default();
+                let mut storage = Storage([0; 320]);
+                // SAFETY: the texts are valid, the header is consumed once, and each result is freed.
+                unsafe {
+                    let header = align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 256);
+                    align_rt_builder_write(header, text.as_ptr(), size);
+                    for owned in [align_rt_str_clone(text.as_ptr(), size), owned_str_copy(text), align_rt_builder_into_string_stack(header)] {
+                        assert_eq!((owned.len, owned.ptr.is_null()), (size, len == 0));
+                        assert_eq!(safe_slice(owned.ptr, owned.len), text, "{len}");
+                        align_rt_free(owned.ptr.cast_mut());
+                    }
+                }
+            }
         }
     }
 
@@ -36329,7 +37475,7 @@ mod tests {
             let z = &input[2..][..usize::try_from(right).unwrap()];
             assert_eq!(fresh.buf.as_slice(), [a, z].concat());
             let total = a.len() + z.len();
-            assert_eq!(fresh.buf.cap, if total == 0 { 0 } else { total.max(8) });
+            assert_eq!(fresh.buf.cap, if total == 0 { 0 } else { total.max(32) });
             for limit in 0..=initialized_builder_len(a.len() + z.len()) + 1 {
                 let mut pair = bounded_builder_value(limit);
                 let mut separate = bounded_builder_value(limit);
@@ -36376,7 +37522,7 @@ mod tests {
             let mut fresh = builder_value(core::ptr::null_mut(), 0);
             append(&mut fresh, value);
             assert_eq!(fresh.buf.as_slice(), expected.as_bytes());
-            assert_eq!(fresh.buf.cap, expected.len());
+            assert_eq!(fresh.buf.cap, expected.len().max(32));
             append(&mut fresh, value);
             assert_eq!(fresh.buf.as_slice(), expected.repeat(2).as_bytes());
 
@@ -36400,7 +37546,7 @@ mod tests {
 
         // Arena-backed finish copies into the arena and consumes only the in-place header value.
         let arena = align_rt_arena_begin();
-        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), arena, 8) };
+        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), arena, 8, 0) };
         assert_eq!(b.cast::<u8>(), storage.0.as_mut_ptr());
         unsafe { align_rt_builder_write(b, b"arena".as_ptr(), 5) };
         let grow_ptr = unsafe { (*b).buf.as_ptr() };
@@ -36411,7 +37557,7 @@ mod tests {
 
         // The same storage can be initialized again after consumption. Owned finish transfers a
         // fresh allocation to the result, which remains valid after the header value is gone.
-        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0) };
+        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 0) };
         unsafe { align_rt_builder_write(b, b"owned".as_ptr(), 5) };
         let grow_ptr = unsafe { (*b).buf.as_ptr() };
         let owned = unsafe { align_rt_builder_into_string_stack(b) };
@@ -36420,7 +37566,7 @@ mod tests {
         unsafe { align_rt_free(owned.ptr as *mut u8) };
 
         // An unfinished value drops its Vec payload without trying to free the caller's bytes.
-        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0) };
+        let b = unsafe { align_rt_builder_init_stack(storage.0.as_mut_ptr(), core::ptr::null_mut(), 0, 0) };
         unsafe { align_rt_builder_write(b, b"drop me".as_ptr(), 7) };
         unsafe { align_rt_builder_free_stack(b) };
     }
@@ -36430,7 +37576,7 @@ mod tests {
         for max_bytes in 0_u8..=8 {
             let mut storage = StackHeader([0; 64]);
             let b = unsafe {
-                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, i64::from(max_bytes))
+                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, i64::from(max_bytes), 0)
             };
             unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
             let observed_cap = unsafe { (*b).buf.cap };
@@ -36451,7 +37597,7 @@ mod tests {
         }
 
         let mut storage = StackHeader([0; 64]);
-        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, -1) };
+        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, -1, 0) };
         unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
         assert_eq!(unsafe { (*b).buf.cap }, 0);
         let mut out = AlignStr { ptr: core::ptr::null(), len: -1 };
@@ -36463,7 +37609,7 @@ mod tests {
     #[test]
     fn bounded_stack_builder_null_abi_inputs_fail_defensively() {
         assert!(unsafe {
-            align_rt_json_builder_init(core::ptr::null_mut(), 1, 8).is_null()
+            align_rt_json_builder_init(core::ptr::null_mut(), 1, 8, 0).is_null()
         });
 
         let mut out = AlignStr {
@@ -36480,7 +37626,7 @@ mod tests {
         assert_eq!(out.len, -1);
 
         let mut storage = StackHeader([0; 64]);
-        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, 8) };
+        let b = unsafe { align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, 8, 0) };
         unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
         assert_eq!(
             unsafe { align_rt_json_builder_finish(b, core::ptr::null_mut()) },
@@ -36495,7 +37641,7 @@ mod tests {
         fn encode(max_bytes: i64, write: impl FnOnce(*mut Builder)) -> (i32, Vec<u8>, usize) {
             let mut storage = StackHeader([0; 64]);
             let b = unsafe {
-                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max_bytes)
+                align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max_bytes, 0)
             };
             write(b);
             let peak = unsafe { (*b).buf.cap };
@@ -36603,7 +37749,7 @@ mod tests {
                     let max = if index % 2 == 0 { 2 } else { 1 };
                     let mut storage = StackHeader([0; 64]);
                     let b = unsafe {
-                        align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max)
+                        align_rt_json_builder_init(storage.0.as_mut_ptr(), 1, max, 0)
                     };
                     unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
                     let mut out = AlignStr {
@@ -36911,7 +38057,7 @@ mod tests {
         let source = value.as_ptr();
         let state = || {
             let (b, a) = unsafe { (&*valid, &*arena) };
-            (b.len, b.cap, b.head, b.tail, a.chunks.len(), a.off)
+            (b.len, b.cap, b.head, b.tail, a.blocks.len(), a.bump.off)
         };
         let before = state();
         for (builder, ptr, count) in [
@@ -36927,99 +38073,6 @@ mod tests {
         let empty = unsafe { align_rt_array_builder_build(valid) };
         assert_eq!(empty.len, 0, "overflowing append size must be rejected");
         unsafe { align_rt_arena_end(arena) };
-    }
-
-    #[test]
-    fn integer_parses_edges() {
-        // The hand-rolled single-pass `integer()` must match the old `parse::<i64>()`: full range
-        // incl. `i64::MIN`, and reject overflow (return None) rather than wrap.
-        let cases: &[(&[u8], Option<i64>)] = &[
-            (b"0", Some(0)),
-            (b"7", Some(7)),
-            (b"-1", Some(-1)),
-            (b"9223372036854775807", Some(i64::MAX)),
-            (b"-9223372036854775808", Some(i64::MIN)),
-            (b"9223372036854775808", None),  // i64::MAX + 1 → overflow, reject
-            (b"-9223372036854775809", None), // i64::MIN - 1 → overflow, reject
-            (b"x", None),                    // no digits
-        ];
-        for (input, want) in cases {
-            let mut p = JsonParser { src: input, pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.integer(), *want, "integer({:?})", std::str::from_utf8(input).unwrap());
-        }
-        // On overflow the parser still consumes the whole number (ends past all digits), so it
-        // doesn't try to re-parse the tail as a new token.
-        let mut p = JsonParser { src: b"9223372036854775808,", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer(), None);
-        assert_eq!(p.peek(), Some(b','), "overflow should consume all 19 digits, leaving pos at ','");
-    }
-
-    #[test]
-    fn integer_unsigned_parses_full_u64_range() {
-        // The full-range unsigned parser for u64 fields: [0, u64::MAX] accepted, overflow + any
-        // negative rejected, and (like `integer`) the cursor is left past the whole token on failure.
-        let cases: &[(&[u8], Option<u64>)] = &[
-            (b"0", Some(0)),
-            (b"7", Some(7)),
-            (b"9223372036854775807", Some(i64::MAX as u64)),
-            (b"9223372036854775808", Some(1u64 << 63)), // i64::MAX + 1 — unrepresentable in i64
-            (b"18446744073709551615", Some(u64::MAX)),
-            (b"18446744073709551616", None), // u64::MAX + 1 → overflow, reject
-            (b"-1", None),                   // a u64 has no negatives
-            (b"x", None),                    // no digits
-        ];
-        for (input, want) in cases {
-            let mut p = JsonParser { src: input, pos: 0, arena: core::ptr::null_mut() };
-            assert_eq!(p.integer_unsigned(), *want, "integer_unsigned({:?})", std::str::from_utf8(input).unwrap());
-        }
-        // On overflow / negative the cursor ends past the whole token (so a failed parse aborts cleanly).
-        let mut p = JsonParser { src: b"18446744073709551616,", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_unsigned(), None);
-        assert_eq!(p.peek(), Some(b','), "overflow consumes all digits");
-        let mut p = JsonParser { src: b"-5,", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_unsigned(), None);
-        assert_eq!(p.peek(), Some(b','), "negative consumes the sign + digits");
-
-        // `integer_field` routes width-8 unsigned to the full-range path, everything else to i64 +
-        // range check. Spot-check the routing boundary (i64::MAX+1 into u64 vs i64, and truncation).
-        let mut p = JsonParser { src: b"9223372036854775808", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, false), Some(1u64 << 63), "i64::MAX+1 fits u64");
-        let mut p = JsonParser { src: b"9223372036854775808", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, true), None, "i64::MAX+1 overflows i64 (signed)");
-        let mut p = JsonParser { src: b"256", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(1, false), None, "256 out of u8 range");
-        let mut p = JsonParser { src: b"-1", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, false), None, "-1 out of u64 range");
-        let mut p = JsonParser { src: b"-1", pos: 0, arena: core::ptr::null_mut() };
-        assert_eq!(p.integer_field(8, true), Some(u64::MAX), "-1 into i64 = all-ones bit pattern");
-    }
-
-    #[test]
-    fn int_in_range_covers_widths_and_signs() {
-        // Unsigned: [0, 2^(8w)-1]; a w==8 field spans the whole i64 (only < 0 is rejected).
-        assert!(int_in_range(0, 1, false));
-        assert!(int_in_range(255, 1, false));
-        assert!(!int_in_range(256, 1, false));
-        assert!(!int_in_range(-1, 1, false));
-        assert!(int_in_range(65535, 2, false));
-        assert!(!int_in_range(65536, 2, false));
-        assert!(int_in_range(4294967295, 4, false));
-        assert!(!int_in_range(4294967296, 4, false));
-        assert!(int_in_range(i64::MAX, 8, false));
-        assert!(!int_in_range(-1, 8, false)); // u64 field rejects a negative
-        // Signed: [-2^(8w-1), 2^(8w-1)-1]; a w==8 field is the whole i64.
-        assert!(int_in_range(-128, 1, true));
-        assert!(int_in_range(127, 1, true));
-        assert!(!int_in_range(128, 1, true));
-        assert!(!int_in_range(-129, 1, true));
-        assert!(int_in_range(-32768, 2, true));
-        assert!(int_in_range(32767, 2, true));
-        assert!(!int_in_range(32768, 2, true));
-        assert!(int_in_range(-2147483648, 4, true));
-        assert!(int_in_range(2147483647, 4, true));
-        assert!(!int_in_range(2147483648, 4, true));
-        assert!(int_in_range(i64::MIN, 8, true));
-        assert!(int_in_range(i64::MAX, 8, true));
     }
 
     #[test]
@@ -37080,14 +38133,14 @@ mod tests {
         let (rc, out) = decode(b"{\"n\": 9223372036854775807}", I64, 8);
         assert_eq!((rc, i64::from_le_bytes(out)), (0, i64::MAX), "i64::MAX ok");
 
-        // u64 fields accept the full [0, u64::MAX] range (the i64 parser capped at i64::MAX before).
+        // u64 fields accept the full [0, u64::MAX] range.
         let (rc, out) = decode(b"{\"n\": 18446744073709551615}", U64, 8);
         assert_eq!((rc, u64::from_le_bytes(out)), (0, u64::MAX), "u64::MAX ok");
         let (rc, out) = decode(b"{\"n\": 9223372036854775808}", U64, 8);
         assert_eq!((rc, u64::from_le_bytes(out)), (0, 1u64 << 63), "i64::MAX+1 into u64 ok");
         let (rc, out) = decode(b"{\"n\": 0}", U64, 8);
         assert_eq!((rc, u64::from_le_bytes(out)), (0, 0), "u64 0 ok");
-        // u64::MAX + 1 overflows the u64 parser → rejected.
+        // u64::MAX + 1 does not fit → rejected.
         assert_eq!(decode(b"{\"n\": 18446744073709551616}", U64, 8).0, 1, "u64::MAX+1 rejected");
         // A negative into a u64 field is rejected (regression — a u64 has no negatives).
         assert_eq!(decode(b"{\"n\": -1}", U64, 8).0, 1, "-1 into u64 rejected");
@@ -37120,7 +38173,7 @@ mod tests {
 
     #[test]
     fn json_decode_soa_u64_full_range() {
-        // The indexed write site (`write_field_indexed`, reached via the SoA fill pass) must also
+        // The row write site (`json_decode_row`, here with SoA columns) must also
         // accept the full u64 range and reject overflow / negatives — the third of the three integer
         // write sites (Gate 1: same parse routing everywhere).
         let n = b"n";
@@ -37131,7 +38184,7 @@ mod tests {
             unsafe { std::ptr::copy_nonoverlapping(ptr.add(off), b.as_mut_ptr(), 8) };
             u64::from_le_bytes(b)
         };
-        // Two rows: i64::MAX+1 and u64::MAX — both representable only on the full-range path.
+        // Two rows: i64::MAX+1 and u64::MAX, which no signed integer of the width holds.
         let src = br#"[{"n":9223372036854775808},{"n":18446744073709551615}]"#;
         let arena = align_rt_arena_begin();
         let mut out = AlignStr { ptr: core::ptr::null_mut(), len: 0 };
@@ -37211,15 +38264,61 @@ mod tests {
     }
 
     #[test]
+    fn arena_blocks_grow_from_the_header_to_the_cap() {
+        let handle = align_rt_arena_begin();
+        for _ in 0..2 {
+            let arena = unsafe { &mut *handle };
+            // Every other request must be zeroed over the bytes of the fresh allocation.
+            let mut slots = Vec::new();
+            for i in 0..20_000usize {
+                let (size, align, zeroed) = (1 + i % 13, 1 << (i % 5), i % 2 == 0);
+                let p = arena.alloc_class(size, align, zeroed);
+                assert_eq!(p.addr() % align, 0);
+                assert!(arena.holds(p, size));
+                if zeroed {
+                    assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&b| b == 0));
+                }
+                unsafe { core::ptr::write_bytes(p, i.to_le_bytes()[0], size) };
+                slots.push((p, size, i.to_le_bytes()[0]));
+            }
+            for (p, size, mark) in slots {
+                assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&b| b == mark));
+            }
+            let sizes = arena.blocks.sizes();
+            assert_eq!(sizes[..5], [1024, 4096, 16 * 1024, CHUNK, CHUNK]);
+            unsafe { align_rt_arena_reset(handle) };
+            assert_eq!(unsafe { &*handle }.bump.off, 0);
+        }
+        // The first block takes exactly its size. A medium request leaves room for the next one.
+        let arena = unsafe { &mut *handle };
+        let whole = arena.alloc_uninit(ARENA_FIRST, 1);
+        assert_eq!((whole.addr(), arena.bump.off, arena.blocks.len()), (arena.first_block(), ARENA_FIRST, 0));
+        arena.alloc_uninit(17_600, 8);
+        arena.alloc_uninit(40, 8);
+        let sizes = arena.blocks.sizes();
+        assert_eq!(sizes, [CHUNK]);
+        // A large request leaves the first block active.
+        unsafe { align_rt_arena_reset(handle) };
+        let arena = unsafe { &mut *handle };
+        let before = arena.alloc_uninit(16, 16);
+        arena.alloc_zeroed(CHUNK, 16);
+        assert_eq!(arena.alloc_uninit(16, 16), before.wrapping_add(16));
+        arena.alloc_uninit(ARENA_FIRST, 8);
+        let sizes = arena.blocks.sizes();
+        assert_eq!(sizes, [CHUNK + 16 + BLOCK_HEADER, 1024]);
+        unsafe { align_rt_arena_end(handle) };
+    }
+
+    #[test]
     fn arena_alloc_large_spills_keep_the_small_cursor_and_reset_together() {
         let handle = align_rt_arena_begin();
         for zeroed in [false, true] {
             let arena = unsafe { &mut *handle };
-            assert!(arena.chunks.is_empty());
+            assert!(arena.blocks.is_empty());
             let mut ranges = Vec::new();
             for i in 0..64u8 {
                 for (size, align, init) in [(256, 8, zeroed || i % 2 == 1), (CHUNK, 64, !zeroed)] {
-                    let p = arena.alloc_class::<CHUNK>(size, align, init);
+                    let p = arena.alloc_class(size, align, init);
                     assert_eq!(p.addr() % align, 0);
                     if init {
                         assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == 0));
@@ -37229,7 +38328,10 @@ mod tests {
                     ranges.push((p, size, mark));
                 }
             }
-            assert_eq!(arena.chunks.len(), 65);
+            // Growth ignores the large blocks between the small ones.
+            let small: Vec<usize> = arena.blocks.sizes().into_iter().filter(|&len| len <= CHUNK).collect();
+            assert_eq!(small, [1024, 4096, 16 * 1024]);
+            assert_eq!(arena.blocks.len(), 64 + small.len());
             for (p, size, mark) in ranges {
                 assert!(unsafe { std::slice::from_raw_parts(p, size) }.iter().all(|&v| v == mark));
             }
@@ -37269,12 +38371,12 @@ mod tests {
 
     #[test]
     fn arena_alloc_zero_size_never_grows_chunk_count() {
-        // Codex audit item 6: a size-0 arena allocation must not fetch a fresh 64 KiB `CHUNK`
+        // Codex audit item 6: a size-0 arena allocation must not fetch a fresh
         // buffer -- it takes a fast path that returns a canonical dangling pointer and leaves
-        // `chunks`/`off` untouched. Pin this with an allocation-counter test: many size-0 allocs,
-        // at several alignments, must never change the chunk count.
+        // `blocks` and the cursor untouched. Pin this with an allocation-counter test: many size-0 allocs,
+        // at several alignments, must never change the count of blocks.
         let a = align_rt_arena_begin();
-        assert_eq!(unsafe { &*a }.chunks.len(), 0, "a fresh arena starts with no chunks");
+        assert_eq!(unsafe { &*a }.blocks.len(), 0, "a fresh arena starts with no blocks");
         for _ in 0..10_000 {
             for &align in &[1i64, 2, 8, 16, 64] {
                 let p = unsafe { align_rt_arena_alloc(a, 0, align) };
@@ -37289,22 +38391,22 @@ mod tests {
                 );
             }
         }
-        assert_eq!(unsafe { &*a }.chunks.len(), 0, "size-0 allocations must never grow the chunk list");
-        assert_eq!(unsafe { &*a }.off, 0, "size-0 allocations must never advance the bump cursor");
+        assert_eq!(unsafe { &*a }.blocks.len(), 0, "size-0 allocations must never add a block");
+        assert_eq!(unsafe { &*a }.bump.off, 0, "size-0 allocations must never advance the bump cursor");
 
         // Mixed with real allocations: the fast path must not corrupt arena state for allocations
-        // that follow, and a real allocation must still fetch a chunk as normal.
+        // that follow, and a real allocation must still advance the cursor as normal.
         let real = unsafe { align_rt_arena_alloc(a, 8, 8) } as *mut i64;
         assert!(!real.is_null());
         unsafe { *real = 99 };
         assert_eq!(unsafe { *real }, 99, "a real allocation after size-0 ones must be writable");
-        assert_eq!(unsafe { &*a }.chunks.len(), 1, "the first real allocation fetches exactly one chunk");
+        assert_eq!((unsafe { &*a }.blocks.len(), unsafe { &*a }.bump.off), (0, 8), "a small allocation uses the first block");
 
-        // Zero-size allocations interleaved with a real one still never grow the chunk count.
+        // Zero-size allocations interleaved with a real one still never add a block.
         for _ in 0..1_000 {
             assert!(!unsafe { align_rt_arena_alloc(a, 0, 8) }.is_null());
         }
-        assert_eq!(unsafe { &*a }.chunks.len(), 1, "zero-size allocations after a real one still add no chunks");
+        assert_eq!((unsafe { &*a }.blocks.len(), unsafe { &*a }.bump.off), (0, 8), "zero-size allocations after a real one change nothing");
         unsafe { align_rt_arena_end(a) };
     }
 
@@ -37327,7 +38429,7 @@ mod tests {
         // Reset never rewinds a dirty chunk: it drops all backing storage, so the next
         // conservative allocation starts in a fresh zeroed chunk.
         unsafe { align_rt_arena_reset(a) };
-        assert!(unsafe { &*a }.chunks.is_empty());
+        assert!(unsafe { &*a }.blocks.is_empty());
         let fresh_zero = unsafe { &mut *a }.alloc_zeroed(19, 8);
         assert!(unsafe { std::slice::from_raw_parts(fresh_zero, 19) }.iter().all(|&b| b == 0));
 
@@ -37362,12 +38464,15 @@ mod tests {
 
         #[inline(never)]
         fn split_class(size: usize, overwrite: bool) -> u64 {
-            let mut arena = Arena { chunks: Vec::new(), off: 0, resources: Vec::new() };
+            let owner = align_rt_arena_begin();
+            let arena = unsafe { &mut *owner };
             let ptr = if overwrite { arena.alloc_uninit(size, 16) } else { arena.alloc_zeroed(size, 16) };
             if overwrite {
                 unsafe { core::ptr::write_bytes(ptr, 0xa5, size) };
             }
-            black_box(unsafe { *ptr as u64 ^ *ptr.add(size - 1) as u64 })
+            let sum = black_box(unsafe { *ptr as u64 ^ *ptr.add(size - 1) as u64 });
+            unsafe { align_rt_arena_end(owner) };
+            sum
         }
 
         fn time(path: fn(usize, bool) -> u64, size: usize, overwrite: bool, iters: usize) -> f64 {
@@ -37505,13 +38610,13 @@ mod tests {
         ];
         let arena = align_rt_arena_begin();
         let mut out = AlignStr { ptr: core::ptr::null_mut(), len: 0 };
-        // Missing a declared field (`pay`) → strict decode rejects in the fill pass.
+        // Missing a declared field (`pay`) → strict decode rejects the row.
         let missing = br#"[{"active":true}]"#;
         assert_eq!(
             unsafe { align_rt_json_decode_soa(missing.as_ptr(), missing.len() as i64, descs.as_ptr(), 2, arena, &mut out, core::ptr::null(), 0, 0) },
             1
         );
-        // Unterminated array → structural validation rejects in the count pass.
+        // Unterminated array → rejected at the end of the text.
         let unterminated = br#"[{"active":true,"pay":1}"#;
         assert_eq!(
             unsafe { align_rt_json_decode_soa(unterminated.as_ptr(), unterminated.len() as i64, descs.as_ptr(), 2, arena, &mut out, core::ptr::null(), 0, 0) },
@@ -37610,7 +38715,7 @@ mod tests {
 
     #[test]
     fn json_decode_nested_struct_single() {
-        // Slow-path (`parse_object`) recursion: a single struct with a nested-struct field.
+        // A single struct with a nested-struct field.
         let (_inner_names, inner_descs) = nested_inner_descs();
         let inner_sub = JsonSubTable {
             descs: inner_descs.as_ptr(),
@@ -37649,10 +38754,9 @@ mod tests {
     }
 
     #[test]
-    fn json_decode_nested_struct_array_mison() {
-        // Mison speculative path (`json_speculate`/`write_field_indexed`) recursion: an array of
-        // structs each carrying a nested-struct field. The second+ records take the speculative path
-        // (matching the pattern learned from the first), so this exercises nested decode there too.
+    fn json_decode_nested_struct_array_after_learned_keys() {
+        // An array of structs each carrying a nested-struct field. The second and later records are
+        // matched against the keys of the record before, so this exercises nested decode there too.
         let (_inner_names, inner_descs) = nested_inner_descs();
         let inner_sub = JsonSubTable {
             descs: inner_descs.as_ptr(),
@@ -37771,7 +38875,7 @@ mod tests {
                         src.len() as i64,
                         &desc,
                         1,
-                        core::ptr::null_mut(),
+                        [0u8; 16].as_mut_ptr(),
                         16,
                         core::ptr::null(),
                         0,
@@ -37783,6 +38887,10 @@ mod tests {
                 "malformed escape must be rejected",
             );
         }
+        // Without a destination nothing is decoded.
+        let plain = br#"{"name":"ok"}"#;
+        let (out, null, arena) = (core::ptr::null_mut(), core::ptr::null(), core::ptr::null_mut());
+        assert_eq!(unsafe { align_rt_json_decode(plain.as_ptr(), 13, &desc, 1, out, 16, null, 0, 0, arena) }, 1);
         let mut raw_c0 = b"{\"name\":\"ok\",\"ignored\":\"".to_vec();
         raw_c0.push(1);
         raw_c0.extend_from_slice(b"\"}");
@@ -37793,7 +38901,7 @@ mod tests {
                     raw_c0.len() as i64,
                     &desc,
                     1,
-                    core::ptr::null_mut(),
+                    [0u8; 16].as_mut_ptr(),
                     16,
                     core::ptr::null(),
                     0,
@@ -37864,7 +38972,7 @@ mod tests {
         assert_eq!(read_i64_at(rows, 40), 2);
         assert_eq!(unsafe { read_str_at(rows, 48) }, b"c");
         assert_eq!(read_i64_at(rows, 64), 3);
-        assert_eq!(unsafe { (&*arena).off }, 2, "speculation fallback must materialize each escaped value once");
+        assert_eq!(unsafe { (&*arena).bump.off }, 2, "each escaped value is materialized once");
         unsafe {
             align_rt_free(out.ptr as *mut u8);
             align_rt_arena_end(arena);
@@ -38213,7 +39321,8 @@ mod tests {
             ("missing-sibling-after-array", br#"{"id":"a","note":"b","argv":["c","d"]}"#, 5),
             ("trailing-input", br#"{"id":"a","note":"b","argv":["c","d"],"count":1} x"#, 5),
             ("missing-first-field", br#"{"note":"b","argv":["c"],"count":1}"#, 3),
-            ("invalid-unknown-value", br#"{"id":"a","unknown":"\ud800","argv":[],"count":1}"#, 0),
+            // Found after `id` was allocated: every token is checked where it is read.
+            ("invalid-unknown-value", br#"{"id":"a","unknown":"\ud800","argv":[],"count":1}"#, 1),
         ];
         for (label, source, expected_allocations) in cases {
             let (alloc_before, free_before) = (align_rt_alloc_count(), align_rt_free_count());
@@ -38306,10 +39415,10 @@ mod tests {
             assert_eq!(status, 0, "{label}: valid value must publish");
             let allocated = align_rt_alloc_count() - alloc_before;
             assert_eq!(allocated, expected_allocations, "{label}: allocation shape");
-            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors, None) };
+            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors) };
             let freed_once = align_rt_free_count() - free_before;
             assert_eq!(freed_once, allocated, "{label}: complete Drop frees every owner");
-            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors, None) };
+            unsafe { drop_decoded_owned(output.as_mut_ptr(), &descriptors) };
             assert_eq!(
                 align_rt_free_count() - free_before,
                 freed_once,
@@ -38552,9 +39661,9 @@ mod tests {
     fn json_array_of_move_struct_mid_array_failure_frees_prior_elements() {
         let Some(_isolated) = crate::allocation_test::enter() else { return; };
         // Memory-safety (J3b): a malformed element PART-WAY through an `array<Move-struct>` must free the
-        // owned buffers of the elements already decoded — `decode_struct_array_value`'s `cleanup_partial`
-        // deep-frees `buf[0..count]` before bailing (the current failing element is cleaned by
-        // `parse_object`), so no per-element buffer leaks. Same shape as above; the 3rd message's `parts`
+        // owned buffers of the elements already decoded — the rows of `decode_struct_array_value` are
+        // released with their storage when it fails, the failing row among them, so no per-element
+        // buffer leaks. Same shape as above; the 3rd message's `parts`
         // is malformed (a non-array), so messages 0 and 1 (each owning a `parts` AoS) must be freed.
         let pv = b"v";
         let part_descs = [JsonField { name_ptr: pv.as_ptr(), name_len: 1, tag: 8, offset: 0, sub: core::ptr::null(), opt_tag: -1 }];
@@ -38708,11 +39817,10 @@ mod tests {
 
     #[cfg(feature = "alloc-count")]
     #[test]
-    fn json_decoded_owner_speculation_transition_matrix() {
+    fn json_decoded_owner_key_drift_matrix() {
         let Some(_isolated) = crate::allocation_test::enter() else { return; };
-        // The first record learns [arr, req]. The second record writes a fresh `arr` during
-        // speculation, then its key mismatch forces fallback; fallback writes `arr` again and then
-        // fails because `req` is absent. Both the speculative owner and fallback owner must be freed.
+        // The first row teaches the keys [arr, req]. The second row writes `arr`, meets another key
+        // and ends without `req`. The owners of both rows must be freed.
         let (x, arr, req) = (b"x", b"arr", b"req");
         let inner_descs = [JsonField {
             name_ptr: x.as_ptr(),
@@ -38765,15 +39873,14 @@ mod tests {
                 core::ptr::null_mut(),
             )
         };
-        assert_ne!(rc, 0, "fallback must reject the missing required field");
+        assert_ne!(rc, 0, "the second row lacks a required field");
         assert!(out.ptr.is_null(), "failed staging must not publish an array");
         let (a1, f1) = (align_rt_alloc_count(), align_rt_free_count());
-        assert!(a1 > a0, "the first row and speculative/fallback paths allocated owners");
-        assert_eq!(a1 - a0, f1 - f0, "speculation and fallback cleanup are exact-once");
+        assert!(a1 > a0, "both rows allocated owners");
+        assert_eq!(a1 - a0, f1 - f0, "cleanup is exact-once");
 
-        // A second transition proves the same speculative owner cleanup when fallback succeeds. The
-        // first row teaches [arr, unknown]; the second row writes `arr`, sees a declared optional
-        // field in the unqueried position, cleans that owner, and fallback writes both fields.
+        // The first row teaches [arr, unknown]. The second row has a declared optional field where
+        // the unknown key was, and `arr` is written once.
         let opt = b"opt";
         let success_descs = [
             JsonField {
@@ -38810,8 +39917,8 @@ mod tests {
                 core::ptr::null_mut(),
             )
         };
-        assert_eq!(rc, 0, "fallback may recover structural drift when all required fields remain present");
-        assert_eq!(success_out.len, 2, "both rows survive the successful fallback");
+        assert_eq!(rc, 0, "keys may differ between rows when all required fields are present");
+        assert_eq!(success_out.len, 2, "both rows survive");
         assert!(!success_out.ptr.is_null(), "successful staging publishes the outer AoS");
         let staged_len = usize::try_from(success_out.len).expect("successful AoS length is non-negative") * 32;
         unsafe {
@@ -38820,16 +39927,16 @@ mod tests {
             align_rt_free(success_out.ptr as *mut u8);
         }
         let (a1, f1) = (align_rt_alloc_count(), align_rt_free_count());
-        assert_eq!(a1 - a0, 4, "two arrays, one speculative replacement, and one outer AoS were allocated");
-        assert_eq!(a1 - a0, f1 - f0, "successful fallback leaves no speculative owner behind");
+        assert_eq!(a1 - a0, 3, "two arrays and one outer AoS were allocated");
+        assert_eq!(a1 - a0, f1 - f0, "no owner is left behind");
     }
 
     #[cfg(feature = "alloc-count")]
     #[test]
-    fn json_decoded_owner_aos_slow_failure_matrix() {
+    fn json_decoded_owner_aos_failure_matrix() {
         let Some(_isolated) = crate::allocation_test::enter() else { return; };
-        // Complete grammar errors reject before staging. Valid JSON with a schema failure still
-        // exercises completed/current-row cleanup; staging bytes do not own nested arrays.
+        // Schema and grammar errors both arrive after rows were staged. Their nested arrays and the
+        // storage of the rows must be freed.
         let (x, arr) = (b"x", b"arr");
         let inner_descs = [JsonField {
             name_ptr: x.as_ptr(),
@@ -38857,10 +39964,12 @@ mod tests {
         }];
         let cases: &[(&[u8], usize)] = &[
             (br#"[] trailing"#, 0),
-            (br#"[{"arr":[{"x":1}]},{"arr":5}]"#, 1),
-            (br#"[{"arr":[{"x":1}]},{"arr":[{"x":2}]},{"arr":5}]"#, 2),
-            (br#"[{"arr":[{"x":1}]} ,"#, 0),
-            (br#"[{"arr":[{"x":1}]}] trailing"#, 0),
+            (br#"[{"arr":5}]"#, 1),
+            (br#"[{"arr":[{"x":1}]},{"arr":5}]"#, 2),
+            (br#"[{"arr":[{"x":1}]},{"arr":[{"x":2}]},{"arr":5}]"#, 3),
+            (br#"[{"arr":[{"x":1}]} ,"#, 2),
+            (br#"[{"arr":[{"x":1}]},{"arr":[{"x":2}]"#, 3),
+            (br#"[{"arr":[{"x":1}]}] trailing"#, 2),
         ];
         for &(src, expected_allocations) in cases {
             let (a0, f0) = (align_rt_alloc_count(), align_rt_free_count());
@@ -38882,8 +39991,8 @@ mod tests {
             assert_ne!(rc, 0, "malformed AoS input must reject");
             assert!(out.ptr.is_null(), "failed staging must not publish an array");
             let (a1, f1) = (align_rt_alloc_count(), align_rt_free_count());
-            assert_eq!(a1 - a0, expected_allocations as i64, "allocation count covers zero/one/many completed rows");
-            assert_eq!(a1 - a0, f1 - f0, "all staged rows are cleaned before Vec drop");
+            assert_eq!(a1 - a0, expected_allocations as i64, "the rows and one nested array per completed row");
+            assert_eq!(a1 - a0, f1 - f0, "all staged rows are cleaned");
         }
     }
 
@@ -38945,15 +40054,11 @@ mod tests {
     }
 
     #[test]
-    fn json_struct_array_speculative_duplicate_key_is_strict() {
-        // The strict `json.decode` contract (docs/open-questions.md "JSON two-stage SIMD decode" /
-        // "Duplicate-key semantics"): every declared field appears exactly once; a duplicate is a
-        // decode `Err`, never a silent last-wins. The fallback path already enforced this; the gap was
-        // the Mison *speculative* fast path, where a duplicate of a declared field landing at a colon
-        // position the learned pattern treats as *unqueried* (a projected-away slot) was skipped and
-        // never re-detected. All records here are decoded via `align_rt_json_decode_struct_array`,
-        // whose second-and-later records take the speculative path when their colon count matches the
-        // pattern learned from the first record.
+    fn json_struct_array_duplicate_key_after_learned_keys_is_strict() {
+        // The strict `json.decode` contract (docs/open-questions.md "Duplicate-key semantics"): every
+        // declared field appears exactly once; a duplicate is a decode `Err`, never a silent
+        // last-wins. The second and later rows are matched against the keys of the row before, so
+        // a duplicate must also be found where that row had an undeclared key.
         fn decode(src: &[u8], descs: &[JsonField], esz: i64) -> (i32, i64, Vec<u8>) {
             let mut out = AlignStr { ptr: core::ptr::null_mut(), len: 0 };
             let rc = unsafe {
@@ -38990,18 +40095,15 @@ mod tests {
         let a = b"a";
         let one = [JsonField { name_ptr: a.as_ptr(), name_len: 1, tag: 8, offset: 0, sub: core::ptr::null(), opt_tag: -1 }]; // a: u64
 
-        // REPRODUCTION: record 1 (`{"a":1,"x":9}`) learns the pattern `[a, <unqueried x>]` (colon
-        // count 2). Record 2 (`{"a":1,"a":2}`) also has 2 colons, so speculation runs; its second
-        // colon is a duplicate `a` in the slot the pattern learned as unqueried. Before the fix this
-        // was silently accepted (rc 0, last-wins `a=2`); it must be a decode error.
+        // Row 1 (`{"a":1,"x":9}`) teaches [a, undeclared x]. The second key of row 2
+        // (`{"a":1,"a":2}`) is a duplicate `a` in the place of `x`.
         assert_eq!(
             decode(br#"[{"a":1,"x":9},{"a":1,"a":2}]"#, &one, 8).0,
             1,
-            "duplicate of a declared field at an unqueried pattern position must error on the fast path"
+            "duplicate of a declared field where an undeclared key was learned must error"
         );
 
-        // A duplicate at a *queried* pattern position stays rejected too (the key verify at that
-        // ordinal fails → fallback → duplicate error). Two declared fields so both colons are queried.
+        // A duplicate in the place of another declared field is rejected too.
         let ab = [
             JsonField { name_ptr: b"a".as_ptr(), name_len: 1, tag: 8, offset: 0, sub: core::ptr::null(), opt_tag: -1 },
             JsonField { name_ptr: b"b".as_ptr(), name_len: 1, tag: 8, offset: 8, sub: core::ptr::null(), opt_tag: -1 },
@@ -39009,13 +40111,11 @@ mod tests {
         assert_eq!(
             decode(br#"[{"a":1,"b":2},{"a":1,"a":2}]"#, &ab, 16).0,
             1,
-            "duplicate at a queried position must error"
+            "duplicate where a declared field was learned must error"
         );
 
         // REGRESSION (no duplicates, projection rail): declaring only `a` while each record carries a
-        // *different* undeclared key still decodes — the speculative path continues on an undeclared
-        // key (find_field → None), so structural variation among undeclared keys does not force a
-        // fallback (fast-path usage is preserved). Values must be exactly [1, 2, 3].
+        // *different* undeclared key still decodes. Values must be exactly [1, 2, 3].
         let (rc, n, buf) = decode(br#"[{"a":1,"x":9},{"a":2,"y":8},{"a":3,"z":7}]"#, &one, 8);
         assert_eq!((rc, n), (0, 3), "no-duplicate projection input decodes to three rows");
         assert_eq!([read_i64(&buf, 0), read_i64(&buf, 8), read_i64(&buf, 16)], [1, 2, 3]);
@@ -39179,8 +40279,7 @@ mod tests {
         }
     }
 
-    /// Differential oracle for the generic `str` search ops, in the same discipline as the JSON
-    /// structural-index SIMD tests (`json_decode_index_simd_matches_scalar_oracle`).
+    /// Differential oracle for the generic `str` search ops.
     ///
     /// Cover byte scans, short two-byte windows and general memmem paths against an
     /// independent naive scalar oracle across the edges that break SIMD substring search: a needle
@@ -39552,6 +40651,26 @@ mod tests {
     }
 
     #[test]
+    fn ascii_case_equal_checks_every_byte_at_block_boundaries() {
+        for length in [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 31, 32, 33, 47, 48] {
+            for position in 0..length {
+                for left in 0..=u8::MAX {
+                    let mut a = vec![b'k'; length];
+                    let mut b = vec![b'K'; length];
+                    a[position] = left;
+                    for right in [left, left ^ 0x20, left.to_ascii_uppercase(), left.wrapping_add(1), left ^ 0x80] {
+                        b[position] = right;
+                        assert_eq!(ascii_case_equal(&a, &b), a.eq_ignore_ascii_case(&b),
+                            "length {length}, position {position}: {left} {right}");
+                    }
+                }
+            }
+            assert!(!ascii_case_equal(&vec![b'k'; length], &vec![b'k'; length + 1]));
+        }
+        assert!(ascii_case_equal(b"", b""));
+    }
+
+    #[test]
     fn str_eq_ignore_case_matches_reference() {
         let eq = |a: &[u8], b: &[u8]| unsafe {
             align_rt_str_eq_ignore_case(a.as_ptr(), a.len() as i64, b.as_ptr(), b.len() as i64)
@@ -39840,18 +40959,15 @@ mod tests {
 
     #[test]
     fn tg_arena_growth_keeps_slots_live_across_spills() {
-        // Promotion by ordinary growth, including a large first request. Its
-        // block stays active and the next floor is capped at 16 KiB.
-        for (n, next) in [(1023, 4096), (1024, 4100), (65_536, 16_384)] {
+        // Ordinary growth. A large first request leaves growth at its start.
+        for (n, next) in [(1007, 4096), (4079, 16_384), (65_536, 1024)] {
             let group = align_rt_tg_begin();
             let p = unsafe { align_rt_tg_alloc(group, n, 1) };
             assert!(!p.is_null());
             unsafe { p.write(9) };
             assert!(!unsafe { align_rt_tg_alloc(group, 2, 1) }.is_null());
-            let TgEntries::Heap(items) = (unsafe { &(*group).chunks }) else { panic!() };
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0].as_ptr(), p.cast_const());
-            assert_eq!(items[1].len(), next);
+            let blocks = unsafe { &(*group).blocks };
+            assert_eq!((blocks.len(), blocks.ranges()[0].0, blocks.sizes()[1]), (2, p.addr(), next));
             assert_eq!(unsafe { p.read() }, 9);
             unsafe { align_rt_tg_end(group) };
         }
@@ -39861,7 +40977,8 @@ mod tests {
         assert_eq!(alloc(0, 3).addr(), 4);
         assert!(alloc(-1, 8).is_null());
         assert!(alloc(8, -1).is_null());
-        assert!(matches!(unsafe { &(*tg).chunks }, TgEntries::Inline(None)));
+        let blocks = || unsafe { &(*tg).blocks };
+        assert!(blocks().is_empty());
 
         let spawn = |env| {
             let slot = alloc(8, 8);
@@ -39887,28 +41004,21 @@ mod tests {
             p
         };
         let first = fill(16, 1, 1);
-        let base = match unsafe { &(*tg).chunks } {
-            TgEntries::Inline(Some(chunk)) => chunk.as_ptr(),
-            _ => panic!(),
-        };
+        let base = blocks().ranges()[0].0;
         fill(65_536, 4096, 2);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        assert_eq!(items[1].as_ptr(), base);
+        assert_eq!(blocks().ranges()[0].0, base);
         assert_eq!(fill(16, 1, 3), first.wrapping_add(16));
         // Each request misses but is smaller than the expected new block.
         for kib in [4, 16, 16] {
             fill(kib * 512 + 1, 1, 4);
         }
         fill(20_000, 1, 5);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        assert_eq!(items[1].as_ptr(), base);
+        assert_eq!(blocks().ranges()[0].0, base);
         let second_result = spawn(first_result);
         assert!(unsafe { align_rt_tg_wait(tg) }.is_null());
         assert_eq!(unsafe { first_result.cast::<i64>().read() }, 42);
         assert_eq!(unsafe { second_result.cast::<i64>().read() }, 84);
-        let TgEntries::Heap(items) = (unsafe { &(*tg).chunks }) else { panic!() };
-        let sizes: Vec<_> = items.iter().map(ArenaChunk::len).collect();
-        assert_eq!(sizes, [69_632, 1024, 4096, 16_384, 16_384, 20_001, 16_384]);
+        assert_eq!(blocks().sizes(), [1024, 69_632 + BLOCK_HEADER, 4096, 16_384, 16_384, 20_001 + BLOCK_HEADER, 16_384]);
         for (p, len, mark) in slots {
             assert!(unsafe { std::slice::from_raw_parts(p, len) }.iter().all(|&b| b == mark));
         }
@@ -43740,6 +44850,32 @@ mod tests {
     }
 
     #[test]
+    fn tcp_streams_send_partial_segments_without_delay() {
+        let (hp, hl) = view_of("127.0.0.1");
+        let mut listener: *mut TcpListener = std::ptr::null_mut();
+        assert_eq!(unsafe { align_rt_tcp_listen(hp, hl, 0, &mut listener) }, 0);
+        let port = test_bound_port(|out| unsafe { align_rt_tcp_listener_local_addr(listener, out) });
+        for timeout_ns in [0, 1_000_000_000] {
+            let (mut connected, mut accepted) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(unsafe { align_rt_tcp_connect(hp, hl, port, timeout_ns, &mut connected) }, 0);
+            assert_eq!(unsafe { align_rt_tcp_accept(listener, &mut accepted) }, 0);
+            for conn in [connected, accepted] {
+                for (level, option) in [(IPPROTO_TCP, TCP_NODELAY), (SOL_SOCKET, SO_KEEPALIVE)] {
+                    let mut value = 0i32;
+                    let mut length = libc::socklen_t::try_from(size_of::<i32>()).unwrap();
+                    let status = unsafe {
+                        libc::getsockopt((*conn).fd, level, option, (&raw mut value).cast(), &raw mut length)
+                    };
+                    assert_eq!(status, 0);
+                    assert_ne!(value, 0, "option {option} at level {level}");
+                }
+                unsafe { align_rt_tcp_conn_free(conn) };
+            }
+        }
+        unsafe { align_rt_tcp_listener_free(listener) };
+    }
+
+    #[test]
     fn tcp_connect_positive_timeout_publishes_blocking_fd() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = i64::from(listener.local_addr().unwrap().port());
@@ -43778,16 +44914,21 @@ mod tests {
 
     #[test]
     fn tcp_connect_refused_is_err() {
-        // Bind then immediately drop a listener: its port is (almost certainly) now closed, so a
-        // connect is refused — a non-zero status, never an abort, `out` left null.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port() as i64;
-        drop(listener);
-        let (hp, hl) = view_of("127.0.0.1");
-        let mut conn: *mut TcpConn = std::ptr::null_mut();
-        let rc = unsafe { align_rt_tcp_connect(hp, hl, port, 0, &mut conn) };
-        assert_ne!(rc, 0, "connecting to a closed port is an Err");
-        assert!(conn.is_null(), "a failed connect leaves out null");
+        // The port of a listener which is gone refuses a connection: a non-zero status, never an
+        // abort, `out` left null. Another test may listen on it by then, so try another port.
+        for _ in 0..16 {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let port = i64::from(listener.local_addr().unwrap().port());
+            drop(listener);
+            let (hp, hl) = view_of("127.0.0.1");
+            let mut conn: *mut TcpConn = std::ptr::null_mut();
+            if unsafe { align_rt_tcp_connect(hp, hl, port, 0, &mut conn) } != 0 {
+                assert!(conn.is_null(), "a failed connect leaves out null");
+                return;
+            }
+            unsafe { align_rt_tcp_conn_free(conn) };
+        }
+        panic!("connecting to a closed port is an Err");
     }
 
     #[test]
@@ -46555,6 +47696,80 @@ mod tests {
     }
 
     #[test]
+    fn an_engine_is_made_once_and_a_failure_is_not_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn free(object: *mut c_void) {
+            FREED.fetch_add(1, Ordering::Relaxed);
+            drop(unsafe { Box::from_raw(object.cast::<usize>()) });
+        }
+        const THREADS: usize = 8;
+        let engine = Engine::new();
+        assert!(engine.get(std::ptr::null_mut, free).is_null());
+        // Every thread makes an object before any of them can publish one.
+        let made = std::sync::Barrier::new(THREADS);
+        let seen: Vec<usize> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|index| {
+                    let (engine, made) = (&engine, &made);
+                    scope.spawn(move || {
+                        engine
+                            .get(
+                                || {
+                                    made.wait();
+                                    Box::into_raw(Box::new(index)).cast()
+                                },
+                                free,
+                            )
+                            .addr()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        assert!(seen.iter().all(|object| *object == seen[0]));
+        assert_eq!(FREED.load(Ordering::Relaxed), THREADS - 1);
+        let kept = engine.get(|| unreachable!("the object exists"), free);
+        assert_eq!(kept.addr(), seen[0]);
+        unsafe { free(kept) };
+    }
+
+    #[test]
+    fn hmac_sha256_threads_share_no_key() {
+        // The copied context keeps no key or data of another copy, for keys around the block size.
+        let tag = |key: &[u8], data: &[u8]| {
+            let tag = unsafe { align_rt_crypto_hmac_sha256(key.as_ptr(), key.len() as i64, data.as_ptr(), data.len() as i64) };
+            let bytes = unsafe { std::slice::from_raw_parts(tag.ptr, 32) }.to_vec();
+            unsafe { align_rt_free(tag.ptr.cast_mut()) };
+            bytes
+        };
+        // RFC 2104, built from the one-shot digest.
+        let sha = |data: &[u8]| {
+            let digest = unsafe { align_rt_crypto_sha256(data.as_ptr(), data.len() as i64) };
+            let bytes = unsafe { std::slice::from_raw_parts(digest.ptr, 32) }.to_vec();
+            unsafe { align_rt_free(digest.ptr.cast_mut()) };
+            bytes
+        };
+        let expected = |key: &[u8], data: &[u8]| {
+            let mut block = if key.len() > 64 { sha(key) } else { key.to_vec() };
+            block.resize(64, 0);
+            let pad = |byte: u8| block.iter().map(|b| b ^ byte).collect::<Vec<u8>>();
+            sha(&[pad(0x5c), sha(&[pad(0x36), data.to_vec()].concat())].concat())
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..8_u8 {
+                scope.spawn(move || {
+                    for length in [0, 1, 31, 32, 63, 64, 65, 128, 200] {
+                        let key = vec![thread; length];
+                        let data = vec![!thread; length * 3];
+                        assert_eq!(tag(&key, &data), expected(&key, &data), "key of {length} bytes");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
     fn hmac_sha256_empty_key_and_data_are_valid() {
         // Both empty key and empty data are valid HMAC inputs (must not abort); tag stays 32 bytes.
         let t = unsafe { align_rt_crypto_hmac_sha256(std::ptr::null(), 0, std::ptr::null(), 0) };
@@ -49204,6 +50419,10 @@ event: first\nevent:\ndata: x\n\n";
                 7,
                 AL_HTTP_BODY_LIMIT,
             ),
+            // The limit ends inside of a line. A chunk is refused by its size, and a body which
+            // ends with its connection where a run of its bytes passes the limit.
+            ("chunked-line", http_sse_response(body, true), 3, AL_HTTP_BODY_LIMIT),
+            ("close-line", [b"HTTP/1.0 200 OK\r\n\r\n", body.as_slice()].concat(), 3, AL_HTTP_BODY_LIMIT),
         ] {
             let (port, server) = http_serve_once(response);
             let url = format!("http://127.0.0.1:{port}/{label}");
@@ -49752,6 +50971,102 @@ event: first\nevent:\ndata: x\n\n";
                 assert_eq!(event.present, 0);
                 assert_eq!(unsafe { align_rt_buffer_len(buffer) }, 0);
             }
+            unsafe { align_rt_buffer_free(buffer) };
+            unsafe { align_rt_http_read_stream_free(stream) };
+            unsafe { align_rt_http_client_free(client) };
+            let _ = server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn http_sse_exact_work_limit_completes_divided_chunk_framing() {
+        use std::io::{Read, Write};
+        let allowance = HTTP_MAX_SSE_METADATA + 8;
+        // The body ends at the limit, or another payload byte follows it.
+        for (framing, limit, expected) in [
+            (b"\r\n0\r\n\r\n".as_slice(), 0, 0),
+            (b"\r\n5\r\nxxxxx\r\n0\r\n\r\n".as_slice(), 0, AL_INVALID),
+            (b"\r\n5\r\nxxxxx\r\n0\r\n\r\n".as_slice(), i64::try_from(allowance).unwrap(), AL_HTTP_BODY_LIMIT),
+        ] {
+            for split in 0..=6 {
+                let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                wire.extend_from_slice(format!("{allowance:x}\r\n:").as_bytes());
+                wire.resize(wire.len() + allowance - 1, b'x');
+                wire.extend_from_slice(&framing[..split]);
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let server = std::thread::spawn(move || {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let _ = socket.read(&mut [0; 1024]).unwrap();
+                    socket.write_all(&wire).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    // The client may have closed the connection already.
+                    let _ = socket.write_all(&framing[split..]);
+                });
+                let client = HttpClientTestHandle(align_rt_http_client_new());
+                unsafe { align_rt_http_client_max_response_body_bytes(client.0, limit) };
+                let stream = HttpReadStreamTestHandle(open_http_sse_stream(client.0, &format!("http://127.0.0.1:{port}/events")));
+                let buffer = BufferTestHandle(align_rt_buffer_new(8, 1, 0));
+                for attempt in 0..2 {
+                    let (status, event, _, _, _) = http_sse_next_owned(stream.0, buffer.0);
+                    assert_eq!(status, expected, "limit {limit} split {split} attempt {attempt}");
+                    assert_eq!(event.present, 0);
+                }
+                server.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn http_sse_received_runs_match_the_bytewise_decoder() {
+        const PIECES: [&[u8]; 16] = [
+            b"data:", b"data: ", b"event: e", b"id: 7", b"retry: 12", b":", b"x", b"\xe6\x97", b"\xa5",
+            b"\xff", b"\n", b"\n", b"\r", b"\r\n", b"\n\n", b"\xef\xbb\xbf",
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state >> 32).unwrap() % bound
+        };
+        for case in 0..240 {
+            let mut body: Vec<u8> = (0..1 + next(40)).flat_map(|_| PIECES[next(PIECES.len())]).copied().collect();
+            if case % 3 == 0 {
+                body.splice(0..0, *b"\xef\xbb\xbf");
+            }
+            // A body limit rejects a whole chunk. Events of the preceding chunks may be published.
+            let limit = if case % 2 == 0 { body.len() } else { 1 + next(body.len()) };
+            let (events, _, _) = decode_sse_direct(&body[..limit], 512, true);
+            let mut expected = std::collections::VecDeque::from(events.unwrap());
+            let response = if case % 4 == 0 {
+                http_sse_response(&body, false)
+            } else {
+                let mut parts = Vec::new();
+                let mut rest = &body[..];
+                while !rest.is_empty() {
+                    let (part, after) = rest.split_at(1 + next(rest.len().min(9)));
+                    parts.push(part);
+                    rest = after;
+                }
+                http_sse_chunked_parts(&parts)
+            };
+            let (port, server) = http_serve_once(response);
+            let client = align_rt_http_client_new();
+            unsafe { align_rt_http_client_max_response_body_bytes(client, i64::try_from(limit).unwrap()) };
+            let stream = open_http_sse_stream(client, &format!("http://127.0.0.1:{port}/events"));
+            let buffer = align_rt_buffer_new(512, 1, 0);
+            let status = loop {
+                let (status, event, name, data, id) = http_sse_next_owned(stream, buffer);
+                if status != 0 || event.present == 0 {
+                    break status;
+                }
+                let retry_ms = (event.retry_present == 1).then_some(event.retry_ms);
+                let event = DirectSseEvent { event: name, data, id, retry_ms };
+                assert_eq!(expected.pop_front(), Some(event), "case {case}: {body:?}");
+            };
+            assert!(limit < body.len() || expected.is_empty(), "case {case}: {body:?}");
+            assert_eq!(status, if limit < body.len() { AL_HTTP_BODY_LIMIT } else { 0 }, "case {case}: {body:?}");
             unsafe { align_rt_buffer_free(buffer) };
             unsafe { align_rt_http_read_stream_free(stream) };
             unsafe { align_rt_http_client_free(client) };
@@ -53328,12 +54643,17 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
     fn http_stream_finish_poisoned_returns_err() {
         use std::os::unix::io::IntoRawFd;
         // A stream whose `poisoned` flag is set returns Err from finish and does not write `0\r\n\r\n`.
-        let (a, _b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        use std::io::Read;
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
         let fd = a.into_raw_fd();
         let s = Box::into_raw(Box::new(HttpStream { fd, framed: true, poisoned: true, pending_head: None, write_timeout_ns: 0, nonblocking: false, }));
         assert_eq!(unsafe { align_rt_http_stream_finish(s) }, AL_INVALID, "poisoned finish returns Err");
-        // `fd` was closed by finish's Drop; a second close must fail (already closed → no leak).
-        assert_eq!(unsafe { close(fd) }, -1, "the stream's fd was closed by finish");
+        // The peer sees the end of the stream, which only the close of `fd` brings, and no byte
+        // before it. Closing the number again would close whatever another test has opened as it.
+        let mut got = Vec::new();
+        b.read_to_end(&mut got).expect("the stream's fd was closed by finish");
+        assert!(got.is_empty(), "a poisoned finish writes nothing");
     }
 
     /// `send("")` (an empty chunk) is a no-op that frames NOTHING — it returns Ok without touching the
@@ -53535,6 +54855,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         use std::os::unix::io::IntoRawFd;
         // Pre-commit: reject writes the normal 400 response (CL + body), never the stored head.
         let (a, mut b) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        b.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
         let fd = a.into_raw_fd();
         let s = Box::into_raw(Box::new(HttpStream {
             fd,
@@ -53547,22 +54868,22 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             body: Some(b"bad".to_vec()),
         }));
         assert_eq!(unsafe { align_rt_http_stream_reject(s, rb) }, 0);
-        assert_eq!(unsafe { close(fd) }, -1, "reject consumed the stream (fd closed)");
+        // The peer reads to the end of the stream, which only the close of `fd` brings.
         let mut got = Vec::new();
-        b.read_to_end(&mut got).expect("read");
+        b.read_to_end(&mut got).expect("reject consumed the stream (fd closed)");
         let text = String::from_utf8(got).unwrap();
         assert!(text.starts_with("HTTP/1.1 400 Bad Request\r\n"), "normal response head: {text}");
         assert!(text.contains("Content-Length: 3\r\n") && text.ends_with("\r\n\r\nbad"), "CL + body: {text}");
         assert!(!text.contains("STREAMHEAD"), "the stored stream head was discarded");
         // Post-commit (head taken by a send): reject is Err, closes, writes nothing more.
         let (a2, mut b2) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        b2.set_read_timeout(Some(std::time::Duration::from_secs(5))).expect("timeout");
         let fd2 = a2.into_raw_fd();
         let s2 = Box::into_raw(Box::new(HttpStream { fd: fd2, framed: false, poisoned: false, pending_head: None, write_timeout_ns: 0, nonblocking: false, }));
         let rb2 = Box::into_raw(Box::new(ResponseBuilder { status: 400, headers: ResponseHeaders::default(), body: None }));
         assert_eq!(unsafe { align_rt_http_stream_reject(s2, rb2) }, AL_INVALID);
-        assert_eq!(unsafe { close(fd2) }, -1, "reject consumed the stream even on Err");
         let mut got2 = Vec::new();
-        b2.read_to_end(&mut got2).expect("read");
+        b2.read_to_end(&mut got2).expect("reject consumed the stream even on Err");
         assert!(got2.is_empty(), "post-commit reject writes nothing");
     }
 
@@ -55358,15 +56679,12 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             let parse = ArenaOwner(parse);
             let separate = ArenaOwner(align_rt_arena_begin());
             let destination = if same_arena { parse.0 } else { separate.0 };
-            let parse_before = unsafe { ((*parse.0).chunks.len(), (*parse.0).off) };
+            let parse_before = unsafe { ((*parse.0).blocks.len(), (*parse.0).bump.off) };
             let mut keys = empty();
             unsafe { align_rt_json_doc_keys(root.tape, root.node, destination, &mut keys) };
             assert_eq!(keys.len, i64::try_from(expected.len()).unwrap());
             let table = unsafe { core::slice::from_raw_parts(keys.ptr.cast::<AlignStr>(), expected.len()) };
-            let belongs = |ptr: *const u8, len: usize| unsafe { &*destination }.chunks.iter().any(|chunk| {
-                ptr.addr() >= chunk.as_ptr().addr()
-                    && ptr.addr().checked_add(len).is_some_and(|end| end <= chunk.as_ptr().addr() + chunk.len())
-            });
+            let belongs = |ptr: *const u8, len: usize| unsafe { &*destination }.holds(ptr, len);
             assert!(belongs(keys.ptr, expected.len() * core::mem::size_of::<AlignStr>()));
             for (index, (key, want)) in table.iter().zip(expected).enumerate() {
                 assert_eq!(bytes(key), *want, "key {index}");
@@ -55379,7 +56697,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                 }
             }
             if !same_arena {
-                assert_eq!(unsafe { ((*parse.0).chunks.len(), (*parse.0).off) }, parse_before,
+                assert_eq!(unsafe { ((*parse.0).blocks.len(), (*parse.0).bump.off) }, parse_before,
                     "keys must not allocate into an unrelated parse arena");
             }
             let mut repeated = empty();
@@ -55432,6 +56750,212 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
         unsafe { align_rt_json_doc_keys(root.tape, root.node, core::ptr::null_mut(), &mut out[1]) };
         assert!(out[1].ptr.is_null());
         assert_eq!(out[1].len, 0);
+    }
+
+    /// Write a value of a random tree and, from the tree alone, the nodes it must have.
+    fn grow_doc(random: &mut dyn FnMut(usize) -> usize, room: usize, text: &mut String, nodes: &mut Vec<[u32; 4]>) {
+        const STRINGS: [(&str, u32); 10] = [
+            ("", 0), ("k", 0), ("name", 0), ("fifteen bytes..", 0), ("sixteen bytes...", 0), ("seventeen bytes..", 0),
+            (r"\n", 1), (r#"a \"quoted\" word"#, 2), (r"\u00e9", 4), (r"twenty bytes and an \ud83d\ude00", 8),
+        ];
+        const NUMBERS: [&str; 8] = ["0", "-1", "12", "1234567", "12345678", "-0.5", "3.14159265358979", "6.02e+23"];
+        let place = |at: usize| u32::try_from(at).unwrap();
+        fn space(random: &mut dyn FnMut(usize) -> usize, text: &mut String) {
+            text.push_str(["", "", "", " ", "\n\t", " \r\n  "][random(6)]);
+        }
+        let string = |random: &mut dyn FnMut(usize) -> usize, text: &mut String, nodes: &mut Vec<[u32; 4]>| {
+            let (body, saved) = STRINGS[random(STRINGS.len())];
+            let tag = if saved == 0 { DOC_STR } else { DOC_ESCAPE_BASE + saved };
+            nodes.push([tag, place(nodes.len() + 1), place(text.len() + 1), place(body.len())]);
+            text.extend(["\"", body, "\""]);
+        };
+        space(random, text);
+        let node = nodes.len();
+        match random(if room == 0 { 5 } else { 9 }) {
+            0 | 1 => string(random, text, nodes),
+            2 => {
+                let number = NUMBERS[random(NUMBERS.len())];
+                nodes.push([DOC_NUMBER, place(node + 1), place(text.len()), place(number.len())]);
+                text.push_str(number);
+            }
+            3 => {
+                let truth = random(2);
+                nodes.push([DOC_BOOL, place(node + 1), place(truth), 0]);
+                text.push_str(["false", "true"][truth]);
+            }
+            4 => {
+                nodes.push([DOC_NULL, place(node + 1), 0, 0]);
+                text.push_str("null");
+            }
+            kind => {
+                let object = kind < 7;
+                nodes.push([0; 4]);
+                text.push(if object { '{' } else { '[' });
+                let count = random(5);
+                let mut widths = Vec::new();
+                for child in 0..count {
+                    if child != 0 {
+                        text.push(',');
+                    }
+                    let start = nodes.len();
+                    if object {
+                        space(random, text);
+                        string(random, text, nodes);
+                        space(random, text);
+                        text.push(':');
+                    }
+                    grow_doc(random, room - 1, text, nodes);
+                    widths.push(nodes.len() - start);
+                }
+                if count == 0 {
+                    space(random, text);
+                }
+                text.push(if object { '}' } else { ']' });
+                let width = widths.first().copied().filter(|first| widths.iter().all(|width| width == first)).unwrap_or(0);
+                nodes[node] = [if object { DOC_OBJECT } else { DOC_ARRAY }, place(nodes.len()), place(count), place(width)];
+            }
+        }
+        space(random, text);
+    }
+
+    #[test]
+    fn json_doc_nodes_are_those_of_the_tree() {
+        let read = |text: &[u8]| {
+            let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
+            Some(doc_nodes(text, &mut stage)?.as_slice().iter().map(|node| [node.tag, node.next, node.a, node.b]).collect::<Vec<_>>())
+        };
+        // The walk over a value which is skipped knows the same grammar and keeps no nodes.
+        let valid = |text: &[u8]| {
+            let mut p = JsonParser::new(text);
+            p.ws();
+            p.skip_nested(&mut Vec::new(), MAX_SKIPPED_DEPTH).is_some() && p.at_end()
+        };
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % u64::try_from(below).unwrap()).unwrap()
+        };
+        let (mut most, mut accepted, mut refused) = (0, 0, 0);
+        for round in 0..20_000 {
+            let (mut text, mut want) = (String::new(), Vec::new());
+            grow_doc(&mut random, round % 7, &mut text, &mut want);
+            assert_eq!(read(text.as_bytes()).as_deref(), Some(want.as_slice()), "{text}");
+            most = most.max(want.len());
+            // One byte of it cut, put in, exchanged, or everything after it cut.
+            for change in 0..8 {
+                let mut other = text.clone().into_bytes();
+                let at = random(other.len());
+                let byte = b"{}[]\",:\\ 01-.etfnu\n\x01"[random(20)];
+                match change % 4 {
+                    0 => { other.remove(at); }
+                    1 => other.insert(at, byte),
+                    2 => other[at] = byte,
+                    _ => other.truncate(at),
+                }
+                let same = valid(&other);
+                assert_eq!(read(&other).is_some(), same, "{}", String::from_utf8_lossy(&other));
+                if same { accepted += 1 } else { refused += 1 }
+            }
+        }
+        assert_eq!((most, accepted, refused), (150, 49_398, 110_602));
+        // No value may lie in more than 128 containers. Each has the ones in it as its subtree.
+        for (open, close, width) in [("[", "]", 1), ("{\"k\":", "}", 2)] {
+            for (containers, leaf, within) in [(1, "1", true), (127, "1", true), (128, "1", true), (129, "", true), (129, "1", false), (130, "", false)] {
+                let text = format!("{}{leaf}{}", open.repeat(containers), close.repeat(containers));
+                let text = if leaf.is_empty() { text.replacen("{\"k\":}", "{}", 1) } else { text };
+                let nodes = read(text.as_bytes());
+                assert_eq!(nodes.is_some(), within, "{containers} {open} {leaf}");
+                assert_eq!(within, valid(text.as_bytes()));
+                let Some(nodes) = nodes else { continue };
+                let total = nodes.len();
+                for level in 0..containers {
+                    let [_, next, count, stride] = nodes[level * width];
+                    let empty = leaf.is_empty() && level + 1 == containers;
+                    let inside = total - level * width - 1;
+                    let want = if empty { [total, 0, 0] } else { [total, 1, inside] };
+                    assert_eq!([next, count, stride].map(|value| usize::try_from(value).unwrap()), want, "{level} of {containers}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn json_array_leaves_the_parser_where_it_stopped() {
+        // The elements are read from a copy of the parser, whose place is the parser's after them.
+        for (text, end, read) in [("[1, 2] ,", 6, Some(2)), ("[ ]", 3, Some(0)), ("[1,x", 3, None), ("[1 2]", 3, None), (" [", 2, None)] {
+            let mut p = JsonParser::new(text.as_bytes());
+            let array = decode_scalar_elements(&mut p, 0x1_0008, false);
+            assert_eq!((array.as_ref().map(|array| array.len), p.pos), (read, end), "{text}");
+            if let Some(array) = array {
+                unsafe { align_rt_free(array.ptr.cast_mut()) };
+            }
+        }
+        for (text, end, read) in [(r#"["a" , "b"]]"#, 11, Some(2)), (r#"["a",1]"#, 5, None), (r#"["a""b"]"#, 4, None)] {
+            let mut p = JsonParser::new(text.as_bytes());
+            let array = parse_borrowed_string_array(&mut p);
+            assert_eq!((array.map(|array| array.as_slice().len()), p.pos), (read, end), "{text}");
+        }
+    }
+
+    #[test]
+    fn json_doc_nodes_take_room_from_what_was_read() {
+        let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
+        // What a document gives as read is where its nodes are: storage is taken once for one of
+        // a kind.
+        let text = format!("[{}1]", "1234567,".repeat(9_998));
+        let nodes = doc_nodes(text.as_bytes(), &mut stage).expect("an array");
+        assert!(nodes.len == 10_000 && (10_500..=12_000).contains(&nodes.room), "{}", nodes.room);
+        // After a long string it is taken three times, while the containers around are open.
+        let text = format!("{{\"s\":\"{}\",\"v\":[{}[1]]}}", "x".repeat(4000), "[1],".repeat(199));
+        let nodes = doc_nodes(text.as_bytes(), &mut stage).expect("an object");
+        let read: Vec<_> = nodes.as_slice().iter().map(|node| (node.kind(), node.next, node.a, node.b)).collect();
+        assert_eq!((read[0], read[4], read.len()), ((DOC_OBJECT, 405, 2, 0), (DOC_ARRAY, 405, 200, 2), 405));
+        for (at, pair) in (5..).step_by(2).zip(read[5..].chunks(2)) {
+            let place = 4013 + (at - 5) * 2;
+            assert_eq!(pair, [(DOC_ARRAY, at + 2, 1, 1), (DOC_NUMBER, at + 2, place + 1, 1)], "{at}");
+        }
+        // Every node of a text whose nodes end at `ends`, and the rooms there were for them.
+        let rooms = |text: usize, ends: &mut dyn Iterator<Item = usize>| {
+            let mut stage = [const { core::mem::MaybeUninit::uninit() }; DOC_STAGE_NODES];
+            let mut nodes = DocNodes::new(&mut stage, text);
+            let mut rooms = vec![nodes.room];
+            let mut count = 0;
+            for read in ends {
+                let (full, rest) = (nodes.len == nodes.room, text.saturating_sub(read));
+                nodes.push(DocNode { tag: DOC_NULL, next: count, a: count ^ 0x55, b: !count }, read);
+                if full {
+                    // It doubles or holds a node for each two bytes, and never holds more.
+                    let (before, most) = (nodes.len - 1, nodes.len + rest / 2);
+                    assert!(nodes.room >= most.min(2 * before) && nodes.room <= most.max(before + 4), "{before} {} {rest}", nodes.room);
+                    rooms.push(nodes.room);
+                }
+                count += 1;
+            }
+            assert_eq!(nodes.as_slice().len(), usize::try_from(count).unwrap());
+            assert!(nodes.get_mut(nodes.len - 1).is_some() && nodes.get_mut(nodes.len).is_none());
+            for (at, node) in (0..count).zip(nodes.as_slice()) {
+                assert_eq!([node.tag, node.next, node.a, node.b], [DOC_NULL, at, at ^ 0x55, !at]);
+            }
+            let staged = nodes.room == DOC_STAGE_NODES;
+            assert_eq!(nodes.into_heap().map(|heap| heap.len()), (!staged).then_some(usize::try_from(count).unwrap()));
+            rooms
+        };
+        // What fits the stack stays there.
+        assert_eq!(rooms(640, &mut (1..=64).map(|node| node * 10)), [64]);
+        // A text of one kind takes storage once, an eighth more than it needs.
+        let [_, room] = rooms(100_000, &mut (1..=10_000).map(|node| node * 10))[..] else { panic!("one growth") };
+        assert!((10_000..=11_250).contains(&room), "{room}");
+        // A long string first, then numbers: twice as much each time, and at the end the bound.
+        let sparse = rooms(120_000, &mut (1..=10_000).map(|node| 100_000 + 2 * node));
+        assert!(sparse.len() <= 10 && sparse.last() <= Some(&10_100), "{sparse:?}");
+        // Numbers first, then a long string: no more than the storage taken ahead of the text.
+        let dense = rooms(1 << 30, &mut (1..=100).map(|node| node * 2));
+        assert_eq!(dense, [64, 64 + DOC_MOST_NODES_AHEAD]);
+        // The last nodes of a text, and more than a text can have.
+        assert!(rooms(130, &mut (1..=65).map(|node| node * 2)).last() < Some(&70));
+        assert!(rooms(64, &mut (1..=1000).map(|node| node.min(64))).last() >= Some(&1000));
     }
 
     #[test]
@@ -55570,7 +57094,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
 
     #[test]
     fn json_doc_malformed_is_err() {
-        for bad in [r#"{"a": }"#, "[1,", "tru", r#""unterminated"#, "{,}", r#"{"a" 1}"#, "1 2", r#"{"a": "\x"}"#] {
+        for bad in [r#"{"a": }"#, "[1,", "tru", r#""unterminated"#, "{,}", r#"{"a" 1}"#, "1 2", r#"{"a": "\x"}"#, "01", "[-01]", r#"{"a":00}"#, "\"\0\"", "{\"\x1f\":1}", "[\"a\nb\"]"] {
             let arena = align_rt_arena_begin();
             let mut h = DocHandle { tape: core::ptr::null(), node: 0 };
             let code = unsafe { align_rt_json_doc_parse(bad.as_ptr(), bad.len() as i64, arena, &mut h) };
@@ -55612,7 +57136,7 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
                     2 => (dense.as_ptr(), i64::try_from(dense.len())?, threshold),
                     _ => (small.as_ptr(), i64::try_from(small.len())?, threshold - 1),
                 };
-                let state = || unsafe { ((*arena).resources.len(), (*arena).chunks.len(), (*arena).off) };
+                let state = || unsafe { ((*arena).resources.len(), (*arena).blocks.len(), (*arena).bump.off) };
                 let before = state();
                 let mut out = DocHandle { tape: core::ptr::null(), node: 0 };
                 assert_eq!(unsafe { align_rt_json_doc_parse(ptr, len, arena, &mut out) }, 0);
@@ -55648,8 +57172,8 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             if reset {
                 unsafe { align_rt_arena_reset(arena) };
                 assert!(unsafe { &*arena }.resources.is_empty());
-                assert!(unsafe { &*arena }.chunks.is_empty());
-                assert_eq!(unsafe { (*arena).off }, 0);
+                assert!(unsafe { &*arena }.blocks.is_empty());
+                assert_eq!(unsafe { (*arena).bump.off }, 0);
             } else {
                 drop(owner.take());
             }
@@ -55668,11 +57192,11 @@ fA7DytdpLTc53+6wwjcTbtV0WNLNCErS6Be+vNL1diaXKmVd2kGcCrVC
             // Reuse a previously successful output: rejection must not leave that handle live.
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), good.len() as i64, arena.0, &mut out) }, 0);
             assert!(!out.tape.is_null());
-            let before = unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).resources.len()) };
+            let before = unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) };
             assert_eq!(unsafe { align_rt_json_doc_parse(input.as_ptr(), input.len() as i64, arena.0, &mut out) }, AL_INVALID);
             assert!(out.tape.is_null());
             assert_eq!(out.node, 0);
-            assert_eq!(unsafe { ((*arena.0).chunks.len(), (*arena.0).off, (*arena.0).resources.len()) }, before);
+            assert_eq!(unsafe { ((*arena.0).blocks.len(), (*arena.0).bump.off, (*arena.0).resources.len()) }, before);
         }
         for length in [-1, i64::from(u32::MAX) + 1] {
             assert_eq!(unsafe { align_rt_json_doc_parse(good.as_ptr(), length, arena.0, &mut out) }, AL_INVALID);
@@ -57172,6 +58696,14 @@ mod regex_tests {
                     let input = [0xff_u8];
                     unsafe { align_rt_template_html_write_v1(builder, input.as_ptr(), 1) }
                 }
+                "invalid-payload" => {
+                    let builder = align_rt_template_html_new_v1();
+                    unsafe {
+                        align_rt_template_html_raw_v1(builder, b"text".as_ptr(), 4);
+                        (*builder).ptr.write(0xff);
+                        align_rt_template_html_into_string_v1(builder);
+                    }
+                }
                 "shell-alias" => {
                     let builder = align_rt_template_html_new_v1();
                     unsafe { align_rt_template_html_raw_v1(builder, builder.cast(), 1) }
@@ -57196,6 +58728,7 @@ mod regex_tests {
             "payload-shell-alias",
             "negative-length",
             "invalid-utf8",
+            "invalid-payload",
             "shell-alias",
             "payload-alias",
         ] {
@@ -57357,8 +58890,8 @@ mod r63_tests {
             assert!(!accepted, "skip {token}");
         }
         for token in ["01", "-01"] {
-            assert!(JsonParser::new(token.as_bytes()).integer().is_none());
-            assert!(JsonParser::new(token.as_bytes()).integer_unsigned().is_none());
+            assert!(JsonParser::new(token.as_bytes()).integer_field(8, true).is_none());
+            assert!(JsonParser::new(token.as_bytes()).integer_field(8, false).is_none());
         }
         assert_eq!(JsonParser::new(b"1e999").skip_number(), Some(()));
         assert_eq!(json_number::f64(b"1e999"), None);
@@ -57368,17 +58901,17 @@ mod r63_tests {
     #[test]
     fn r63_numeric_whole_spelling_and_bounded_prefix() {
         fn check<T: Copy + std::fmt::Display>(value: T, push: fn(&mut BuilderBuf, T)) {
-            // Reproduce the original sequence of Display writes, including
-            // partial output if a sign, trailing zeros or the suffix hits the cap.
+            // A number which exceeds the limit leaves nothing behind.
+            let mut text = value.to_string();
+            if !text.contains('.') {
+                text.push_str(".0");
+            }
             for room in 0..=21 {
                 let mut expected = BuilderBuf::new_bounded(1 + room);
                 let mut actual = BuilderBuf::new_bounded(1 + room);
                 expected.push(b'[');
                 actual.push(b'[');
-                let _ = std::fmt::Write::write_fmt(&mut expected, format_args!("{value}"));
-                if !expected.failed_limit() && !expected.as_slice().contains(&b'.') {
-                    expected.extend_from_slice(b".0");
-                }
+                expected.extend_from_slice(text.as_bytes());
                 push(&mut actual, value);
                 assert_eq!(actual.failed_limit(), expected.failed_limit(), "{value} cap {room}");
                 assert_eq!(actual.as_slice(), expected.as_slice(), "{value} cap {room}");
@@ -57428,16 +58961,16 @@ mod r63_tests {
         struct Header([u8; 64]);
         let mut header = Header([0xa5; 64]);
         for (mode, cap) in [(2, 0), (-1, 0), (0, 1)] {
-            assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, cap) }.is_null());
+            assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, cap, 0) }.is_null());
             assert_eq!(header.0, [0xa5; 64]);
         }
-        assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr().wrapping_add(1), 0, 0) }.is_null());
+        assert!(unsafe { align_rt_json_builder_init(header.0.as_mut_ptr().wrapping_add(1), 0, 0, 0) }.is_null());
         assert_eq!(header.0, [0xa5; 64]);
         // Rejection examines addresses only, before dereferencing a header or output.
         let overflowing = core::ptr::without_provenance_mut::<u8>(usize::MAX & !15);
-        assert!(unsafe { align_rt_json_builder_init(overflowing, 0, 0) }.is_null());
+        assert!(unsafe { align_rt_json_builder_init(overflowing, 0, 0, 0) }.is_null());
         for mode in [0, 1] {
-            let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, if mode == 0 { 0 } else { 64 }) };
+            let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), mode, if mode == 0 { 0 } else { 64 }, 0) };
             unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
             let grow = unsafe { (*b).buf.ptr };
             // Builder padding and the inactive Option payload need not be initialized.
@@ -57486,7 +59019,7 @@ mod r63_tests {
         #[repr(align(16))] struct Header([u8; 64]);
         let mut header = Header([0; 64]);
         align_rt_requested_live_reset();
-        let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), 0, 0) };
+        let b = unsafe { align_rt_json_builder_init(header.0.as_mut_ptr(), 0, 0, 0) };
         unsafe { align_rt_builder_write(b, b"{}".as_ptr(), 2) };
         let mut out = AlignStr { ptr: core::ptr::null(), len: 0 };
         assert_eq!(unsafe { align_rt_json_builder_finish(b, &mut out) }, 0);
@@ -57505,6 +59038,32 @@ mod r63_tests {
             unsafe { align_rt_json_encode_scalar_array(&mut b, values.as_ptr().cast(), 1_000_000, (2 << 8) | 4) };
             let reads = JSON_ENCODER_VALUE_READS.with(core::cell::Cell::get);
             assert_eq!(reads, if failed { 0 } else { values.len() });
+        }
+    }
+
+    #[test]
+    fn a_failed_encoder_reads_no_field_of_a_record() {
+        #[repr(C)]
+        struct Record { text: AlignStr, float: f64, number: i64, yes: u8 }
+        let field = |name: &'static [u8; 1], tag, offset: usize| JsonField {
+            name_ptr: name.as_ptr(), name_len: 1, tag, offset: offset as i64, sub: core::ptr::null(), opt_tag: -1,
+        };
+        let fields = [
+            field(b"a", (1 << 16) | 8, core::mem::offset_of!(Record, number)),
+            field(b"b", (2 << 8) | 8, core::mem::offset_of!(Record, float)),
+            field(b"c", (1 << 8) | 1, core::mem::offset_of!(Record, yes)),
+            field(b"d", (3 << 8) | 16, core::mem::offset_of!(Record, text)),
+        ];
+        // The float of the second of three records fails, or nothing does, or it has failed before.
+        for (float, before, expected) in [(f64::NAN, false, 6), (0.5, false, 12), (0.5, true, 0)] {
+            let records = [0.5, float, 0.5].map(|float| Record {
+                text: AlignStr { ptr: b"text".as_ptr(), len: 4 }, float, number: -1, yes: 1,
+            });
+            let mut b = Builder { buf: BuilderBuf::new(1000), arena: core::ptr::null_mut() };
+            b.buf.encode_failed = before;
+            JSON_ENCODER_VALUE_READS.with(|reads| reads.set(0));
+            unsafe { json_encode_objects(&mut b, records.as_ptr().cast(), 3, &fields, size_of::<Record>()) };
+            assert_eq!(JSON_ENCODER_VALUE_READS.with(core::cell::Cell::get), expected);
         }
     }
 
@@ -57663,7 +59222,9 @@ mod batch_byte_transform_tests {
     }
 }
 
-#[cfg(all(test, feature = "alloc-count"))]
+#[cfg(test)]
+mod json_text_tests;
+#[cfg(test)]
 mod json_array_root_tests;
 
 #[cfg(test)]

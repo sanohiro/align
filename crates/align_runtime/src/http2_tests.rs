@@ -539,6 +539,7 @@ fn bodyless_lengths_and_wire_work() {
                 i32::try_from(last.len()).unwrap(),
             );
         }
+        s.await_client_close();
     });
     let c = configured(&url);
     for (method, _, status) in samples {

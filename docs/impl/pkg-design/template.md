@@ -128,8 +128,9 @@ module/wrapper identity and exact types. At runtime each operation follows this 
    by `align_rt_template_html_new_v1`, with exclusive access for the complete operation or Drop.
    A null or misaligned shell aborts before reference formation. Once the caller safety precondition
    permits access, validate version, live state, reserved bytes, lengths, payload nullness/range,
-   and shell/payload disjointness from raw scalar fields before forming a payload slice; then
-   validate the initialized payload prefix as UTF-8.
+   and shell/payload disjointness from raw scalar fields. An append does not read the payload:
+   only complete UTF-8 inputs enter it, so its cost depends on the input and not on the text
+   already written.
 2. For `write`/`raw`, validate signed length, target-address representability, and nullness before
    forming an input slice. A zero length may use null; a positive length may not. Reject any input
    address range overlapping either the 32-byte shell or its complete payload allocation, then form
@@ -142,8 +143,8 @@ module/wrapper identity and exact types. At runtime each operation follows this 
    partial result.
 5. Append bytes in order and commit the new length last.
 
-`to_string` repeats the complete state validation, including UTF-8 of the initialized payload
-prefix, then atomically marks the wrapper spent, removes the payload owner, frees the shell, and
+`to_string` repeats the state validation and validates the initialized payload prefix as UTF-8 once,
+then atomically marks the wrapper spent, removes the payload owner, frees the shell, and
 publishes the owned string. Drop requires the same exact-compatible provenance and exclusive access,
 validates a nonnull state before cleanup, removes payload ownership once, and is null-safe after a
 move or finish. There is no fallible public operation and therefore no error-precedence sum or
@@ -216,7 +217,7 @@ owner may close multiple cells when it fails for every listed defect.
 | raw append | Exact bytes append with no transform; it is the only reachable unescaped operation and cannot expose the underlying builder. | operation inventory + byte golden owner |
 | finish and return | Empty/nonempty finish transfers pointer/length without copy, nulls the source, frees shell once, and leaves payload to one string Drop across direct/imported/helper/control returns. | allocation/pointer-identity lifecycle owner |
 | early exit and replacement | Unfinished owners clean once on normal fallthrough, return, `?`, `map_err`, `else`, branch, match, loop break, replacement, malformed downstream input, and enclosing owner Drop. | parameterized cleanup owner |
-| malformed HIR/MIR/native | Wrong type/resource/effect/borrow/consume/key/signature/state/version/reserved/shell or payload provenance/pointer/length/capacity/alignment/UTF-8/alias products fail before unsafe slice/reference formation where detectable and always before mutation, allocation, free, transfer, or publication; forged/dangling exact-caller violations remain explicitly unsafe. | checked-HIR/MIR mutation sweep + runtime abort subprocess owner |
+| malformed HIR/MIR/native | Wrong type/resource/effect/borrow/consume/key/signature/state/version/reserved/shell or payload provenance/pointer/length/capacity/alignment/input UTF-8/alias products fail before unsafe slice/reference formation where detectable and always before mutation, allocation, free, transfer, or publication; payload UTF-8 fails in `to_string` before transfer or publication; forged/dangling exact-caller violations remain explicitly unsafe. | checked-HIR/MIR mutation sweep + runtime abort subprocess owner |
 | allocation parity | Constructor shell, zero payload for empty, no temporary escaped string, capacity-sufficient no-growth, growth, overflow-before-mutation, OOM abort, zero-copy finish, and exact free counts agree. | allocation/failpoint/resource owner |
 | generic/interface, ABI, and cache | Generic templates serialize and reconstruct exact resource and operation records; concrete monomorphizations, semantic-to-byte and byte-to-semantic records, the exact Rust/LLVM declarations and five exports, whole/per-unit identity, edit/revert invalidation, and optimized/unoptimized lowering agree. Activation pins 347/365/372/369/376 and leaves A124 unused. | generic interface reconstruction + ABI/cache golden owners |
 | documentation and examples | English authority, Japanese mirror, roadmap/handoff/open-question record, syntax-checked declarations and call example agree. | documentation consistency and package-source syntax owner |

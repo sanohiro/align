@@ -1,4 +1,4 @@
-//! Profiling harness for `align_rt_json_decode_struct_array` — isolates the two-stage decode so a
+//! Profiling harness for `align_rt_json_decode_struct_array` — isolates the decode so a
 //! sampling profiler (`sample`/dtrace) can attribute the full-vs-proj cost. Mirrors the
 //! `bench/json_decode` workload (same generator, same Full/Proj shapes) but loops one kernel for a
 //! fixed iteration count and links the runtime directly (full Rust symbols, no Align kernel).

@@ -38,14 +38,53 @@ fn extent(count: usize, width: usize) -> Option<usize> {
     (bytes <= usize::MAX / 2 && i64::try_from(bytes).is_ok()).then_some(bytes)
 }
 
+/// The first entry of each block of 256 scalars, for tables sorted by scalar. The casts are evaluated
+/// at compile time and lossless: a scalar has 21 bits, and the last assertion bounds every index.
+const PAGES: usize = 0x2fc;
+macro_rules! page_starts {
+    ($table:ident) => {{
+        let mut starts = [0u16; PAGES + 1];
+        let (mut page, mut index) = (0, 0);
+        while page <= PAGES {
+            while index < $table.len() && ($table[index].0 as usize) >> 8 < page {
+                index += 1;
+            }
+            starts[page] = index as u16;
+            page += 1;
+        }
+        assert!(index == $table.len() && index <= u16::MAX as usize);
+        starts
+    }};
+}
+static CCC_PAGES: [u16; PAGES + 1] = page_starts!(CCC);
+static DECOMPOSITION_PAGES: [u16; PAGES + 1] = page_starts!(DECOMPOSITION);
+static COMPOSITION_PAGES: [u16; PAGES + 1] = page_starts!(COMPOSITION);
+
+/// The entries of `table` whose scalar shares the block of `value`.
+fn page<'a, T>(table: &'a [T], starts: &[u16; PAGES + 1], value: char) -> &'a [T] {
+    let page = usize::try_from(u32::from(value) >> 8).unwrap_or(PAGES);
+    match starts.get(page..page + 2) {
+        Some(&[start, end]) => &table[usize::from(start)..usize::from(end)],
+        _ => &[],
+    }
+}
+
 fn combining_class(value: char) -> u8 {
-    CCC.binary_search_by_key(&value, |entry| entry.0)
-        .ok()
-        .map_or(0, |index| CCC[index].1)
+    if value < CCC[0].0 {
+        return 0;
+    }
+    let entries = page(CCC, &CCC_PAGES, value);
+    entries
+        .binary_search_by_key(&value, |entry| entry.0)
+        .map_or(0, |index| entries[index].1)
 }
 
 fn decompose(value: char, mut emit: impl FnMut(char) -> Result<(), i32>) -> Result<(), i32> {
     let code = u32::from(value);
+    if value < DECOMPOSITION[0].0 {
+        return emit(value);
+    }
+    let entries = page(DECOMPOSITION, &DECOMPOSITION_PAGES, value);
     if (0xac00..0xac00 + 11172).contains(&code) {
         let offset = code - 0xac00;
         emit(char::from_u32(0x1100 + offset / 588).ok_or(AL_INVALID)?)?;
@@ -53,8 +92,8 @@ fn decompose(value: char, mut emit: impl FnMut(char) -> Result<(), i32>) -> Resu
         if !offset.is_multiple_of(28) {
             emit(char::from_u32(0x11a7 + offset % 28).ok_or(AL_INVALID)?)?;
         }
-    } else if let Ok(index) = DECOMPOSITION.binary_search_by_key(&value, |entry| entry.0) {
-        for &part in DECOMPOSITION[index].1 {
+    } else if let Ok(index) = entries.binary_search_by_key(&value, |entry| entry.0) {
+        for &part in entries[index].1 {
             emit(part)?;
         }
     } else {
@@ -74,10 +113,11 @@ fn compose(left: char, right: char) -> Option<char> {
     {
         return char::from_u32(a + b - 0x11a7);
     }
-    COMPOSITION
+    let entries = page(COMPOSITION, &COMPOSITION_PAGES, left);
+    entries
         .binary_search_by_key(&(left, right), |entry| (entry.0, entry.1))
         .ok()
-        .map(|index| COMPOSITION[index].2)
+        .map(|index| entries[index].2)
 }
 
 // UAX #15 §9. A non-starter may require reordering even when NFC_QC is Yes.
@@ -92,82 +132,55 @@ fn nfc_starter(value: char) -> bool {
     NFC_MASKS[usize::from(page)][(code >> 6) & 3] & (1 << (code & 63)) == 0
 }
 
-// The pinned mappings expand to at most four scalars and Hangul to three.
-// A conservative bound can admit the shortcut but cannot reject an input.
-fn scratch_layout(
-    len: usize,
-    unchanged: bool,
-    exact: impl FnOnce() -> Result<usize, i32>,
-) -> Result<Option<(usize, usize)>, i32> {
-    if unchanged && extent(len, 4 * mem::size_of::<Unit>()).is_some() {
-        return Ok(None);
+/// The next part of `input` at or after `from` which normalization can change. `from` is zero or the
+/// end of the previous part.
+///
+/// A starter that passes the quick check begins a new part: it never combines with earlier text and
+/// no mark moves across it. A part therefore extends from the last such starter before a character
+/// that fails the check up to the next such starter. The text between two parts stays unchanged.
+fn next_changing(input: &str, from: usize) -> Option<(usize, usize)> {
+    let mut start = from;
+    let mut rest = input[from..].chars();
+    loop {
+        let at = input.len() - rest.as_str().len();
+        let value = rest.next()?;
+        if !nfc_starter(value) {
+            break;
+        }
+        start = at;
+        // Every scalar below U+0300 passes the check. Its first byte is below 0xcc, as are all
+        // continuation bytes. Skip blocks of them, the last of which may end within a scalar.
+        if value < '\u{300}' {
+            let bytes = input.as_bytes();
+            let mut skipped = at;
+            while let Some(block) = bytes[skipped..].first_chunk::<16>()
+                && block.iter().fold(true, |plain, &byte| plain & (byte < 0xcc))
+            {
+                skipped += block.len();
+            }
+            if skipped > at {
+                start = input.floor_char_boundary(skipped - 1);
+                rest = input[start..].chars();
+                rest.next();
+            }
+        }
     }
-    let count = exact()?;
-    let bytes = extent(count, mem::size_of::<Unit>()).ok_or(AL_INVALID)?;
-    Ok(Some((count, bytes)))
+    let end = rest.find(|&value| nfc_starter(value));
+    Some((start, input.len() - rest.as_str().len() - end.map_or(0, char::len_utf8)))
 }
 
-fn normalize(input: &str) -> Result<AlignStr, i32> {
-    if input.is_empty() {
-        return Ok(AlignStr {
-            ptr: ptr::null(),
-            len: 0,
-        });
-    }
-    let layout = if input.is_ascii() {
-        extent(input.len(), mem::size_of::<Unit>()).ok_or(AL_INVALID)?;
-        None
-    } else {
-        scratch_layout(input.len(), input.chars().all(nfc_starter), || {
-            let mut count = 0usize;
-            for value in input.chars() {
-                decompose(value, |_| {
-                    count = count.checked_add(1).ok_or(AL_INVALID)?;
-                    Ok(())
-                })?;
-            }
-            Ok(count)
-        })?
-    };
-    let Some((count, bytes)) = layout else {
-        let len = i64::try_from(input.len()).map_err(|_| AL_INVALID)?;
-        let output = Allocation::new(input.len())?;
-        // SAFETY: fresh storage is disjoint and sized to this nonempty input.
-        unsafe { ptr::copy_nonoverlapping(input.as_ptr(), output.0, input.len()) };
-        return Ok(AlignStr {
-            ptr: output.publish(),
-            len,
-        });
-    };
-    let scratch = Allocation::new(bytes)?;
-    let pointer = scratch.0.cast::<Unit>();
-    let mut filled = 0usize;
-    for value in input.chars() {
-        decompose(value, |part| {
-            // The same immutable table/count traversal supplies exactly count elements.
-            // Keep the write guard even if a future table-generation change breaks that proof.
-            if filled >= count {
-                return Err(AL_INVALID);
-            }
-            // SAFETY: malloc aligns Unit, admitted extent bounds this unique initialized slot.
-            unsafe {
-                pointer.add(filled).write(Unit {
-                    value: part,
-                    class: combining_class(part),
-                    ordinal: filled,
-                });
-            }
-            filled += 1;
-            Ok(())
-        })?;
-    }
-    if filled != count {
-        return Err(AL_INVALID);
-    }
-    // SAFETY: every element was initialized; the unique guard outlives this slice.
-    let units = unsafe { slice::from_raw_parts_mut(pointer, count) };
+fn copied(input: &str) -> Result<AlignStr, i32> {
+    let len = i64::try_from(input.len()).map_err(|_| AL_INVALID)?;
+    let output = Allocation::new(input.len())?;
+    // SAFETY: fresh storage is disjoint and sized to this nonempty input.
+    unsafe { ptr::copy_nonoverlapping(input.as_ptr(), output.0, input.len()) };
+    Ok(AlignStr { ptr: output.publish(), len })
+}
+
+/// Order the marks of one decomposed part and compose it in place. Returns the remaining count.
+fn compose_part(units: &mut [Unit]) -> usize {
     let mut start = 0;
-    for index in 0..count {
+    for index in 0..units.len() {
         if units[index].class == 0 {
             units[start..index].sort_unstable_by_key(|unit| (unit.class, unit.ordinal));
             start = index + 1;
@@ -177,7 +190,7 @@ fn normalize(input: &str) -> Result<AlignStr, i32> {
     let mut written = 0;
     let mut starter: Option<usize> = None;
     let mut last_class = 0;
-    for index in 0..count {
+    for index in 0..units.len() {
         let unit = units[index];
         if let Some(position) = starter
             && (last_class == 0 || last_class < unit.class)
@@ -193,21 +206,92 @@ fn normalize(input: &str) -> Result<AlignStr, i32> {
         units[written] = unit;
         written += 1;
     }
-    let mut length = 0usize;
-    for unit in &units[..written] {
-        length = length
-            .checked_add(unit.value.len_utf8())
-            .ok_or(AL_INVALID)?;
+    written
+}
+
+fn normalize(input: &str) -> Result<AlignStr, i32> {
+    if input.is_empty() {
+        return Ok(AlignStr {
+            ptr: ptr::null(),
+            len: 0,
+        });
+    }
+    extent(input.len(), 1).ok_or(AL_INVALID)?;
+    let first = if input.is_ascii() { None } else { next_changing(input, 0) };
+    let Some(first) = first else {
+        return copied(input);
+    };
+    let parts = || core::iter::successors(Some(first), |&(_, end)| next_changing(input, end));
+
+    let mut count = 0usize;
+    for (start, end) in parts() {
+        for value in input[start..end].chars() {
+            decompose(value, |_| {
+                count = count.checked_add(1).ok_or(AL_INVALID)?;
+                Ok(())
+            })?;
+        }
+    }
+    let scratch = Allocation::new(extent(count, mem::size_of::<Unit>()).ok_or(AL_INVALID)?)?;
+    let pointer = scratch.0.cast::<Unit>();
+    let mut filled = 0usize;
+    let mut kept = 0usize;
+    let mut length = input.len();
+    for (start, end) in parts() {
+        let part = filled;
+        for value in input[start..end].chars() {
+            decompose(value, |part| {
+                // The same immutable table/count traversal supplies exactly count elements.
+                // Keep the write guard even if a future table-generation change breaks that proof.
+                if filled >= count {
+                    return Err(AL_INVALID);
+                }
+                // SAFETY: malloc aligns Unit, admitted extent bounds this unique initialized slot.
+                unsafe {
+                    pointer.add(filled).write(Unit {
+                        value: part,
+                        class: combining_class(part),
+                        ordinal: filled,
+                    });
+                }
+                filled += 1;
+                Ok(())
+            })?;
+        }
+        // SAFETY: every element below `filled` was initialized; the unique guard outlives this slice.
+        let units = unsafe { slice::from_raw_parts_mut(pointer, filled) };
+        let remaining = compose_part(&mut units[part..]);
+        let bytes: usize = units[part..part + remaining].iter().map(|unit| unit.value.len_utf8()).sum();
+        length = (length - (end - start)).checked_add(bytes).ok_or(AL_INVALID)?;
+        // The composed parts stay adjacent. The first unit of each records how many follow.
+        units.copy_within(part..part + remaining, kept);
+        units[kept].ordinal = remaining;
+        kept += remaining;
     }
     let length = extent(length, 1).ok_or(AL_INVALID)?;
     let output = Allocation::new(length)?;
+    // SAFETY: the fresh allocation is disjoint and has exactly `length` bytes.
+    let target = unsafe { slice::from_raw_parts_mut(output.0.cast::<mem::MaybeUninit<u8>>(), length) };
+    // SAFETY: the first `kept` units were initialized above and are no longer mutated.
+    let mut units = unsafe { slice::from_raw_parts(pointer, kept) };
     let mut offset = 0usize;
-    for unit in &units[..written] {
-        let mut encoded = [0u8; 4];
-        let bytes = unit.value.encode_utf8(&mut encoded).as_bytes();
-        // SAFETY: exact byte count above bounds each write; stack and output are disjoint.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output.0.add(offset), bytes.len()) };
+    let mut write = |bytes: &[u8]| {
+        target[offset..][..bytes.len()].write_copy_of_slice(bytes);
         offset += bytes.len();
+    };
+    let mut copied = 0usize;
+    for (start, end) in parts() {
+        write(&input.as_bytes()[copied..start]);
+        let (part, others) = units.split_at(units[0].ordinal);
+        for unit in part {
+            write(unit.value.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        units = others;
+        copied = end;
+    }
+    write(&input.as_bytes()[copied..]);
+    if offset != length {
+        return Err(AL_INVALID);
     }
     let len = i64::try_from(length).map_err(|_| AL_INVALID)?;
     Ok(AlignStr {

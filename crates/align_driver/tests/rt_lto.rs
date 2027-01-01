@@ -161,9 +161,9 @@ fn ir(name: &str, src: &str, exports: &[&str], optimized: bool, rt_lto: bool) ->
     ir_at(BuildTarget::Baseline, name, src, exports, optimized, rt_lto)
 }
 
-/// The idiomatic constant-length equality filter — the probe's `str_eq` 2.1× kernel.
+/// An equality filter with a literal too long to be compared in place (plan 455) — the probe's `str_eq` 2.1× kernel.
 const EQ_KERNEL: &str = "\
-fn is_hello(x: str) -> bool = x == \"hello\"
+fn is_hello(x: str) -> bool = x == \"hello, dear reader\"
 pub fn eq_count(s: slice<str>) -> i64 = s.where(is_hello).count()
 ";
 
@@ -191,7 +191,7 @@ const GUARDED_SYMBOLS: [&str; 4] = [
 /// One kernel that reaches all four guarded rows from ordinary source: `==`, `.starts_with`,
 /// `.ends_with`, `.eq_ignore_ascii_case` — each in a `where` loop, the shape `--rt-lto` exists for.
 const GUARDED_KERNEL: &str = "\
-fn is_hello(x: str) -> bool = x == \"hello\"
+fn is_hello(x: str) -> bool = x == \"hello, dear reader\"
 fn has_pre(x: str) -> bool = x.starts_with(\"pre\")
 fn has_suf(x: str) -> bool = x.ends_with(\"suf\")
 fn same(x: str) -> bool = x.eq_ignore_ascii_case(\"hello\")
@@ -493,7 +493,7 @@ fn rt_lto_guarded_bodies_meet_the_artifact_budget() {
 /// A kernel that references both a guarded primitive (`str_eq`) and the excluded `str_cmp`, so the
 /// pre-opt merged module holds both a set of guarded bodies and the `str_cmp` declare.
 const MIXED_KERNEL: &str = "\
-fn is_hello(x: str) -> bool = x == \"hello\"
+fn is_hello(x: str) -> bool = x == \"hello, dear reader\"
 fn is_lt(x: str) -> bool = x < \"mmmmmmmm\"
 pub fn mixed(s: slice<str>) -> i64 = s.where(is_hello).count() + s.where(is_lt).count()
 ";

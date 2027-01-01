@@ -177,6 +177,22 @@ fn main() -> Result<(), Error> {{
   padded_signature.write("=")
   print(error_class(pkg.auth.verify_hs256(padded_signature.to_string(), key.bytes(), 0)))
 
+  // A canonical first segment reaches the MAC check, and any other spelling does not.
+  digits := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/=. ["
+  mut pairs := 0
+  mut triples := 0
+  mut quads := 0
+  mut at := 0
+  loop {{
+    if at >= digits.len() {{ break }}
+    last := digits[at..at + 1]
+    if error_class(pkg.auth.verify_hs256(template "Z{{last}}.e30.{{zero_tag}}", key.bytes(), 0)) == 2 {{ pairs = pairs + 1 }}
+    if error_class(pkg.auth.verify_hs256(template "e3{{last}}.e30.{{zero_tag}}", key.bytes(), 0)) == 2 {{ triples = triples + 1 }}
+    if error_class(pkg.auth.verify_hs256(template "e{{last}}30.e30.{{zero_tag}}", key.bytes(), 0)) == 2 {{ quads = quads + 1 }}
+    at = at + 1
+  }}
+  print(pairs * 10000 + triples * 100 + quads)
+
   print(error_class(pkg.auth.verify_hs256("a.b.A", key.bytes(), 0)))
   print(error_class(pkg.auth.verify_hs256("a.b", key.bytes(), 0)))
   print(error_class(pkg.auth.verify_hs256(sign_raw(header, "{{}}", key.bytes()), key.bytes(), -1)))
@@ -193,7 +209,7 @@ fn main() -> Result<(), Error> {{
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "1\n1\n1\n1\n1\n1\n1\n1\n2\n2\n2\n1\n1\n1\n1\n2\n2\n0\n2\n1\n1\n1\n1\n1\n1\n1\n1\n",
+        "1\n1\n1\n1\n1\n1\n1\n1\n2\n2\n2\n1\n1\n1\n1\n2\n2\n0\n2\n1\n1\n1\n1\n1\n41664\n1\n1\n1\n",
     );
 }
 

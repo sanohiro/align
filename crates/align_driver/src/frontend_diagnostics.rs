@@ -1,6 +1,6 @@
 //! Plan 290. Cache logical warning locations only. File ids belong to one walk.
 
-use std::collections::HashMap;
+use align_hash::HashMap;
 use std::sync::OnceLock;
 
 use align_diag::{Diagnostic, Diagnostics, Severity};
@@ -107,7 +107,7 @@ fn origins_by_file<'a>(
     deps: &Present,
     rendered: &'a Rendered,
 ) -> HashMap<FileId, Option<(usize, &'a Interface)>> {
-    let mut origins = HashMap::with_capacity(deps.len());
+    let mut origins = HashMap::with_capacity_and_hasher(deps.len(), Default::default());
     for (ordinal, (module, _)) in deps.iter().enumerate() {
         let Some(interface) = rendered.get(module) else {
             continue;
@@ -251,7 +251,7 @@ mod tests {
         let shared = map.add_file("<interface:first>", "abc");
         let other = map.add_file("<interface:second>", "abc");
         let mut deps = Vec::new();
-        let mut rendered = Rendered::new();
+        let mut rendered = Rendered::default();
         let digest = Hash128::of(b"abc");
         let warnings = |file| {
             let mut diags = Diagnostics::new();

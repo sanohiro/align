@@ -201,9 +201,9 @@ fn json_owned_record_array_v3_value_and_cleanup_matrix() {
                                 }
                             }
                         }
-                        unsafe { drop_decoded_owned(base.cast_mut(), &descs, None) };
+                        unsafe { drop_decoded_owned(base.cast_mut(), &descs) };
                         let freed = align_rt_free_count();
-                        unsafe { drop_decoded_owned(base.cast_mut(), &descs, None) };
+                        unsafe { drop_decoded_owned(base.cast_mut(), &descs) };
                         assert_eq!(align_rt_free_count(), freed, "source nulling");
                     }
                     unsafe { align_rt_free(out.ptr.cast_mut()) };
@@ -429,9 +429,9 @@ fn json_mixed_graph_borrowed_leaf_and_owner_cleanup_matrix() {
                                         );
                                     }
                                 }
-                                unsafe { drop_decoded_owned(base, &descs, None) };
+                                unsafe { drop_decoded_owned(base, &descs) };
                                 let freed = align_rt_free_count();
-                                unsafe { drop_decoded_owned(base, &descs, None) };
+                                unsafe { drop_decoded_owned(base, &descs) };
                                 assert_eq!(
                                     align_rt_free_count(),
                                     freed,

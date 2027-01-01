@@ -14,7 +14,7 @@ primitive、native ABI、key owner、clock read、ambient auth state は加え�
 | 公開表面 | 入力・検証・結果 | ownership・effect・owner |
 |---|---|---|
 | `pub Argon2Policy { m_cost: i64, t_cost: i64, parallelism: i64 }` | `crypto.argon2_params` と同じ KiB、iteration、lane。既定値なし。hash では exact 値、verify では保存 PHC に許す独立 inclusive maximum。hash は `p=1..=16777215`、`t=1..=4294967295`、`m=8*p..=4194304`。verify maximum は各 engine ceiling 内の正値で、保存 tuple は hash 関係と全 maximum を満たす。 | 3 i64 の Copy/Pure record。借用・割当・Drop・secret なし。`pkg.auth` nominal 定義と通常 interface/cache owner が所有。 |
-| `pkg.auth.encode_hs256(claims_json: str, key: slice<u8>) -> Result<string, Error>` | 左から 1 回評価。key は 32 byte 以上。claims は 8192 byte 以下の strict RFC 8259 JSON object、semantic duplicate key なし。allocation-free precheck が既知の parser leniency である string 内 raw C0 と leading-zero integer を `json.doc` 前に拒否。present `exp`/`nbf` は integer-form i64 NumericDate 秒。header は exact `{"alg":"HS256","typ":"JWT"}`。成功は最大 11004 byte の unpadded base64url compact JWS。無効入力・length arithmetic は `Invalid`。 | 入力は呼出中だけ借用。成功は owned string 1 個、全 temporary は return 前に Drop。HMAC FFI のため Impure。新 checked op/ABI はない。capability は module-wide で、session-only consumer も JSON/base64/HMAC/Argon2/random と libcrypto を保持する。 |
+| `pkg.auth.encode_hs256(claims_json: str, key: slice<u8>) -> Result<string, Error>` | 左から 1 回評価。key は 32 byte 以上。claims は 8192 byte 以下の strict RFC 8259 JSON object、semantic duplicate key なし。string 内 raw C0 と leading zero は `json.doc` が拒否。present `exp`/`nbf` は integer-form i64 NumericDate 秒。header は exact `{"alg":"HS256","typ":"JWT"}`。成功は最大 11004 byte の unpadded base64url compact JWS。無効入力・length arithmetic は `Invalid`。 | 入力は呼出中だけ借用。成功は owned string 1 個、全 temporary は return 前に Drop。HMAC FFI のため Impure。新 checked op/ABI はない。capability は module-wide で、session-only consumer も JSON/base64/HMAC/Argon2/random と libcrypto を保持する。 |
 | `pkg.auth.verify_hs256(token: str, key: slice<u8>, now_ns: i64) -> Result<string, Error>` | key は同じ。`now_ns` は必須の非負 Unix wall-clock ns。token は 1..=16384 byte、exact 3 個の非空 canonical unpadded base64url segment、signature は 32 byte。元の `header.payload` を先に HMAC/CT 比較し、不一致は JSON parse 前に `Denied`。認証後 header の non-strict/malformed/non-object/duplicate は `Invalid`。valid unique object の `alg!=HS256`、present `typ` が string `JWT` 以外、`crit` present は `Denied`。payload は 8192 byte 以下の strict unique object。present `exp`/`nbf` は i64 秒。`now_s=now_ns/1e9` に対し `now_s < exp`、`now_s >= nbf`。 | 成功は payload JSON の byte-exact owned clone。malformed/base64/bound/key/now/認証済み JSON・claim 型は `Invalid`、MAC/header policy/time failure は `Denied`。HMAC FFI のため Impure。未認証 JSON を parse/return/log/保持しない。 |
 | `pkg.auth.password_hash(password: slice<u8>, policy: Argon2Policy) -> Result<string, Error>` | 空・NUL を含む任意 byte password を許す。policy 検証後、CSPRNG salt 16 byte、Argon2id v19 tag 32 byteを生成。成功は exact `$argon2id$v=19$m=<m>,t=<t>,p=<p>$<salt>$<tag>`。decimal は正、符号・leading zero なし。salt/tag は standard unpadded base64 の 22/43 文字。policy は `Invalid`。shipped Argon2 status split をそのまま伝播し、provider/context/output-reserve failure は exact `Code(0)`、`EVP_KDF_derive` rejection は `Invalid`。package builder/string allocation と random failure は abort。 | password は借用・非保持。owned PHC string 1 個だけ公開し、salt/tag/encoding/builder は Drop。random/Argon2 FFI のため Impure。既存 Drop は zeroize を約束せず、V1 は第二の secret owner を加えない。 |
 | `pkg.auth.password_verify(password: slice<u8>, phc: str, maximum: Argon2Policy) -> Result<bool, Error>` | maximum を PHC 読取前に検証。parser は上記 exact canonical grammar、5 個の `$`、exact identifier/version/order、canonical decimal、16/32 decoded byte だけを受理。保存 policy は engine relation と caller の 3 maximum 以下。全検証後に Argon2 を 1 回実行。tag は 32 byte 全体を CT 比較。 | match は `Ok(true)`、wrong password は `Ok(false)`。maximum、malformed/noncanonical/unsupported/over-limit は KDF 前に `Invalid`。shipped Argon2 status split をそのまま伝播し、provider/context/output-reserve failure は exact `Code(0)`、`EVP_KDF_derive` rejection は `Invalid`。入力非保持、全 temporary Drop。Argon2 FFI のため Impure。 |
@@ -72,27 +72,23 @@ fn new_session() -> string = pkg.auth.session_token()
 
 ## JWT grammar・検証順序
 
-encode は key、claims bound、strict lexical precheck、JSON object、semantic duplicate、`exp`、`nbf`、
+encode は key、claims bound、JSON object、semantic duplicate、`exp`、`nbf`、
 output arithmetic の順に検証し、その後だけ HMAC と allocation を行う。exact limit は成功し、error
 は partial string を公開しない。
 
-allocation-free precheck は第二の JSON parser ではない。`outside`、`string`、`escaped-byte` state で
-UTF-8 byte を走査し、string 内の unescaped `0x00..=0x1f` を拒否する。backslash はこの scan で次の
-1 byte だけを保護し、実 escape/Unicode grammar は `json.doc` が検証する。string 外では input start
-または JSON whitespace、`[`、`{`、`,`、`:` の後だけを value boundary とし、`0` の直後の decimal
-digit と `-0` の直後の decimal digit を拒否する。他の token/nesting/UTF-8/number/trailing rule は
-`json.doc` が所有する。これにより shared parser を変更せず、文書化済みの 2 leniency だけを閉じる。
+文法は全て `json.doc` が所有する。string 内の unescaped `0x00..=0x1f` と number の leading zero も
+`json.doc` が拒否する。package 自身の走査はない。
 
 verify の固定順序は次である。
 
 1. short key、negative `now_ns`、empty/oversized token、length arithmetic を拒否。
 2. exact 2 dot、3 nonempty segment、unpadded URL alphabet/canonical trailing bits、32-byte signature。
 3. original `header.payload` の HMAC を全 32 byte 比較。不一致は JSON work 前に `Denied`。
-4. authenticated header に strict precheck を適用し object/unique として parse。lexical/parse/
+4. authenticated header を object/unique として parse。parse/
    non-object/duplicate は `Invalid`。その後の `alg=HS256`、optional `typ=JWT`、`crit` absent policy
    failure は `Denied`。
-5. authenticated payload に strict precheck を適用し 8192 byte 以下の object/unique として parse。
-   lexical/parse/duplicate または present non-i64 `exp`/`nbf` は `Invalid`。
+5. authenticated payload を 8192 byte 以下の object/unique として parse。
+   parse/duplicate または present non-i64 `exp`/`nbf` は `Invalid`。
 6. `now_s=now_ns/1000000000` で exp、nbf の順に検査。missing は constraint なし。
 7. exact payload byte を clone して唯一の結果として公開し、temporary を全 Drop。
 
@@ -167,7 +163,7 @@ zeroizing string、user DB、HTTP middleware、clock read は含まない。
 |---|---|
 | public formation/identity | exact module/record/5 signature/core Error/import/type、ordinary direct/import call、現行 scalar-only function-value rejection、whole/per-unit。package source/public surface extraction、既存 rejection owner。 |
 | JWT encode | fixed header、canonical segment/signing/tag、claims/token bounds、partial result なし。独立 RFC vector、segment decoder、empty/exact/next claims bound、exact result length。 |
-| JWT verify | key/time/shape/auth/JSON/claim 順序、MAC before JSON、C0/leading-zero precheck、unique keys、malformed header `Invalid` と alg/typ/crit `Denied`、exp/nbf edge。raw C0/leading-zero encode/authenticated header/payload、mutation、escaped duplicate、unauthenticated invalid-payload sentinel。 |
+| JWT verify | key/time/shape/auth/JSON/claim 順序、MAC before JSON、C0/leading zero を `json.doc` が拒否、unique keys、malformed header `Invalid` と alg/typ/crit `Denied`、exp/nbf edge。raw C0/leading-zero encode/authenticated header/payload、mutation、escaped duplicate、unauthenticated invalid-payload sentinel。 |
 | PHC | exact grammar/version/order/decimal/base64/salt/tag/policy。独立 vector、one-byte mutation、source-fixed 16-byte random buffer、real-random shape/distinct sample。 |
 | password resource | KDF 前の maximum、engine relation、3 inclusive ceiling、NUL/empty、32-byte CT true/false、provider/context/output-reserve `Code(0)` と derive rejection `Invalid` の exact split。maximum→PHC→KDF source-order owner、policy product、既存 primitive failure owner。 |
 | ownership/effect | 全 result path の Drop/非保持、全関数 Impure、package の secret-dependent compare なし。allocation parity、MIR/control owner。 |
@@ -209,7 +205,7 @@ benchmark は gate にしない。
 
 | finding | 解消 |
 |---|---|
-| P1: `json.doc` の raw C0 / leading-zero leniency | allocation-free lexical precheck、exact state/boundary、`Invalid` precedence、encode/authenticated header/payload owner を追加。shared JSON は不変。 |
+| P1: `json.doc` の raw C0 / leading-zero leniency | allocation-free lexical precheck、exact state/boundary、`Invalid` precedence、encode/authenticated header/payload owner を追加。shared JSON は不変。その後 `json.doc` が厳密になり、[plan 398](../../398-token-checks.md) で precheck を削除。 |
 | P2: used-body capability promise | 実際の module-wide whole/per-unit collection に修正。session-only でも complete capability/libcrypto を保持。 |
 | P2: malformed authenticated header error | lexical/parse/non-object/duplicate は `Invalid`、valid document の alg/typ/crit policy は `Denied` に統一。 |
 | P2: Argon2 output allocation | native provider/context/output-reserve `Code(0)`、derive-rejection `Invalid`、package-owned 後段 OOM を区別。 |

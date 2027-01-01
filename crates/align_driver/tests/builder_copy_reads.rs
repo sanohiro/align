@@ -55,7 +55,7 @@ fn assert_checked(label: &str, source: &str) {
     let mut sources = SourceMap::new();
     let checked = check(&mut sources, label, source);
     assert!(!checked.diags.has_errors(), "{}", align_driver::format_diagnostics(&sources, &checked.diags));
-    let effects = align_sema::fn_effects(&checked.hir, &std::collections::HashMap::new());
+    let effects = align_sema::fn_effects(&checked.hir, &Default::default());
     for function in checked.hir.fns.iter().filter(|function| function.name == "query") {
         assert_eq!(effects.get(&function.name), Some(&align_sema::FnEffect::Pure));
         assert_eq!(function.return_borrow, align_sema::hir::ReturnBorrowSummary::None);

@@ -2,6 +2,8 @@
 
 Status: **IMPLEMENTED 2026-10-08 — native/source owners and local ARM64 measurements qualified.**
 
+**Current search:** [plan 439](439-csv-cells-in-place.md), by words and blocks before the library.
+
 The existing bounded CSV summary accepts long unselected text fields. Plan150's
 local probe records roughly 147–151 us per complete decode for a 65536-byte
 unquoted field; quoted discovery is already faster. Assess the unquoted byte

@@ -1,5 +1,8 @@
 # `json_soa` — JSON → SoA analytics duel (Align vs Rust `serde_json`)
 
+The decoder reads the rows in one pass since [plan 412](../../docs/impl/412-json-rows-in-one-pass.md).
+The sections on the index and on speculation below describe earlier versions.
+
 Measures the headline "analytics win": Align decoding a JSON array of records straight into a
 column-major `soa<Row>` and running `where(.active).pay.sum()`, vs idiomatic Rust
 (`serde_json::from_str::<Vec<Row>>` → `.filter().map().sum()`). The records have 4 fields; the
