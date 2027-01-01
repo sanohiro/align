@@ -5,15 +5,15 @@
 //! tells whether that candidate rounds to the float and which digit follows it otherwise.
 //! Finding them and writing them are separate, so that the caller can reserve the exact length.
 //!
-//! The digits found are held in one of two ways. On AArch64 they are sixteen characters in a
+//! The digits found are held in one of two ways. On AArch64 and x86-64 they are sixteen characters in a
 //! vector register, stored whole, which needs free bytes after the text. Elsewhere they are
 //! one number, and every byte written belongs to the text.
 
 use core::hint::select_unpredictable as pick;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use block::Body;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 use plain::Body;
 
 /// The free bytes which [`FloatText::write_in_room`] needs after the text.
@@ -152,7 +152,7 @@ impl<B: Written> Text<B> {
 
 /// The digits as one number, written a side of the point at a time. Every byte it writes
 /// belongs to the text.
-#[cfg(any(test, not(target_arch = "aarch64")))]
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
 mod plain {
     use core::hint::select_unpredictable as pick;
 
@@ -265,9 +265,12 @@ mod plain {
 
 /// Sixteen digits as characters in a vector register, stored whole. The conversion is that of
 /// Zmij (Victor Zverovich), whose NEON version is by Dougall Johnson.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod block {
-    use core::arch::aarch64::*;
+    #[cfg(target_arch = "aarch64")]
+    use core::arch::aarch64::{uint8x16_t as Digits, *};
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::{__m128i as Digits, *};
     use core::hint::select_unpredictable as pick;
 
     use super::{Decimal, Written, size};
@@ -282,7 +285,7 @@ mod block {
         /// Sixteen digits which begin with one that is not zero, and a seventeenth unless it
         /// is zero. `first` is the power of ten of the first digit and `end` that of the last
         /// one which is not zero.
-        Block { block: uint8x16_t, last: u8, first: i32, end: i32 },
+        Block { block: Digits, last: u8, first: i32, end: i32 },
     }
 
     impl Written for Body {
@@ -394,6 +397,7 @@ mod block {
     }
 
     /// The positions of the characters from each count on, and none after the sixteenth.
+    #[cfg(target_arch = "aarch64")]
     static FROM: [u8; 32] = {
         let mut from = [0xff; 32];
         let mut at = 0;
@@ -406,8 +410,9 @@ mod block {
 
     /// The digits of `high` and then of `low`, both below 10^8, as characters, and how many
     /// zeros end them.
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    pub(super) fn sixteen(high: u64, low: u64) -> (uint8x16_t, u32) {
+    pub(super) fn sixteen(high: u64, low: u64) -> (Digits, u32) {
         // SAFETY: NEON belongs to every AArch64 target, and no step reads memory.
         unsafe {
             let halves = vreinterpret_s32_u64(vcreate_u64(low << 32 | high));
@@ -431,17 +436,61 @@ mod block {
 
     /// # Safety
     /// `out` must be valid for writing sixteen bytes.
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    pub(super) unsafe fn store(out: *mut u8, block: uint8x16_t) {
+    pub(super) unsafe fn store(out: *mut u8, block: Digits) {
         // SAFETY: as the caller promises.
         unsafe { vst1q_u8(out, block) }
     }
 
     /// The characters from `count` on, at most sixteen, and zero bytes after them.
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
-    pub(super) fn skip(block: uint8x16_t, count: usize) -> uint8x16_t {
+    pub(super) fn skip(block: Digits, count: usize) -> Digits {
         // SAFETY: sixteen bytes from an offset of at most sixteen lie inside the table.
         unsafe { vqtbl1q_u8(block, vld1q_u8(FROM.as_ptr().add(count.min(16)))) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn sixteen(high: u64, low: u64) -> (Digits, u32) {
+        let split = |v: u64| [v / 10_000, v % 10_000].map(|n| i16::try_from(n).unwrap_or(0));
+        let [a, b] = split(high);
+        let [c, d] = split(low);
+        // SAFETY: SSE2 is baseline on x86-64. No memory accesses.
+        unsafe {
+            let fours = _mm_setr_epi16(a, b, c, d, 0, 0, 0, 0);
+            // floor(n / 100) = n * 5243 >> 19 below 10000, and
+            // floor(n / 10) = n * 6554 >> 16 below 100.
+            let hundreds = _mm_srli_epi16(_mm_mulhi_epu16(fours, _mm_set1_epi16(5243)), 3);
+            let rest = _mm_sub_epi16(fours, _mm_mullo_epi16(hundreds, _mm_set1_epi16(100)));
+            let pairs = _mm_unpacklo_epi16(hundreds, rest);
+            let tens = _mm_mulhi_epu16(pairs, _mm_set1_epi16(6554));
+            let ones = _mm_sub_epi16(pairs, _mm_mullo_epi16(tens, _mm_set1_epi16(10)));
+            let digits = _mm_or_si128(tens, _mm_slli_epi16(ones, 8));
+            let nonzero = _mm_movemask_epi8(_mm_cmpeq_epi8(digits, _mm_setzero_si128())) ^ 0xffff;
+            (_mm_or_si128(digits, _mm_set1_epi8(48)), nonzero.leading_zeros() - 16)
+        }
+    }
+
+    /// # Safety
+    /// `out` must be valid for writing sixteen bytes.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) unsafe fn store(out: *mut u8, block: Digits) {
+        // SAFETY: SSE2 is baseline and the caller provides sixteen bytes.
+        unsafe { _mm_storeu_si128(out.cast(), block) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn skip(block: Digits, count: usize) -> Digits {
+        let mut padded = [0u8; 32];
+        // SAFETY: even at offset sixteen the load lies inside the array.
+        unsafe {
+            store(padded.as_mut_ptr(), block);
+            _mm_loadu_si128(padded.as_ptr().add(count.min(16)).cast())
+        }
     }
 }
 
@@ -717,7 +766,7 @@ mod tests {
     /// Both ways of holding the digits, on a target which has both.
     fn check<T: Into<Text<plain::Body>> + Into<FloatText> + std::fmt::Display + Copy>(value: T) {
         check_as::<plain::Body>(value);
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         check_as::<block::Body>(value);
     }
 
@@ -832,7 +881,7 @@ mod tests {
 
     /// The block is the sixteen digits, ends in the zeros it reports, and loses the characters
     /// it is asked to.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     #[test]
     fn float_text_block_holds_sixteen_digits() {
         let mut state = 0x2545_f491_4f6c_dd1du64;

@@ -706,11 +706,11 @@ fn scalar_arrays() -> Vec<Scalars> {
         ("\u{65e5}\u{672c}\u{8a9e}", "\"\u{65e5}\u{672c}\u{8a9e}\""),
         ("last", r#""last""#),
     ];
-    // AArch64 writes every string in place; the other targets a short one in which the look
+    // AArch64 and x86-64 write every string in place; the other targets a short one in which the look
     // before the copy finds no byte to escape.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     let clean = |_: &[u8]| true;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let clean = json_copied_in_place;
     for (name, kind) in [("str", 3), ("string", 8)] {
         let keep: Vec<Vec<u8>> = TEXTS.iter().map(|(text, _)| text.as_bytes().to_vec()).collect();

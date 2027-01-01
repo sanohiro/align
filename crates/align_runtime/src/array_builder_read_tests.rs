@@ -198,8 +198,14 @@ fn array_builder_read_failure_probe() {
     if mode == "append-tail-overflow" {
         // Seed the logical count near the limit with real space for both incoming bytes.
         unsafe {
-            (*owner.0).len = isize::MAX.unsigned_abs() - 1;
-            (*owner.0).cap = isize::MAX.unsigned_abs();
+            // Region appends fill the last slot before requesting another chunk.
+            // Keep place() at the real allocation when simulating preceding chunks.
+            let b = &mut *owner.0;
+            b.len = isize::MAX.unsigned_abs() - 1;
+            if !b.arena.is_null() {
+                b.data = b.data.wrapping_sub(b.len);
+            }
+            b.cap = isize::MAX.unsigned_abs();
             align_rt_array_builder_append(owner.0, [1u8, 2].as_ptr(), 2);
         }
         panic!("append exceeded the signed count");
