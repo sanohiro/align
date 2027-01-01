@@ -18863,6 +18863,16 @@ impl Bump {
 
 #[cfg(test)]
 impl Arena {
+    /// An allocation of either class of [`Bump`]. Only a task group asks for zeros.
+    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+        self.bump.alloc::<CHUNK>(size, align, zeroed, &mut self.blocks)
+    }
+
+    /// Exactly the requested range is zero, not the rest of the block.
+    fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
+        self.alloc_class(size, align, true)
+    }
+
     fn first_block(&self) -> usize {
         core::ptr::from_ref(self).addr() + core::mem::size_of::<Self>()
     }
@@ -18876,11 +18886,6 @@ impl Arena {
 }
 
 impl Arena {
-    #[inline]
-    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
-        self.bump.alloc::<CHUNK>(size, align, zeroed, &mut self.blocks)
-    }
-
     /// The free bytes of the active block. A caller which writes there and then allocates what it
     /// wrote, with an alignment of one, gets the same bytes if they fit. The pointer to their
     /// beginning comes from the block, so it may read what was written through the slice.
@@ -18899,13 +18904,7 @@ impl Arena {
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
     fn alloc_uninit(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, false)
-    }
-
-    /// Conservative allocation class: initialize exactly the requested range, never the chunk's
-    /// untouched spare capacity.
-    fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, true)
+        self.bump.alloc::<CHUNK>(size, align, false, &mut self.blocks)
     }
 }
 
@@ -18937,7 +18936,9 @@ pub unsafe extern "C" fn align_rt_arena_begin_frame(storage: *mut u8, bytes: i64
     unsafe { Arena::open(storage.cast(), first, true) }
 }
 
-/// Bump-allocate `size` bytes (with `align`) from the arena.
+/// Bump-allocate `size` bytes (with `align`) from the arena. They hold no value: generated code writes
+/// what it reads later, as it does with [`align_rt_alloc`]. A build with debug assertions fills them
+/// with `0xa5`, so each test of a program with an arena holds this.
 ///
 /// # Safety
 /// `arena` must be null or a valid pointer returned by [`align_rt_arena_begin`] or
@@ -18960,9 +18961,12 @@ pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, alig
         return core::ptr::null_mut();
     };
     let arena = unsafe { &mut *arena };
-    // The public/generated ABI remains conservative until MIR initialization facts select an
-    // explicit uninitialized call. Runtime-internal proven overwrite/copy sites use `alloc_uninit`.
-    arena.alloc_zeroed(size, align)
+    let storage = arena.alloc_uninit(size, align);
+    if cfg!(debug_assertions) {
+        // SAFETY: the range was just allocated.
+        unsafe { storage.write_bytes(0xa5, size) };
+    }
+    storage
 }
 
 /// Bulk-release every allocation, keeping the arena for reuse.

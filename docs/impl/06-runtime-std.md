@@ -84,7 +84,7 @@ The center of Align's memory model (`draft.md` §6.4). bump allocator + bulk res
 ```text
 Arena* align_rt_arena_begin(void)
 Arena* align_rt_arena_begin_frame(void* storage, i64 bytes)  // header and first block in the caller's frame
-void*  align_rt_arena_alloc(Arena*, i64 size, i64 align)
+void*  align_rt_arena_alloc(Arena*, i64 size, i64 align)   // uninitialized (Plan 494)
 void   align_rt_arena_reset(Arena*)        // bulk-release all allocations. no individual free
 void   align_rt_arena_end(Arena*)          // return the arena itself
 ```

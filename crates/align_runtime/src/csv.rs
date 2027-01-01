@@ -830,7 +830,11 @@ pub unsafe extern "C" fn align_rt_csv_decode_soa_v1(
     if rows == 0 { return STATUS_OK; }
     #[cfg(test)]
     probe_update(|probe| probe.allocations += 1);
-    let base = unsafe { (&mut *arena).alloc_zeroed(total, align) };
+    // Every row writes every column, or the program ends.
+    let base = unsafe { (&mut *arena).alloc_uninit(total, align) };
+    if cfg!(debug_assertions) {
+        unsafe { base.write_bytes(0xa5, total) };
+    }
     let offsets = zeroed(&mut offsets, if header == HEADER_PRESENT { fields.len() } else { 0 });
     if header == HEADER_PRESENT {
         let mut off = 0usize;
