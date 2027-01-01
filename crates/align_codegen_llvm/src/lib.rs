@@ -39842,7 +39842,7 @@ fn main() -> i32 = 0
             // A long value goes from memory to the result and needs no defined padding.
             let copied = name == "long";
             assert_eq!(body.contains("union.frozen.freeze.1 = freeze"), padded && !copied, "{name}:\n{body}");
-            assert_eq!(body.contains("@llvm.memmove.p0.p0.i64(ptr align 8 %union.payload, ptr align 8 %0"), copied, "{name}:\n{body}");
+            assert_eq!(body.contains("@llvm.memcpy.p0.p0.i64(ptr align 8 %union.payload, ptr align 8 %0"), copied, "{name}:\n{body}");
             assert_eq!(body.contains("%union.write = alloca"), !copied, "{name}:\n{body}");
             assert_eq!(body.contains("union.payload.frozen = freeze"), !padded, "{name}:\n{body}");
         }

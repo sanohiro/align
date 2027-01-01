@@ -1095,6 +1095,8 @@ class AggregateCopies {
     IntrinsicInst *End = nullptr;
     // The owner is cleared between the load and the only store.
     StoreInst *Clear = nullptr;
+    // These stores write memory which the load does not read.
+    SmallPtrSet<StoreInst *, 2> Apart;
   };
 
   // Every use of the slot of a call result, but the load and one lifetime end,
@@ -1206,6 +1208,16 @@ class AggregateCopies {
     });
   }
 
+  // A fresh array which is not yet known elsewhere lies apart from any other.
+  void findApart(Function &F, std::vector<Plan> &Plans) {
+    EarliestEscapeAnalysis Escapes(Analyses.getResult<DominatorTreeAnalysis>(F));
+    BatchAAResults Alias(Analyses.getResult<AAManager>(F), &Escapes);
+    for (Plan &P : Plans)
+      for (StoreInst *Store : P.Stores)
+        if (Alias.isNoAlias(MemoryLocation::get(Store), MemoryLocation::get(P.Load)))
+          P.Apart.insert(Store);
+  }
+
   void apply(Plan &P) {
     LoadInst &Load = *P.Load;
     Value *From = Load.getPointerOperand();
@@ -1233,8 +1245,9 @@ class AggregateCopies {
       if (is_contained(P.Ends, Store)) P.End->clone()->insertAfter(Store->getIterator());
       IRBuilder<> Builder(Store);
       // Nothing can overlap part of a slot that the copy covers. Any other
-      // pair may overlap, as the load and store pair allowed.
-      if (Whole(To) || Whole(From))
+      // pair may overlap, as the load and store pair allowed. LLVM makes one
+      // copy of a loop of copies, but not of moves.
+      if (Whole(To) || Whole(From) || P.Apart.contains(Store))
         Builder.CreateMemCpy(To, Store->getAlign(), From, Load.getAlign(), Size);
       else
         Builder.CreateMemMove(To, Store->getAlign(), From, Load.getAlign(), Size);
@@ -1248,6 +1261,31 @@ class AggregateCopies {
     if (!Ty->isAggregateType()) return false;
     TypeSize Size = DL.getTypeStoreSize(Ty);
     return !Size.isScalable() && Size.getFixedValue() > 64;
+  }
+
+  // How many loads LLVM makes of one of the value.
+  static uint64_t scalars(Type *Ty) {
+    if (auto *Array = dyn_cast<ArrayType>(Ty))
+      return Array->getNumElements() * scalars(Array->getElementType());
+    auto *Struct = dyn_cast<StructType>(Ty);
+    if (!Struct) return 1;
+    uint64_t Count = 0;
+    for (Type *Field : Struct->elements()) Count += scalars(Field);
+    return Count;
+  }
+
+  // A small record with many fields is copied in fewer and wider registers too.
+  // A slot keeps its scalars, which LLVM takes apart to remove it.
+  bool isManyFields(const LoadInst &Load) const {
+    Type *Ty = Load.getType();
+    TypeSize Size = DL.getTypeStoreSize(Ty);
+    auto InSlot = [](const Value *Pointer) { return isa<AllocaInst>(getUnderlyingObject(Pointer)); };
+    return Ty->isStructTy() && !Size.isScalable() &&
+           scalars(Ty) > 2 * divideCeil(Size.getFixedValue(), 16) &&
+           !InSlot(Load.getPointerOperand()) && none_of(Load.users(), [&](const User *User) {
+             auto *Store = dyn_cast<StoreInst>(User);
+             return Store && InSlot(Store->getPointerOperand());
+           });
   }
 
   // A cleanup pair hides the value that its return stores.
@@ -1526,12 +1564,16 @@ public:
     SmallPtrSet<StoreInst *, 8> Cleared;
     for (BasicBlock &B : F) for (Instruction &I : B) {
       auto *Load = dyn_cast<LoadInst>(&I);
-      if (!Load || !Load->isSimple() || !isLarge(Load->getType())) continue;
+      if (!Load || !Load->isSimple() || !(isLarge(Load->getType()) || isManyFields(*Load)))
+        continue;
       Plan P;
       if (plan(*Load, P) && (!P.Clear || Cleared.insert(P.Clear).second))
         Plans.push_back(std::move(P));
     }
-    for (Plan &P : Plans) apply(P);
+    if (!Plans.empty()) {
+      findApart(F, Plans);
+      for (Plan &P : Plans) apply(P);
+    }
     if (!Plans.empty()) Analyses.invalidate(F, PreservedAnalyses::none());
     removeSlots(F);
     clearAsBlocks(F);

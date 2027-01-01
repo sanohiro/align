@@ -31,6 +31,7 @@ LOOP = 'for (int64_t i = 0; i < xs_n; i++)'
 
 ALIGN_HEAD = '''
 pub P { active: bool, id: i32, x: f64, y: f64 }
+pub W { a: i64, b: i64, c: i32, d: i32, e: i32, f: i16, g: i16, h: u8, i: u8, on: bool, off: bool }
 fn in_word(c: u8) -> bool = (c >= 97 as u8 && c <= 122 as u8) || (c >= 65 as u8 && c <= 90 as u8) || c == 95 as u8
 fn is_json(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8
 Pair { a: i64, b: i64 }
@@ -74,11 +75,13 @@ C_HEAD = r'''
 typedef struct { const char *data; int64_t len; } str;
 struct view { void *data; int64_t len; };
 typedef struct { double x, y; int32_t id; bool active; } P; // Align puts the widest field first
+typedef struct { int64_t a, b; int32_t c, d, e; int16_t f, g; uint8_t h, i; bool on, off; } W;
 static inline int64_t mix(int64_t x) { return (int64_t)((uint64_t)(x ^ (x >> 17)) * 6364136223846793005u + 1442695040888963407u); }
 '''
 RUST_HEAD = '''
 use std::collections::HashMap;
 #[repr(C)] #[derive(Clone, Copy)] pub struct P { pub x: f64, pub y: f64, pub id: i32, pub active: bool }
+#[repr(C)] #[derive(Clone, Copy)] pub struct W { pub a: i64, pub b: i64, pub c: i32, pub d: i32, pub e: i32, pub f: i16, pub g: i16, pub h: u8, pub i: u8, pub on: bool, pub off: bool }
 fn mix(x: i64) -> i64 { (x ^ (x >> 17)).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) }
 '''
 INPUTS = r'''
@@ -94,6 +97,8 @@ static int64_t idx[AREA];
 static const int64_t *in_idx_i64(int64_t n) { return idx; }
 static P rows[AREA];
 static const P *in_rows_P(int64_t n) { return rows; }
+static W wide[AREA];
+static const W *in_wide_W(int64_t n) { return wide; }
 static str words[AREA];
 static const str *in_ws_str(int64_t n) { return words; }
 static char texts_s[AREA + 64], texts_u[AREA + 64], texts_d[AREA + 64];
@@ -125,6 +130,7 @@ static void fill(void) {
   for (int64_t i = 0; i < AREA; i++) {
     idx[i] = next() % 256;
     rows[i] = (P){next() % 1000 / 8.0, next() % 1000 / 8.0, next() % 1000, next() % 2};
+    wide[i] = (W){i, rows[i].id, i, i, i, i, i, i, i, rows[i].active, !rows[i].active};
   }
   // Text: words of 1 to 12 letters, a line of 4 to 11 words; the same with letters of two and three bytes; numbers.
   int64_t at = 0, left = 6;
@@ -247,6 +253,23 @@ case(ROWS, 'where_ranges', 'rows:P', '= rows.where(fn p { (p.id > 100 && p.id < 
 case(ROWS, 'lambda', 'rows:P k=2.5:f64', '= rows.where(fn p { p.active }).map(fn p { p.x * p.y + k }).sum()', f'double s = 0; {EACH} if (rows[i].active) s += rows[i].x * rows[i].y + k; return s;', ret='f64')
 case(ROWS, 'where_to_array', 'rows:P', '{ a := rows.where(fn p { p.active }).to_array()\n  return a.len() + (a[a.len() - 1].id as i64) }', f'P *a = malloc(rows_n * sizeof *a); int64_t c = 0; {EACH} if (rows[i].active) a[c++] = rows[i]; int64_t r = c + a[c - 1].id; free(a); return r;', 'let a: Vec<P> = rows.iter().copied().filter(|p| p.active).collect(); a.len() as i64 + a[a.len() - 1].id as i64')
 case(ROWS, 'fresh_where', 'rows:P k=fresh:i64', '{ a := rows.where(fn p { (mix((p.id as i64) ^ k) & 1023) < 512 }).to_array()\n  return a.len() }', f'P *a = malloc(rows_n * sizeof *a); int64_t c = 0; {EACH} if ((mix(rows[i].id ^ k) & 1023) < 512) a[c++] = rows[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<P> = rows.iter().copied().filter(|p| mix(p.id as i64 ^ k) & 1023 < 512).collect(); a.len() as i64')
+WIDE = EACH.replace('rows', 'wide')
+LAST = 'int64_t r = c + a[c - 1].b; free(a); return r;'
+case(ROWS, 'wide_where', 'wide:W', '{ a := wide.where(fn w { w.on }).to_array()\n  return a.len() + a[a.len() - 1].b }', f'W *a = malloc(wide_n * sizeof *a); int64_t c = 0; {WIDE} if (wide[i].on) a[c++] = wide[i]; {LAST}', 'let a: Vec<W> = wide.iter().copied().filter(|w| w.on).collect(); a.len() as i64 + a[a.len() - 1].b')
+for name, bound in (('fresh_where', 512), ('fresh_where_few', 20)):
+    case(ROWS, f'wide_{name}', 'wide:W k=fresh:i64', f'{{ a := wide.where(fn w {{ (mix(w.a ^ k) & 1023) < {bound} }}).to_array()\n  return a.len() }}', f'W *a = malloc(wide_n * sizeof *a); int64_t c = 0; {WIDE} if ((mix(wide[i].a ^ k) & 1023) < {bound}) a[c++] = wide[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', f'let a: Vec<W> = wide.iter().copied().filter(|w| mix(w.a ^ k) & 1023 < {bound}).collect(); std::hint::black_box(&a); a.len() as i64')
+case(ROWS, 'wide_to_array', 'wide:W', '{ a := wide.to_array()\n  return a.len() + a[a.len() - 1].b }', f'W *a = malloc(wide_n * sizeof *a); int64_t c = wide_n; {WIDE} a[i] = wide[i]; {LAST}', 'let a = wide.to_vec(); a.len() as i64 + a[a.len() - 1].b')
+case(ROWS, 'wide_push', 'wide:W', """{
+  mut b: array_builder<W> := array_builder()
+  mut i := 0
+  loop {
+    if i >= wide.len() { break }
+    b.push(wide[i])
+    i = i + 1
+  }
+  a := b.build()
+  return a.len() + a[a.len() - 1].b
+}""", None, 'let mut a: Vec<W> = Vec::new(); for w in wide { a.push(*w) } a.len() as i64 + a[a.len() - 1].b')
 COLS = 'soa'
 C_COLS = 'const char *base = (const char *)cols; const int32_t *id = (const int32_t *)(base + (cols_n + 3) / 4 * 4); const double *x = (const double *)(base + ((const char *)(id + cols_n) - base + 7) / 8 * 8), *y = x + cols_n; (void)x, (void)y, (void)id;'
 OVER = 'for (int64_t i = 0; i < cols_n; i++)'
