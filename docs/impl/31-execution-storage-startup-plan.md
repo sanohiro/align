@@ -552,7 +552,7 @@ are separated by no branch, loop edge, early exit, recoverable failure,
 or observable side effect
 have no intervening operation, other than the cluster allocations, that is not
 proved total, nonallocating, nonblocking, and nondiverging
-use the existing generated-MIR `ArenaAlloc` path, whose public runtime ABI is conservatively zeroed
+use the existing generated-MIR `ArenaAlloc` path, whose public runtime ABI was conservatively zeroed until [plan 494](494-arena-storage-without-zeros.md)
 need no individual Drop beyond the region's admitted cleanup class
 escape only through views already admitted by that region
 have a checked total size and target-layout offset calculation

@@ -3504,12 +3504,12 @@ pub enum PartitionCodegenView<'a> {
 #[derive(Debug)]
 struct BodyFacts {
     cold: bool,
-    shared_borrows_are_stable: bool,
+    memory_follows_the_rules: bool,
 }
 
 impl BodyFacts {
     fn of(function: &Function) -> BodyFacts {
-        BodyFacts { cold: function.cold, shared_borrows_are_stable: shared_borrows_are_stable(function) }
+        BodyFacts { cold: function.cold, memory_follows_the_rules: memory_follows_the_rules(function) }
     }
 }
 
@@ -4903,7 +4903,9 @@ fn lower_prepared_module<'c>(
     let drop_helpers = std::cell::RefCell::new(HashMap::default());
     for f in program.fns.iter().filter(|function| scope.defines(function)) {
         let builder = ctx.create_builder();
-        let stack_headers = stack_header_plan(f);
+        let byte_storage_plan = align_mir::byte_storage::plan(f, &byte_calls);
+        // A buffer whose bytes are in the frame has no header at all.
+        let stack_headers = stack_header_plan(f).without(|slot| byte_storage_plan.contains(slot));
         let view_facts = view_facts_plan(f);
         let borrowed_element_validation = BorrowedElementValidationIndex::new(f);
         let counted_loops = program
@@ -4966,10 +4968,13 @@ fn lower_prepared_module<'c>(
             values: HashMap::default(),
             integer_options: HashMap::default(),
             has_index_checks: None,
-            byte_storage_plan: align_mir::byte_storage::plan(f, &byte_calls),
+            byte_storage_plan,
             cursor_plan: align_mir::cursor::plan(f),
             cursors: Vec::new(),
+            searches: align_mir::searches::plan(program, f),
+            search_lists: Vec::new(),
             byte_storage: HashMap::default(),
+            constant_slots: HashSet::default(),
             stack_header_slots: stack_headers.slots,
             stack_header_storage: stack_headers.storage,
             texts_in_place: rt_lto_skip_guarded,
@@ -4985,6 +4990,7 @@ fn lower_prepared_module<'c>(
             current_mir_statement: None,
             math_visibility_ordinal: 0,
             alias_scopes: HashMap::default(),
+            apart: apart_views(f),
             view_header_slots: view_facts.headers,
             view_facts: view_facts.enabled,
             view_parts: HashMap::default(),
@@ -7630,6 +7636,29 @@ fn closure_struct_type<'c>(ctx: &'c Context) -> StructType<'c> {
 // Array elements are addressable through both typed views and native byte
 // readers. LLVM requires a non-byte load to match the original store type.
 // Keep scalar SSA and standalone slots as i1, and use i8 in element storage.
+/// The slot of each view which a loop with views that are apart reads or writes, by the value of the view or of its pointer.
+fn apart_views(f: &Function) -> HashMap<align_mir::ValueId, Slot> {
+    let mut views = HashMap::default();
+    if f.apart.is_empty() {
+        return views;
+    }
+    let lets = || f.blocks.iter().flat_map(|block| &block.stmts).filter_map(|stmt| if let Stmt::Let(value, rvalue) = stmt { Some((*value, rvalue)) } else { None });
+    for (value, rvalue) in lets() {
+        if let Rvalue::Load(slot) = rvalue {
+            views.insert(value, *slot);
+        }
+    }
+    for (value, rvalue) in lets() {
+        let slot = match rvalue {
+            Rvalue::SlicePtr(Operand::Value(view)) => views.get(view).copied(),
+            Rvalue::SlicePtr(Operand::BorrowedPlace(place)) if place.path.is_empty() => Some(place.slot),
+            _ => None,
+        };
+        views.extend(slot.map(|slot| (value, slot)));
+    }
+    views
+}
+
 fn element_storage_type<'c>(ctx: &'c Context, ty: BasicTypeEnum<'c>) -> BasicTypeEnum<'c> {
     if ty == ctx.bool_type().into() { ctx.i8_type().into() } else { ty }
 }
@@ -8755,9 +8784,10 @@ fn declare_fn<'c>(
         &f.param_modes,
         &param_tys,
         &param_values,
-        program,
-        body.shared_borrows_are_stable,
     );
+    if body.memory_follows_the_rules {
+        mark_params_without_alias(ctx, fv, &f.param_modes, &param_tys);
+    }
     // Every Align program function is module-private (internal) EXCEPT:
     //  - the C entry: an `-> i32` `main` keeps the symbol name `main` and IS the C entry (`crt0`
     //    resolves it by name), so it must stay external. A `Result`- or `Unit`-returning main body
@@ -8866,8 +8896,6 @@ fn declare_imported_fn<'c>(
         &imp.param_modes,
         &imp.params,
         &param_values,
-        program,
-        false,
     );
     Ok(fv)
 }
@@ -8934,20 +8962,13 @@ fn mark_borrow_param_contracts_at(
 /// State the borrowed **view header** parameter facts (plan 69 §2.2, plan 68 G1).
 ///
 /// A `borrow`/`borrow mut` view parameter is a pointer to the function's own `{ptr,len}` header, so
-/// `nonnull dereferenceable(16) align 8` is structural and unconditional. `noalias` is not: it is
-/// emitted only on a read-only `borrow` header, and only when `body_states_noalias` says this
-/// function's body is available and has no raw pointer. A writable header has no
-/// `readonly` companion claim, so `noalias` on it would turn an aliasing pair of arguments into
-/// undefined behaviour rather than into a diagnostic — `borrow mut` therefore gains only the
-/// non-aliasing facts, and an imported declaration (no body) gains no `noalias` either.
+/// `nonnull dereferenceable(16) align 8` is structural and unconditional.
 fn mark_view_header_param_facts<'c>(
     ctx: &'c Context,
     function: FunctionValue<'c>,
     modes: &[align_ast::ParamMode],
     param_tys: &[Ty],
     param_values: &[BasicTypeEnum<'c>],
-    program: &Program,
-    body_states_noalias: bool,
 ) {
     let header_ty: BasicTypeEnum<'c> = slice_struct_type(ctx).into();
     let starts = physical_params(param_tys, modes, 0);
@@ -8961,21 +8982,7 @@ fn mark_view_header_param_facts<'c>(
         if !is_view_header_ty(ty) || param_values.get(index) != Some(&header_ty) {
             continue;
         }
-        // The `borrow mut` drop-flag ABI passes `{value_ptr, cleanup_ptr}` *by value*, which is not
-        // a pointer parameter: a pointer attribute on it would be invalid IR.
-        let drop_flag = align_sema::needs_drop_flag(
-            ty,
-            &program.structs,
-            &program.tuples,
-            &program.enums,
-            &program.tagged_types,
-        );
-        let pointer_param = match mode {
-            align_ast::ParamMode::Borrow => true,
-            align_ast::ParamMode::BorrowMut => !drop_flag,
-            align_ast::ParamMode::ByValue | align_ast::ParamMode::Out => false,
-        };
-        if !pointer_param {
+        if !matches!(mode, align_ast::ParamMode::Borrow | align_ast::ParamMode::BorrowMut) || !takes_pointer(function, starts[index]) {
             continue;
         }
         let location = inkwell::attributes::AttributeLoc::Param(starts[index]);
@@ -8984,8 +8991,31 @@ fn mark_view_header_param_facts<'c>(
         add_enum_attr(ctx, function, location, "nonnull");
         add_valued_enum_attr(ctx, function, location, "dereferenceable", VIEW_HEADER_SIZE);
         add_valued_enum_attr(ctx, function, location, "align", VIEW_HEADER_ALIGN);
-        if body_states_noalias && mode == align_ast::ParamMode::Borrow {
-            add_enum_attr(ctx, function, location, "noalias");
+    }
+}
+
+/// Whether this LLVM parameter is a bare pointer. A `borrow mut` whose drop state may change is the pair
+/// `{value_ptr, cleanup_ptr}`, which takes no attribute of a pointer.
+fn takes_pointer(function: FunctionValue<'_>, parameter: u32) -> bool {
+    function.get_nth_param(parameter).is_some_and(|value| value.is_pointer_value())
+}
+
+/// State `noalias` on the headers which a function with a body borrows (plans 463 and 493).
+///
+/// The place of a header is reached by its parameter alone: a view addresses elements and never the header of their
+/// owner. Elements say nothing. The checker overlooks calls in which two arguments reach the same ones, and a function
+/// between the two hides such a call from any rule about the signature.
+fn mark_params_without_alias<'c>(
+    ctx: &'c Context,
+    function: FunctionValue<'c>,
+    modes: &[align_ast::ParamMode],
+    param_tys: &[Ty],
+) {
+    use align_ast::ParamMode::{Borrow, BorrowMut};
+    let starts = physical_params(param_tys, modes, 0);
+    for ((&ty, &mode), &start) in param_tys.iter().zip(modes).zip(&starts) {
+        if matches!(mode, Borrow | BorrowMut) && is_view_header_ty(ty) && takes_pointer(function, start) {
+            add_enum_attr(ctx, function, inkwell::attributes::AttributeLoc::Param(start), "noalias");
         }
     }
 }
@@ -9752,8 +9782,13 @@ struct FnGen<'c, 'a> {
     byte_storage_plan: align_mir::byte_storage::ByteStoragePlan,
     /// The loops which keep the handle of a buffer or builder in registers, and where each of them does.
     cursor_plan: align_mir::cursor::CursorPlan,
+    /// The searches of loops which find their places ahead, and the list of each.
+    searches: std::collections::BTreeMap<align_mir::ValueId, align_mir::searches::Search>,
+    search_lists: Vec<PointerValue<'c>>,
     cursors: Vec<Cursor<'c>>,
     byte_storage: HashMap<Slot, inkwell::values::PointerValue<'c>>,
+    /// Slots whose pointer is that of a constant.
+    constant_slots: HashSet<Slot>,
     /// Conservative whole-MIR proof for builder headers whose pointer never leaves its defining
     /// function/local. Each selected local gets one reusable 64-byte entry alloca; new/load value
     /// maps choose the stack init and consuming runtime entry points.
@@ -9789,6 +9824,8 @@ struct FnGen<'c, 'a> {
     /// `in`/`out` scopes share a fresh disjoint domain per id, so the loop's source load
     /// (`!alias.scope in`, `!noalias out`) and `dst` store (`!alias.scope out`, `!noalias in`) are
     /// proven not to overlap. Globally unique per (function, id) so distinct loops never collide.
+    /// For each view value of a loop whose views are apart, the slot of the view (`align_mir::Apart`).
+    apart: HashMap<align_mir::ValueId, Slot>,
     alias_scopes: HashMap<u32, (inkwell::values::MetadataValue<'c>, inkwell::values::MetadataValue<'c>)>,
     /// Plan 69 PR 1: the borrowed header parameters materialized once in the entry block, and
     /// whether this body may state the header/element alias facts at all ([`view_facts_plan`]).
@@ -9817,7 +9854,7 @@ struct FnGen<'c, 'a> {
 }
 
 fn is_builder_header_ty(ty: Ty) -> bool {
-    ty == Ty::Builder || ty.is_array_builder()
+    matches!(ty, Ty::Builder | Ty::Buffer) || ty.is_array_builder()
 }
 
 // ── View-header facts (plan 69 PR 1 / plan 68 G1, G2's `!range` half) ───────────────────────────
@@ -9833,8 +9870,8 @@ fn is_builder_header_ty(ty: Ty) -> bool {
 //
 // The first two are only sound while nothing in the body can write header memory a parameter
 // pointer may reach, so they are gated on [`view_facts_plan`], a whitelist proof that fails closed.
-// A shared `borrow` also carries `noalias`, by the rule of the language in
-// [`shared_borrows_are_stable`], so LLVM keeps its header in a loop where that proof fails.
+// Each of these headers also carries `noalias`, by the rule of the language in
+// [`memory_follows_the_rules`], so LLVM keeps a header in a loop where that proof fails.
 
 /// The byte size of the `{ptr,len}` view header (`slice_struct_type`) — the extent claimed by
 /// `dereferenceable` on a borrowed header parameter. Asserted against the real data layout in
@@ -9967,6 +10004,7 @@ fn rvalue_keeps_view_facts(f: &Function, rv: &Rvalue) -> bool {
         | Rvalue::SoaColumn { .. }
         | Rvalue::SoaGather { .. }
         | Rvalue::SliceLen(_)
+        | Rvalue::ViewsApart(..)
         | Rvalue::IndexedFieldView(_)
         | Rvalue::SlicePtr(_)
         | Rvalue::SliceIndex(..)
@@ -10033,12 +10071,11 @@ fn stmt_keeps_view_facts(f: &Function, stmt: &Stmt) -> bool {
     }
 }
 
-/// Whether what a shared `borrow` parameter of `f` points to stays as it is until `f` returns, which
-/// is what `noalias` states beside `readonly` (plan 463). The checker sees to it: no argument of a
-/// call may write what another one borrows, a closure captures no exclusive borrow, a view passed or
-/// captured by value is read-only, and a task writes nothing which it captured. Only a raw pointer
-/// could get past these rules.
-fn shared_borrows_are_stable(f: &Function) -> bool {
+/// Whether `f` reaches memory only as the rules of the language let it, which is what `noalias` on its
+/// parameters needs (plans 463 and 493). The checker sees to it: no argument of a call may write what
+/// another one borrows, a closure captures no exclusive borrow, a view passed or captured by value is
+/// read-only, and a task writes nothing which it captured. Only a raw pointer could get past these rules.
+fn memory_follows_the_rules(f: &Function) -> bool {
     !f.slots.iter().chain(&f.value_tys).any(|ty| *ty == Ty::Raw)
 }
 
@@ -10099,6 +10136,22 @@ fn view_tbaa_tags(ctx: &Context) -> (inkwell::values::MetadataValue<'_>, inkwell
     )
 }
 
+/// The list of places which a search finds ahead, as `align_runtime::SearchAhead` has it: words, and then the places.
+pub const SEARCH_AHEAD_BYTES: u32 = 824;
+
+/// A word of this list.
+#[derive(Clone, Copy)]
+enum SearchWord {
+    At,
+    Count,
+    Last,
+    From,
+    Byte,
+    To,
+    Blocks,
+    Places,
+}
+
 /// Where a loop keeps what it knows of a buffer or builder which it only extends (`align_mir::cursor`). These slots of
 /// the frame become registers.
 #[derive(Clone, Copy)]
@@ -10124,8 +10177,9 @@ struct FreePlace<'c> {
 /// What a program writes into a builder by itself.
 #[derive(Clone, Copy)]
 enum ShortText<'c> {
-    /// An address and a number of bytes, not zero and at most [`align_mir::cursor::SHORT_TEXT`].
-    Literal(PointerValue<'c>, u64),
+    /// An address and a number of bytes, not zero and at most [`align_mir::cursor::SHORT_TEXT`]: a literal, or a part
+    /// whose length is known.
+    Bytes(PointerValue<'c>, u64),
     Char(IntValue<'c>),
 }
 
@@ -10280,7 +10334,17 @@ struct StackHeaderPlan {
     template_values: HashSet<ValueId>,
 }
 
-/// Select only directly-bound builder locals whose header cannot escape. This deliberately rejects
+impl StackHeaderPlan {
+    fn without(mut self, other: impl Fn(Slot) -> bool) -> Self {
+        self.slots.retain(|&slot| !other(slot));
+        self.storage.retain(|&slot| !other(slot));
+        self.new_values.retain(|_, slot| !other(*slot));
+        self.load_values.retain(|_, slot| !other(*slot));
+        self
+    }
+}
+
+/// Select only directly-bound locals with a builder or buffer whose header cannot escape. This deliberately rejects
 /// aliases, user-call arguments/returns, lifted-lambda threading, and any derived builder-typed SSA
 /// value. False negatives retain the boxed ABI; a false positive would return a stack pointer, so
 /// the proof stays intentionally small and auditable.
@@ -10293,6 +10357,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
             if let Stmt::Let(v, rv) = stmt {
                 match rv {
                     Rvalue::BuilderNew { .. }
+                    | Rvalue::BufferNew { .. }
                     | Rvalue::ArrayBuilderNew { region: None, .. } => {
                         new_defs.insert(*v, f.value_tys[*v as usize]);
                     }
@@ -10403,7 +10468,7 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                     // Any builder-typed transform other than a direct new/load can carry a pointer
                     // across a call/branch/return boundary. Reject every candidate of that type.
                     if is_builder_header_ty(f.value_tys[*v as usize])
-                        && !matches!(rv, Rvalue::BuilderNew { .. } | Rvalue::ArrayBuilderNew { .. } | Rvalue::Load(_))
+                        && !matches!(rv, Rvalue::BuilderNew { .. } | Rvalue::BufferNew { .. } | Rvalue::ArrayBuilderNew { .. } | Rvalue::Load(_))
                     {
                         let ty = f.value_tys[*v as usize];
                         for slot in stores.keys().copied().filter(|s| f.slots[*s as usize] == ty) {
@@ -10429,6 +10494,17 @@ fn stack_header_plan(f: &Function) -> StackHeaderPlan {
                         | Rvalue::ArrayBuilderBuild { builder }
                         | Rvalue::ArrayBuilderLen(builder)
                         | Rvalue::ArrayBuilderRead { builder, .. } => Some(builder),
+                        Rvalue::BufferBytes(buffer)
+                        | Rvalue::BufferLen(buffer)
+                        | Rvalue::BufferCapacity(buffer)
+                        | Rvalue::BufferPut { buffer, .. }
+                        | Rvalue::BufferAppend { buffer, .. }
+                        | Rvalue::BufferAppendFilled { buffer, .. }
+                        | Rvalue::ReaderRead(_, buffer)
+                        | Rvalue::ReaderReadLine(_, buffer)
+                        | Rvalue::FilePread { buffer, .. }
+                        | Rvalue::FilePreadInto { buffer, .. }
+                            if f.operand_ty(buffer) == Ty::Buffer => Some(buffer),
                         _ => None,
                     };
                     if let Some(builder) = builder {
@@ -10816,6 +10892,54 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let out_list = self.ctx.metadata_node(&[out_scope.into()]);
         self.alias_scopes.insert(scope, (in_list, out_list));
         (in_list, out_list)
+    }
+
+    /// The scope of the elements of a view in the loop with this number. The names make it its own, also where the function is inlined
+    /// beside another one.
+    fn apart_scope(&self, number: usize, slot: Slot) -> inkwell::values::MetadataValue<'c> {
+        let tag = format!("{}.apart.{number}", self.f.name);
+        let domain = self.ctx.metadata_node(&[self.ctx.metadata_string(&format!("align.domain.{tag}")).into()]);
+        self.ctx.metadata_node(&[self.ctx.metadata_string(&format!("align.view.{tag}.{slot}")).into(), domain.into()])
+    }
+
+    /// Say where views are found apart. Without it LLVM may take views of two calls for apart, if a loop around the calls has
+    /// this function inlined: each call has asked for its own views alone.
+    fn declare_apart(&self, block: align_mir::BlockId) -> Result<(), CodegenError> {
+        for (number, apart) in self.f.apart.iter().enumerate().filter(|(_, apart)| apart.front == block) {
+            let name = "llvm.experimental.noalias.scope.decl";
+            let declare = Intrinsic::find(name).and_then(|intrinsic| intrinsic.get_declaration(self.module, &[]))
+                .ok_or_else(|| self.err(format!("intrinsic {name} not found")))?;
+            for slot in apart.written.iter().chain(&apart.read) {
+                let list = self.ctx.metadata_node(&[self.apart_scope(number, *slot).into()]);
+                self.builder.build_call(declare, &[list.into()], "").map_err(|e| self.err(e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Say of an element of a view that it is none of those which are apart from it (`align_mir::Apart`).
+    fn tag_apart(&self, instruction: inkwell::values::InstructionValue<'c>, view: &Operand) -> Result<(), CodegenError> {
+        let Some(block) = self.current_mir_block else { return Ok(()) };
+        let slot = match view {
+            Operand::Value(value) => self.apart.get(value).copied(),
+            Operand::BorrowedPlace(place) if place.path.is_empty() => Some(place.slot),
+            _ => None,
+        };
+        let Some(slot) = slot else { return Ok(()) };
+        for (number, apart) in self.f.apart.iter().enumerate() {
+            let is_written = apart.written.contains(&slot);
+            if !apart.blocks.contains(&block) || !is_written && !apart.read.contains(&slot) {
+                continue;
+            }
+            let scope = |slot| self.apart_scope(number, slot);
+            let others: Vec<_> = apart.written.iter().chain(apart.read.iter().filter(|_| is_written))
+                .filter(|other| **other != slot).map(|other| scope(*other).into()).collect();
+            for (kind, list) in [("alias.scope", self.ctx.metadata_node(&[scope(slot).into()])), ("noalias", self.ctx.metadata_node(&others))] {
+                instruction.set_metadata(list, self.ctx.get_kind_id(kind)).map_err(|_| self.err("set the scope of a view"))?;
+            }
+            break;
+        }
+        Ok(())
     }
 
     /// Tag an access to view-**header** memory (`align.view.header`). A no-op in a function whose
@@ -12556,7 +12680,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
         let entry = self.blocks[self.f.entry as usize];
         self.builder.position_at_end(entry);
         self.params = self.join_parameters()?;
+        let constant = align_mir::constant_slots(self.f);
         for (i, ty) in self.f.slots.iter().enumerate() {
+            if let Some((elems, elem)) = constant.get(&(i as Slot)) {
+                let (pointer, _) = self.const_array_global(elems, *elem);
+                self.slots.insert(i as Slot, pointer);
+                self.constant_slots.insert(i as Slot);
+                continue;
+            }
             if let Some(parameter) = self.f.params.iter().position(|slot| *slot as usize == i)
                 && matches!(
                     self.f.param_modes.get(parameter),
@@ -12622,6 +12753,11 @@ impl<'c, 'a> FnGen<'c, 'a> {
             ptr.as_instruction().ok_or_else(|| self.err("byte storage alloca is not an instruction"))?
                 .set_alignment(1).map_err(|e| self.err(e))?;
             self.byte_storage.insert(slot, ptr);
+        }
+        for _ in 0..self.searches.values().map(|search| search.list + 1).max().unwrap_or(0) {
+            let list = self.ctx.i64_type().array_type(SEARCH_AHEAD_BYTES / 8);
+            let list = self.builder.build_alloca(list, "search.list").map_err(|e| self.err(e))?;
+            self.search_lists.push(list);
         }
         for _ in self.cursor_plan.cursors() {
             let word = self.ctx.i64_type();
@@ -12700,6 +12836,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         if b.stmt_lines.first().is_some_and(|&(line, _)| line == 0) {
             self.set_line(self.fn_line, 0);
         }
+        self.declare_apart(b.id)?;
         for (i, s) in b.stmts.iter().enumerate() {
             self.current_mir_statement = Some(i);
             // Anchor this statement's instructions to its source line (opt-in debug info). Keep the
@@ -12741,13 +12878,15 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     let val = self.stored_element(self.operand(op)?)?;
                     self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                 }
+                // The slot is the constant itself (`align_mir::constant_slots`).
+                Stmt::StoreConstArray { slot, .. } if self.constant_slots.contains(slot) => {}
                 Stmt::StoreConstArray { slot, elems, elem } => {
                     // Pooled all-constant array binding (doc-13 §8.4, S3): materialize the folded
                     // elements once as a `private unnamed_addr constant [N x elem]` (the #514 rodata
                     // global) and copy it into the fixed `array<T>` slot with a single `llvm.memcpy`,
-                    // in place of `n` element stores. For a read-only binding LLVM's MemCpyOpt then
-                    // replaces the slot with the constant global directly, eliminating the alloca and
-                    // the copy; a `mut` binding (excluded by sema) would keep the writable copy.
+                    // in place of `n` element stores. Here comes a slot of which a slice is made, which
+                    // is lent, or whose function has a statement which could name any slot. LLVM drops
+                    // the copy where it sees that nobody writes.
                     let dest = self.slots[slot];
                     let (src, _len) = self.const_array_global(elems, *elem);
                     let arr_ty = self.llvm_type(self.f.slots[*slot as usize]).into_array_type();
@@ -12819,6 +12958,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     };
                     let store = self.builder.build_store(ep, val).map_err(|e| self.err(e))?;
                     self.tag_view_element_access(store, self.checked_operand_ty(op)?)?;
+                    self.tag_apart(store, ptr)?;
                 }
                 Stmt::PtrStoreNoalias { ptr, index, value, scope } => {
                     // `dst[i] <- val` for a `map_into` loop: like `PtrStore`, plus the loop's `out`
@@ -13019,6 +13159,14 @@ impl<'c, 'a> FnGen<'c, 'a> {
                         };
                         self.builder
                             .build_call(self.runtime(free), &[p.into()], "")
+                            .map_err(|e| self.err(e))?;
+                    } else if ty == Ty::Buffer && self.stack_header_slots.contains(slot) {
+                        let header = self
+                            .builder
+                            .build_load(self.ctx.ptr_type(AddressSpace::default()), self.slots[slot], "dropbuf")
+                            .map_err(|e| self.err(e))?;
+                        self.builder
+                            .build_call(self.runtime(RuntimeKey::BufferFreeStack), &[header.into()], "")
                             .map_err(|e| self.err(e))?;
                     } else if let Some(elem) = ty.array_builder_element() {
                         // An unfrozen `array_builder<T>`: free its storage + header. A `string`
@@ -13304,6 +13452,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
 
     fn gen_term(&mut self, block: align_mir::BlockId, t: &Term) -> Result<(), CodegenError> {
         self.enter_cursors(block)?;
+        self.enter_searches(block)?;
         match t {
             Term::Goto(target) => {
                 let jump = self
@@ -15419,6 +15568,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.clone_in_value(value, ty, handle)?
             }
             Rvalue::StrTrim { kind, recv } => self.gen_str_trim(*kind, recv)?,
+            Rvalue::StrIsTrimmed { kind, recv } => self.gen_str_is_trimmed(*kind, recv)?,
             Rvalue::StrParseI64 { input, out } => {
                 let out_ptr = self.slots.get(out).copied().ok_or_else(|| self.err("missing parse_i64 output slot"))?;
                 let (ptr, len) = self.split_str(input)?;
@@ -15450,6 +15600,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     StrPredKind::Contains | StrPredKind::StartsWith | StrPredKind::EndsWith | StrPredKind::EqIgnoreCase => {
                         if result_ty != Ty::Bool {
                             return Err(self.err("boolean string predicate requires a bool result"));
+                        }
+                        if matches!(kind, StrPredKind::StartsWith | StrPredKind::EndsWith) {
+                            let pair = |ptr: BasicValueEnum<'c>, len: BasicValueEnum<'c>| (ptr.into_pointer_value(), len.into_int_value());
+                            if let Some(same) = self.part_equal(pair(hp, hl), pair(np, nl), *kind == StrPredKind::EndsWith)? {
+                                return Ok(Some(same.into()));
+                            }
                         }
                         let Some(BasicValueEnum::IntValue(r)) = self
                             .builder
@@ -15506,9 +15662,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 let agg = self.operand(s)?.into_struct_value();
                 let ptr = self.builder.build_extract_value(agg, 0, "wptr").map_err(|e| self.err(e))?;
                 let len = self.builder.build_extract_value(agg, 1, "wlen").map_err(|e| self.err(e))?;
-                let short = len.into_int_value().get_zero_extended_constant().filter(|&len| (1..=align_mir::cursor::SHORT_TEXT as u64).contains(&len));
-                if let Some(len) = short {
-                    self.gen_text_behind(cursor, b, ShortText::Literal(ptr.into_pointer_value(), len))?;
+                let literal = len.into_int_value().get_zero_extended_constant().filter(|&len| (1..=align_mir::cursor::SHORT_TEXT as u64).contains(&len));
+                if let Some(len) = literal.or_else(|| self.cursor_plan.part(s)) {
+                    self.gen_text_behind(cursor, b, ShortText::Bytes(ptr.into_pointer_value(), len), RuntimeKey::BuilderWrite)?;
                 } else {
                     self.write_behind(cursor, b, RuntimeKey::BuilderWrite, &[ptr.into(), len.into()])?;
                 }
@@ -15543,7 +15699,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::BuilderWriteChar(bld, c) => {
                 let b = self.operand(bld)?.into_pointer_value();
                 let c = self.operand(c)?.into_int_value();
-                self.gen_text_behind(self.cursor_plan.cursor(result_id), b, ShortText::Char(c))?;
+                self.gen_text_behind(self.cursor_plan.cursor(result_id), b, ShortText::Char(c), RuntimeKey::BuilderWrite)?;
                 return Ok(None);
             }
             Rvalue::BuilderWriteFloat(bld, x) => {
@@ -15867,6 +16023,33 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     .try_as_basic_value().basic().expect("writer operation returns i32")
             }
             Rvalue::BufferNew { capacity, fill, alignment, pages } => {
+                if let Some(slot) = self.stack_header_new_values.get(&result_id).copied() {
+                    let word = self.ctx.i32_type();
+                    let fill = match fill {
+                        Some(fill) => {
+                            let fill = self.operand(fill)?.into_int_value();
+                            self.builder.build_int_z_extend(fill, word, "buf.fill").map_err(|e| self.err(e))?
+                        }
+                        None => word.const_all_ones(),
+                    };
+                    let args = [
+                        self.stack_headers[&slot].into(),
+                        self.operand(capacity)?.into(),
+                        fill.into(),
+                        self.operand(alignment)?.into(),
+                        self.operand(pages)?.into(),
+                    ];
+                    let call = self
+                        .builder
+                        .build_call(self.runtime(RuntimeKey::BufferInitStack), &args, "buf.stack")
+                        .map_err(|e| self.err(e))?;
+                    self.apply_native_call_attributes(RuntimeKey::BufferInitStack, call);
+                    return call
+                        .try_as_basic_value()
+                        .basic()
+                        .map(Some)
+                        .ok_or_else(|| self.err("buffer_init_stack returned no value"));
+                }
                 let mut args = vec![self.operand(capacity)?.into()];
                 let key = if let Some(fill) = fill {
                     args.push(self.operand(fill)?.into());
@@ -16115,7 +16298,12 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::BufferAppend { buffer, data } => {
                 let bp = self.operand(buffer)?.into_pointer_value();
                 let (ptr, len) = self.split_str(data)?;
-                self.write_behind(self.cursor_plan.cursor(result_id), bp, RuntimeKey::BufferAppend, &[ptr.into(), len.into()])?;
+                let cursor = self.cursor_plan.cursor(result_id);
+                if let Some(len) = self.cursor_plan.part(data) {
+                    self.gen_text_behind(cursor, bp, ShortText::Bytes(ptr.into_pointer_value(), len), RuntimeKey::BufferAppend)?;
+                } else {
+                    self.write_behind(cursor, bp, RuntimeKey::BufferAppend, &[ptr.into(), len.into()])?;
+                }
                 return Ok(None);
             }
             // `buf.append_filled(length, value)` — one runtime call that grows the published window
@@ -17168,10 +17356,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             Rvalue::RandNext { rng } => {
                 let rng_ptr = self.slots[rng];
-                self.builder
-                    .build_call(self.runtime(RuntimeKey::RngNext), &[rng_ptr.into()], "rnext")
-                    .map_err(|e| self.err(e))?
-                    .try_as_basic_value().basic().expect("rng_next returns i64")
+                self.gen_random_next(rng_ptr)?.into()
             }
             Rvalue::RandRange { rng, lo, hi } => {
                 let rng_ptr = self.slots[rng];
@@ -18353,6 +18538,30 @@ impl<'c, 'a> FnGen<'c, 'a> {
                     self.builder.build_extract_value(agg, 1, "len").map_err(|e| self.err(e))?
                 }
             }
+            Rvalue::ViewsApart(a, b) => {
+                let mut ends = Vec::new();
+                for view in [a, b] {
+                    let (ptr, len) = if let Operand::BorrowedPlace(place) = view {
+                        (self.borrowed_view_part(place, 0, "borrow.view.ptr")?, self.borrowed_view_part(place, 1, "borrow.view.len")?)
+                    } else {
+                        let view = self.operand(view)?.into_struct_value();
+                        let part = |index, name| self.builder.build_extract_value(view, index, name).map_err(|e| self.err(e));
+                        (part(0, "ptr")?, part(1, "len")?)
+                    };
+                    let element = match self.checked_operand_ty(view)? {
+                        Ty::Slice(element) | Ty::DynArray(element) => element_storage_type(self.ctx, self.llvm_type(align_sema::scalar_to_ty(element))),
+                        _ => return Err(self.err("only slices and arrays of numbers can be apart")),
+                    };
+                    let (ptr, len) = (ptr.into_pointer_value(), len.into_int_value());
+                    let end = unsafe { self.builder.build_in_bounds_gep(element, ptr, &[len], "end") }.map_err(|e| self.err(e))?;
+                    ends.push((ptr, end));
+                }
+                let before = |end, start| {
+                    self.builder.build_int_compare(inkwell::IntPredicate::ULE, end, start, "before").map_err(|e| self.err(e))
+                };
+                let (first, second) = (before(ends[0].1, ends[1].0)?, before(ends[1].1, ends[0].0)?);
+                self.builder.build_or(first, second, "apart").map_err(|e| self.err(e))?.into()
+            }
             Rvalue::SlicePtr(op) => {
                 if let Operand::BorrowedPlace(place) = op {
                     self.borrowed_view_part(place, 0, "borrow.view.ptr")?
@@ -18399,6 +18608,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 };
                 let (load, inst) = self.load_element(ty, ep, "slcload")?;
                 self.tag_view_element_access(inst, physical_ty)?;
+                self.tag_apart(inst, s)?;
                 load
             }
             Rvalue::SliceIndexNoalias { slice, index, scope } => {
@@ -18516,6 +18726,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
             }
             Rvalue::Call(DirectCall::Runtime(RuntimeKey::Hash64), args) => {
                 return self.gen_hash(RuntimeKey::Hash64, args);
+            }
+            Rvalue::Call(DirectCall::Runtime(RuntimeKey::Crc32), args) => {
+                let [data, previous] = args.as_slice() else {
+                    return Err(self.err("crc32 takes bytes and a checksum"));
+                };
+                let (ptr, len) = self.split_str(data)?;
+                let previous = self.operand(previous)?;
+                let call = self
+                    .builder
+                    .build_call(self.runtime(RuntimeKey::Crc32), &[ptr.into(), len.into(), previous.into()], "crc32")
+                    .map_err(|e| self.err(e))?;
+                return Ok(call.try_as_basic_value().basic());
             }
             Rvalue::Call(DirectCall::Runtime(RuntimeKey::Hash128), args) => {
                 return self.gen_hash(RuntimeKey::Hash128, args);
@@ -23992,6 +24214,80 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
+    /// The address of a word in the list of a search.
+    fn search_word(&self, list: PointerValue<'c>, word: SearchWord) -> Result<PointerValue<'c>, CodegenError> {
+        self.array_builder_field_ptr(list, word as u64 * 8, "search.word")
+    }
+
+    /// At the end of a block which enters a loop with a search, nothing is found ahead.
+    fn enter_searches(&mut self, block: align_mir::BlockId) -> Result<(), CodegenError> {
+        let word = self.ctx.i64_type();
+        for search in self.searches.values().filter(|search| search.entries.contains(&block)) {
+            for (field, value) in [
+                (SearchWord::At, word.const_zero()),
+                (SearchWord::Count, word.const_zero()),
+                (SearchWord::Last, word.const_all_ones()),
+                (SearchWord::Byte, word.const_int(search.byte.into(), false)),
+                (SearchWord::To, word.const_zero()),
+                (SearchWord::Blocks, word.const_zero()),
+            ] {
+                self.builder.build_store(self.search_word(self.search_lists[search.list], field)?, value).map_err(|e| self.err(e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A search of `align_mir::searches`. It takes the next place of its list if that is the first one from `start` on, and
+    /// asks the runtime otherwise.
+    fn search_ahead(&mut self, text: &Operand, start: &Operand, list: PointerValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        let (word, small) = (self.ctx.i64_type(), self.ctx.i32_type());
+        let start = self.operand(start)?.into_int_value();
+        let (ptr, len) = self.split_str(text)?;
+        let [listed, next, ask, done] =
+            ["search.listed", "search.next", "search.ask", "search.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+        let load = |this: &Self, field| -> Result<IntValue<'c>, CodegenError> {
+            Ok(this.builder.build_load(word, this.search_word(list, field)?, "search").map_err(|e| this.err(e))?.into_int_value())
+        };
+        let compare =
+            |this: &Self, predicate, a, b| this.builder.build_int_compare(predicate, a, b, "search.is").map_err(|e| this.err(e));
+        let (at, count) = (load(self, SearchWord::At)?, load(self, SearchWord::Count)?);
+        let more = compare(self, IntPredicate::ULT, at, count)?;
+        self.builder.build_conditional_branch(more, listed, ask).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(listed);
+        let offset = self.builder.build_int_mul(at, word.const_int(4, false), "search.offset").map_err(|e| self.err(e))?;
+        let place = self.codec_byte_ptr(self.search_word(list, SearchWord::Places)?, offset, "search.place")?;
+        let place = self.builder.build_load(small, place, "search.place").map_err(|e| self.err(e))?.into_int_value();
+        let place = self.builder.build_int_z_extend(place, word, "search.place").map_err(|e| self.err(e))?;
+        let place = self.builder.build_int_add(load(self, SearchWord::From)?, place, "search.place").map_err(|e| self.err(e))?;
+        let ahead = compare(self, IntPredicate::SGE, place, start)?;
+        let passed = compare(self, IntPredicate::SGT, start, load(self, SearchWord::Last)?)?;
+        let is_next = self.builder.build_and(ahead, passed, "search.is").map_err(|e| self.err(e))?;
+        self.builder.build_conditional_branch(is_next, next, ask).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(next);
+        let behind = self.builder.build_int_add(at, word.const_int(1, false), "search.at").map_err(|e| self.err(e))?;
+        self.builder.build_store(self.search_word(list, SearchWord::At)?, behind).map_err(|e| self.err(e))?;
+        self.builder.build_store(self.search_word(list, SearchWord::Last)?, place).map_err(|e| self.err(e))?;
+        let found = self.builder.build_int_sub(place, start, "search.found").map_err(|e| self.err(e))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(ask);
+        let asked = self
+            .builder
+            .build_call(self.runtime(RuntimeKey::StrFindNext), &[ptr.into(), len.into(), list.into(), start.into()], "search.asked")
+            .map_err(|e| self.err(e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| self.err("str_find_next returned no value"))?;
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+
+        self.builder.position_at_end(done);
+        let result = self.builder.build_phi(word, "search.result").map_err(|e| self.err(e))?;
+        result.add_incoming(&[(&found, next), (&asked, ask)]);
+        Ok(result.as_basic_value().into_int_value())
+    }
+
     /// The runtime may have moved what `handle` owns. `len` places of it are taken.
     fn move_cursor(&self, cursor: Cursor<'c>, handle: PointerValue<'c>, len: IntValue<'c>) -> Result<(), CodegenError> {
         self.builder.build_store(cursor.len, len).map_err(|e| self.err(e))?;
@@ -24008,11 +24304,37 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
+    /// `r.next()`: one step of xoshiro256++, as `xoshiro_next` of the runtime.
+    fn gen_random_next(&self, state: PointerValue<'c>) -> Result<IntValue<'c>, CodegenError> {
+        let word = self.ctx.i64_type();
+        let b = &self.builder;
+        let place = |i: u64| unsafe { b.build_in_bounds_gep(word, state, &[word.const_int(i, false)], "rng.word") };
+        let load = |i| b.build_load(word, place(i)?, "rng").map(BasicValueEnum::into_int_value);
+        let turn = |value: IntValue<'c>, by: u64| {
+            let up = b.build_left_shift(value, word.const_int(by, false), "rng.up")?;
+            let down = b.build_right_shift(value, word.const_int(64 - by, false), false, "rng.down")?;
+            b.build_or(up, down, "rng.turn")
+        };
+        let step = || -> Result<IntValue<'c>, inkwell::builder::BuilderError> {
+            let [s0, s1, s2, s3] = [load(0)?, load(1)?, load(2)?, load(3)?];
+            let result = b.build_int_add(turn(b.build_int_add(s0, s3, "rng.sum")?, 23)?, s0, "rng.next")?;
+            let t = b.build_left_shift(s1, word.const_int(17, false), "rng.t")?;
+            let s2 = b.build_xor(s2, s0, "rng.2")?;
+            let s3 = b.build_xor(s3, s1, "rng.3")?;
+            let next = [b.build_xor(s0, s3, "rng.0")?, b.build_xor(s1, s2, "rng.1")?, b.build_xor(s2, t, "rng.2")?, turn(s3, 45)?];
+            for (i, value) in next.into_iter().enumerate() {
+                b.build_store(place(i as u64)?, value)?;
+            }
+            Ok(result)
+        };
+        step().map_err(|e| self.err(e))
+    }
+
     /// A literal piece of a template.
     fn write_literal(&mut self, builder: PointerValue<'c>, text: &str) -> Result<(), CodegenError> {
         let (pointer, len) = self.str_global(text);
         if (1..=align_mir::cursor::SHORT_TEXT).contains(&text.len()) {
-            return self.gen_text_behind(None, builder, ShortText::Literal(pointer, text.len() as u64));
+            return self.gen_text_behind(None, builder, ShortText::Bytes(pointer, text.len() as u64), RuntimeKey::BuilderWrite);
         }
         self.write_behind(None, builder, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])
     }
@@ -24198,29 +24520,30 @@ impl<'c, 'a> FnGen<'c, 'a> {
         Ok(())
     }
 
-    /// Write a short text behind the last byte of a builder. What does not fit, and a character of more than one byte,
-    /// is written by the runtime.
+    /// Write a short text behind the last byte of a builder, or of a buffer. What does not fit, and a character of more
+    /// than one byte, is written by the runtime: bytes by `write`.
     fn gen_text_behind(
         &mut self,
         cursor: Option<usize>,
         builder: PointerValue<'c>,
         text: ShortText<'c>,
+        write: RuntimeKey,
     ) -> Result<(), CodegenError> {
         let i8_type = self.ctx.i8_type();
         let text = match text {
             ShortText::Char(c) => match c.get_zero_extended_constant().and_then(|c| char::from_u32(c as u32)) {
                 Some(c) => {
                     let (pointer, len) = self.str_global(c.encode_utf8(&mut [0; 4]));
-                    ShortText::Literal(pointer, len.get_zero_extended_constant().ok_or_else(|| self.err("length of a character"))?)
+                    ShortText::Bytes(pointer, len.get_zero_extended_constant().ok_or_else(|| self.err("length of a character"))?)
                 }
                 None => text,
             },
-            ShortText::Literal(..) => text,
+            ShortText::Bytes(..) => text,
         };
         let content = owner_tbaa_tags(self.ctx).1;
         let tbaa = self.ctx.get_kind_id("tbaa");
         let place = match text {
-            ShortText::Literal(pointer, len) => {
+            ShortText::Bytes(pointer, len) => {
                 let place = self.free_place(cursor, builder, (len, 1), None)?;
                 self.builder
                     .build_memcpy(place.free, 1, pointer, 1, self.ctx.i64_type().const_int(len, false))
@@ -24248,9 +24571,9 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         self.take_place(cursor, &place)?;
         match text {
-            ShortText::Literal(pointer, len) => {
+            ShortText::Bytes(pointer, len) => {
                 let len = self.ctx.i64_type().const_int(len, false);
-                self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWrite, &[pointer.into(), len.into()])?;
+                self.write_at(cursor, place.handle, place.len, write, &[pointer.into(), len.into()])?;
             }
             ShortText::Char(c) => self.write_at(cursor, place.handle, place.len, RuntimeKey::BuilderWriteChar, &[c.into()])?,
         }
@@ -24501,14 +24824,46 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 .map_err(|e| self.err(e));
         };
         let same_length = self.builder.build_int_compare(IntPredicate::EQ, la, lb, "eq.length").map_err(|e| self.err(e))?;
+        self.same_bytes_if(same_length, len, |_| Ok([pa, pb]))
+    }
+
+    /// `text.starts_with(part)` or `text.ends_with(part)` for a part with a known short length, as `str_equal` does it.
+    fn part_equal(
+        &mut self,
+        (text, text_len): (PointerValue<'c>, IntValue<'c>),
+        (part, part_len): (PointerValue<'c>, IntValue<'c>),
+        at_end: bool,
+    ) -> Result<Option<IntValue<'c>>, CodegenError> {
+        let Some(len) = part_len.get_zero_extended_constant().filter(|&len| len == 0 || self.texts_in_place && len <= STR_EQUAL_INLINE) else {
+            return Ok(None);
+        };
+        let fits = self.builder.build_int_compare(IntPredicate::SGE, text_len, part_len, "eq.fits").map_err(|e| self.err(e))?;
+        self.same_bytes_if(fits, len, |this| {
+            if !at_end {
+                return Ok([text, part]);
+            }
+            let from = this.builder.build_int_sub(text_len, part_len, "eq.from").map_err(|e| this.err(e))?;
+            Ok([this.codec_byte_ptr(text, from, "eq.tail")?, part])
+        })
+        .map(Some)
+    }
+
+    /// Whether `may` holds and the `len` bytes at two places, which `places` says where it holds, are the same.
+    fn same_bytes_if(
+        &mut self,
+        may: IntValue<'c>,
+        len: u64,
+        places: impl FnOnce(&mut Self) -> Result<[PointerValue<'c>; 2], CodegenError>,
+    ) -> Result<IntValue<'c>, CodegenError> {
         if len == 0 {
-            return Ok(same_length);
+            return Ok(may);
         }
         let start = self.builder.get_insert_block().ok_or_else(|| self.err("no block for a comparison of texts"))?;
         let bytes = self.ctx.append_basic_block(self.func, "eq.bytes");
         let done = self.ctx.append_basic_block(self.func, "eq.done");
-        self.builder.build_conditional_branch(same_length, bytes, done).map_err(|e| self.err(e))?;
+        self.builder.build_conditional_branch(may, bytes, done).map_err(|e| self.err(e))?;
         self.builder.position_at_end(bytes);
+        let places = places(self)?;
         // The greatest word which is not longer than the text, at its beginning and at its end.
         let (word, ty) = match len {
             1 => (1, self.ctx.i8_type()),
@@ -24518,7 +24873,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
         };
         let mut differs: Option<IntValue<'c>> = None;
         for at in [Some(0), Some(len - word).filter(|&at| at > 0)].into_iter().flatten() {
-            let mut words = [pa, pb].into_iter().map(|text| {
+            let mut words = places.into_iter().map(|text| {
                 let at = self.codec_byte_ptr(text, self.ctx.i64_type().const_int(at, false), "eq.at")?;
                 let load = self.builder.build_load(ty, at, "eq.word").map_err(|e| self.err(e))?;
                 if let Some(load) = load.as_instruction_value() {
@@ -24681,6 +25036,39 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.position_at_end(done);
         let result = self.builder.build_phi(trimmed.get_type(), "trimmed").map_err(|e| self.err(e))?;
         result.add_incoming(&[(&whole, ends), (&trimmed, spaces)]);
+        Ok(result.as_basic_value())
+    }
+
+    /// Whether a trim keeps all of a text: it is empty, or has no white space at the ends which are asked about.
+    fn gen_str_is_trimmed(&mut self, kind: hir::StrTrimKind, text: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let (ptr, len) = self.split_str(text)?;
+        let (ptr, len) = (ptr.into_pointer_value(), len.into_int_value());
+        let (empty, byte) = (self.builder.get_insert_block().ok_or_else(|| self.err("no block"))?, self.ctx.i8_type());
+        let [ends, done] = ["trimmed.ends", "trimmed.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+        let filled = self.not_empty(len)?;
+        self.builder.build_conditional_branch(filled, ends, done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(ends);
+        let asked = match kind {
+            hir::StrTrimKind::Both => &[None, Some(len)][..],
+            hir::StrTrimKind::Start => &[None],
+            hir::StrTrimKind::End => &[Some(len)],
+        };
+        let mut trimmed = self.ctx.bool_type().const_all_ones();
+        for &last_of in asked {
+            let end = self.byte_of_text(ptr, last_of)?;
+            // What the trims of the runtime take. LLVM makes one test of bits of it.
+            for space in *b" \t\n\x0c\r" {
+                let other = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, end, byte.const_int(u64::from(space), false), "other")
+                    .map_err(|e| self.err(e))?;
+                trimmed = self.builder.build_and(trimmed, other, "trimmed").map_err(|e| self.err(e))?;
+            }
+        }
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let result = self.builder.build_phi(self.ctx.bool_type(), "is_trimmed").map_err(|e| self.err(e))?;
+        result.add_incoming(&[(&self.ctx.bool_type().const_all_ones(), empty), (&trimmed, ends)]);
         Ok(result.as_basic_value())
     }
 
@@ -28458,7 +28846,7 @@ fn main() -> i32 = 0
             emit_llvm_ir(program, &BuildTarget::Baseline, Profile::Release, false, exports, None)
                 .expect("the fixture is valid")
         };
-        // The head of a function, without the numbers of its parameters.
+        // The head of a function, without the numbers of its parameters and what plan 493 says of a view.
         let head = |ir: &str, start: &str, symbol: &str| -> String {
             let line = ir
                 .lines()
@@ -28467,7 +28855,7 @@ fn main() -> i32 = 0
                         && (line.contains(&format!("@\"{symbol}\"(")) || line.contains(&format!("@{symbol}(")))
                 })
                 .unwrap_or_else(|| panic!("{start}{symbol} is missing:\n{ir}"));
-            (0..10).fold(line.to_string(), |line, number| line.replace(&format!(" %{number}"), ""))
+            (0..10).fold(line.to_string(), |line, number| line.replace(&format!(" %{number}"), "")).replace("ptr noalias,", "ptr,")
         };
         let encoded = |name: &str| encoded_program_symbol(&program_call(name));
         let ir = emit(&program, &["text".to_string()]);
@@ -29981,7 +30369,7 @@ fn main() -> i32 = 0
     /// the function, the return, and a parameter.
     #[test]
     fn runtime_abi_rt_lto_merge_sheds_producer_string_attributes_everywhere() {
-        let program = mir(r#"fn main() -> i32 = if "aa".starts_with("a") && "aa".ends_with("a") { 1 } else { 0 }"#);
+        let program = mir(r#"fn main() -> i32 = if "aa".starts_with("aaaaaaaaaaaaaaaaaa") && "aa".ends_with("aaaaaaaaaaaaaaaaaa") { 1 } else { 0 }"#);
         let ctx = Context::create();
         let module = ctx.create_module("align");
         let tm = create_target_machine(&BuildTarget::Baseline, OptimizationLevel::Default).unwrap();
@@ -30611,6 +30999,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -30645,6 +31034,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: true,
             available_externally: false,
@@ -31653,6 +32043,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -31703,6 +32094,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -34544,6 +34936,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -35906,6 +36299,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -36285,6 +36679,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -36551,6 +36946,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -36610,6 +37006,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -36917,6 +37314,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37864,6 +38262,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37914,6 +38313,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37959,6 +38359,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -37997,6 +38398,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38049,6 +38451,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38269,6 +38672,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38549,6 +38953,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38587,6 +38992,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38623,6 +39029,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38679,6 +39086,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -38794,6 +39202,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -39377,6 +39786,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39453,6 +39863,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39498,6 +39909,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,
@@ -39830,7 +40242,7 @@ fn main() -> i32 = 0
             // A long value goes from memory to the result and needs no defined padding.
             let copied = name == "long";
             assert_eq!(body.contains("union.frozen.freeze.1 = freeze"), padded && !copied, "{name}:\n{body}");
-            assert_eq!(body.contains("@llvm.memmove.p0.p0.i64(ptr align 8 %union.payload, ptr align 8 %0"), copied, "{name}:\n{body}");
+            assert_eq!(body.contains("@llvm.memcpy.p0.p0.i64(ptr align 8 %union.payload, ptr align 8 %0"), copied, "{name}:\n{body}");
             assert_eq!(body.contains("%union.write = alloca"), !copied, "{name}:\n{body}");
             assert_eq!(body.contains("union.payload.frozen = freeze"), !padded, "{name}:\n{body}");
         }
@@ -40751,8 +41163,8 @@ fn main() -> i32 = 0
     -> Result<(), Box<dyn std::error::Error>> {
         let source = concat!(
             "import std.process\nimport std.fs\n",
-            "fn bytes(value: u8) -> u8 { mut b := buffer.filled(1, value)\n",
-            " b.append_filled(1, value)\n return b.bytes()[1] }\n",
+            "fn bytes(value: u8) -> buffer { mut b := buffer.filled(1, value)\n",
+            " b.append_filled(1, value)\n return b }\n",
             "fn session(enabled: bool) { c := process.command(\"/bin/true\", [\"true\"])\n c.new_session(enabled) }\n",
             "fn access(d: fs.directory, m: fs.access_mode) -> Result<bool, Error> = d.access(m)\n",
             "fn relative(d: fs.directory, m: fs.access_mode) -> Result<bool, Error> = d.access_at(\"x\", m)\n",
@@ -41352,6 +41764,7 @@ fn main() -> i32 = 0
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -42013,12 +42426,11 @@ fn main() -> i32 = 0
     }
 
     /// Plan 69 PR 1, the "imported declaration" cell: a declaration has no body, so the shared
-    /// header-facts helper is called with no `noalias` authority and must state only the structural
-    /// facts. The same call shape covers `borrow mut`, which never carries `noalias` even when the
-    /// body *is* available. This is a direct owner for the helper, because an interface-only
+    /// header-facts helper must state only the structural facts; `noalias` is stated beside a body, by
+    /// [`mark_params_without_alias`]. This is a direct owner for the helper, because an interface-only
     /// dependency's `declare` is not reachable from whole-program IR.
     #[test]
-    fn imported_and_mutable_view_headers_state_no_noalias() {
+    fn imported_view_headers_state_no_noalias() {
         let ctx = Context::create();
         let module = ctx.create_module("imported");
         let pointer = ctx.ptr_type(AddressSpace::default());
@@ -42036,8 +42448,6 @@ fn main() -> i32 = 0
             ],
             &[Ty::Slice(element), Ty::Slice(element)],
             &[slice_struct_type(&ctx).into(), slice_struct_type(&ctx).into()],
-            &Program::default(),
-            /* body_states_noalias */ false,
         );
         use inkwell::values::AnyValue;
         let text = function.print_to_string().to_string();
@@ -42217,6 +42627,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,

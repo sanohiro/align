@@ -321,10 +321,8 @@ fn k6_float_sum_does_not_vectorize_without_fast_math() {
 // `map_into_emits_scoped_noalias_metadata`), and that metadata is present in the raw IR and
 // plausibly contributes — but the mechanism isn't isolated: at O2 `scale` fully inlines into
 // `main`, where `s`/`d` trace back to distinct local allocas (`a`/`b`), and BasicAA can prove
-// non-alias from that provenance alone, independent of the scoped metadata. The non-inlined case
-// (metadata's contribution without the inlined-alloca shortcut) is untested. Either way, Slice 5's
-// function-level `noalias` is not the unlock for this pattern — this loop already vectorizes
-// cleanly without it.
+// non-alias from that provenance alone, independent of the scoped metadata. Function-level `noalias`
+// (plan 493) is not the unlock for this pattern. `loop_facts.rs` has the loops which need it.
 
 #[test]
 fn k7_map_into_vectorizes_without_memcheck() {
@@ -457,6 +455,42 @@ fn fn_body(ir: &str, name: &str) -> String {
     let rest = &ir[start..];
     let end = rest.find("\n}\n").map(|e| start + e + 3).unwrap_or(ir.len());
     ir[start..end].to_string()
+}
+
+/// Plan 497. The loop over a block has vectors, and the kept bytes are moved together by the runtime.
+#[test]
+fn bytes_are_filtered_in_blocks() {
+    if !backend_available() {
+        return;
+    }
+    for (source, value, wanted) in [
+        ("slice<u8>", "xs.where(word).to_array()", true),
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 }).map(fn x { x ^ 32 as u8 }).sort()", true),
+        ("slice<u8>", "xs.where(fn x { x as i64 * 3 > 200 }).to_array()", true),
+        ("slice<i32>", "xs.where(fn x { x > 2 }).map(fn x { x as u8 }).to_array()", true),
+        // Comparing is most of the work.
+        ("slice<i64>", "xs.where(fn x { x > 2 }).map(fn x { x as u8 }).to_array()", false),
+        // Wider elements gain nothing from moving together.
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 }).map(fn x { x as i32 }).to_array()", false),
+        // No vectors: one waits for the other, a record, a division, a table, a loop.
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 }).scan(0 as u8, fn a, x { a + x }).to_array()", false),
+        ("slice<Pair>", "xs.where(fn p { p.a > 2 as u8 }).map(fn p { p.a }).to_array()", false),
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 && 9 as u8 / x > 1 as u8 }).to_array()", false),
+        ("slice<u8>", "xs.where(fn x { xs[x as i64] > 2 as u8 }).to_array()", false),
+        ("slice<u8>", "xs.where(turns).to_array()", false),
+        // There is no whole block.
+        ("[u8; 40]", "xs.where(word).to_array()", false),
+    ] {
+        let src = format!(
+            "pub Pair {{ a: u8, b: u8 }}\nfn word(c: u8) -> bool = (c >= 97 as u8 && c <= 122 as u8) || c == 95 as u8\n\
+             fn turns(x: u8) -> bool {{\n  mut i := x\n  loop {{\n    if i < 9 as u8 {{ break }}\n    i = i - 7 as u8\n  }}\n  return i == 3 as u8\n}}\n\
+             pub fn run(xs: {source}) -> i64 = {value}.len()\nfn main() -> i32 = 0\n"
+        );
+        let optimized = compile_ir("keep-bytes", &src, "generic", true, &["run"]);
+        let body = fn_body(&optimized, "run");
+        assert_eq!(body.contains("@align_rt_keep_bytes("), wanted, "{value}\n{body}");
+        assert!(!wanted || body.contains("icmp") && body.contains("<16 x i8>"), "{value}\n{body}");
+    }
 }
 
 /// Plan 485. A short loop which only appends numbers does four elements in each round, and each such loop has a name of its own.

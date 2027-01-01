@@ -6,30 +6,51 @@ the evidence. They are not a backlog of approved changes.
 
 ## Where the loop stands
 
-Everything is merged. Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
-455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with the one after it.
-Nothing of the loop is left uncommitted. Only its [tools](#measure) are not in the repository. The next trial begins a new branch at `origin/main`:
+Plans 374 to 440 came with pull request 1492, the reference list with 1493, plans 441 to
+455 with 1494, plans 456 to 489 with 1495 on 2027-01-01, and [plan 490](490-llvm-23.md) with 1496. 1497, from another session, has
+faster paths of the runtime for x86-64. Plans 491 to 507 came together in the pull request after it, on 2027-01-02. What follows is local until
+the owner asks for a pull request. Only the [tools](#measure) of the loop are not in the repository. See where the next trial goes on:
 
 ```bash
 git fetch origin
 git log --oneline -5 origin/main
-git switch -c perf/optimization-survey-2 origin/main     # or go on with it, if it is there
+git branch --no-merged origin/main --sort=-committerdate
+gh run list --workflow nightly.yml --limit 3
 ```
+
+Look at the first nightly run of `main` after 2027-01-01 before the next trial. Six tests in three files had been wrong since
+1495 and were found only while 1496 was made (`c_layout_raw_fields`, `fallible_buffer`, `m12_array_builder`): a loop which
+is there twice, and a unit which is not checked again. The 135 test programs of the driver which look
+at generated code or at the cache most have run since, the other 208 of 343 have not, so the nightly run may show more of the same kind.
 
 **The compiler needs LLVM 23 now, and nothing older.** See [Build and test](#build-and-test).
 
 | Of the [present way of working](#how-the-loop-goes) | State |
 | --- | --- |
 | Baseline | Small programs beside C and Rust, and real programs: [2026-12-31](468-survey-of-generated-code.md#baseline). The older one of [real programs](456-survey-of-real-programs.md#baseline) |
-| List of candidates | [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 15 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
-| Trials since the last measurement | None. [Measured with LLVM 23](468-survey-of-generated-code.md#after-plans-486-to-490) |
-| Next | [The list behind that measurement](468-survey-of-generated-code.md#after-plans-486-to-490), from its top |
+| List of candidates | [That of the libraries](500-survey-of-the-libraries.md) now. [The second](468-survey-of-generated-code.md#candidates-in-order), 21 of them, 18 done. [The first](456-survey-of-real-programs.md#candidates-in-order) is done |
+| Trials since the last measurement | Three, [505](505-random-numbers-in-the-program.md) to [507](507-crc32.md). [Measured after 504](468-survey-of-generated-code.md#after-plans-501-to-504) |
+| Next | The owner asked on 2027-01-02 for a new survey with work which was not measured yet, requests over HTTP with JSON above all, and then the trials again |
 
 The [order of what counts](#what-counts) changed on 2026-12-31, after plan 467: the speed of the generated
 programs is the purpose now, no longer the time of a build.
 
 All plans were kept. [Their results](#results-since-plan-374) are at the end. Each has its
 rule, owner tests, measurements, sources and rejected trials in its own document.
+
+
+## Order of work from 2027-01-01
+
+The owner has set this order. All of it goes on one branch, without waiting for an answer between the steps. Nothing is pushed before the owner asks.
+
+1. Finish plan 498 with its review, and plan 499.
+2. Go once through the cases which are more than 10 % slower than the faster one of C and Rust: 68 after plan 495. Measure them again first, and divide
+   them into language with pipelines, and `core` with `std`. Of the language only what is far behind and has a form which real programs use is changed. None
+   left is not the aim. What stays goes into the candidate table with its reason. A candidate without an effect is recorded as rejected, and the next one follows.
+3. Then measure all small and real programs again, write the result down, and report shortly.
+4. Go on with the libraries `core` and `std`. First measure which of their functions take the time of real programs, and order the candidates by that. What
+   step 2 has left for the libraries goes into the same table. For each candidate read how open source does it (simdjson, memchr and others), and
+   name the source in the plan. Real programs come before small measurements.
 
 ## Prompt to start the next session
 
@@ -86,7 +107,7 @@ df -h .
    and `../align-voice`, and look at real call sites where they matter.
 5. Record the findings of the pull request which was merged last in
    `.claude/skills/align-self-review/FINDINGS.md`, by the rules in that file, together
-   with the first plan of the new branch. It goes up to 1495.
+   with the first plan of the new branch. It goes up to 1497.
 
 ## What counts
 
@@ -354,12 +375,12 @@ $T/bench.sh profile xml w_svg                    # the hottest functions of one 
 ```
 
 The small programs beside C and Rust are in the repository, [`bench/areas`](../../bench/areas/README.md).
-`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline, `l23a` those of plan 489 with LLVM 23:
+`$ALIGN_BENCH/toolchains/base2` holds the compiler and the runtime of their baseline, `p490` those of `main` after plan 490, the tree before the next trial:
 
 ```bash
 $T/keep.sh NAME                                           # the compiler of the tree to $ALIGN_BENCH/toolchains/NAME
 B=$(cd $ALIGN_BENCH && pwd -P)/toolchains
-python3 bench/areas/run.py --only 'buffer|loop' --alignc $B/NAME/alignc --csv NAME-1.csv
+python3 bench/areas/run.py --only 'buffer|loop' --alignc $B/NAME/alignc --csv > NAME-1.csv
 python3 $T/areas.py NAME-1.csv NAME-2.csv                 # each area beside the faster of C and Rust
 ```
 
@@ -549,6 +570,16 @@ fn total(rows: slice<P>) -> i64 {
   program, and the build ends in an internal error.
 - `emit-obj --export` of a function which returns `i8` or `i16` does not extend the sign as C on ARM64 for macOS expects.
 - `where(.field)` refuses a `slice<Struct>` as its source.
+- **Calls which the checker should reject.** `draft.md` lets no argument reach what a `borrow mut` or an `out` may write. In an arena a view of an array
+  which was given a name passes beside the array, also one in an option, a result or a closure. So does a column or a copy of a `soa` everywhere. The
+  callee sees a view change. **`map_into` gives wrong answers then**, because its loop says `noalias`. This is older than the loop.
+  `check_completed_arguments` compares what each argument owns and views after all of them have run. Arrays in an arena need a root of their own there.
+- A `str` or a slice which is read out of an array and given a name counts as a view of the array: `q := ns[0].name` and then `g(ns, q)` is refused,
+  where `g(ns, ns[0].name)` is not. The same goes for what is made from it in the call: `ns[0].name.trim()`, a part, `Some(ns[0].name)`, a record with it,
+  the result of a function or of a block. `main` took those before plan 493. So is `g(r.a, r.v)` for a record of a `string` and a `str` which views something else. Both are safe.
+- `to_soa()` of a `slice<Struct>` passes `check`, and the build ends in an internal error.
+- `fill(xs)` with `fn fill(out s: slice<i64>)` and an array `xs` which is not `mut` passes `alignc check` and then fails in `alignc build`, as the first
+  one of this list. Through `mut s: slice<i64> := xs` the same write is accepted by both.
 
 ## Waiting for an owner decision
 
@@ -679,3 +710,19 @@ The times of a row compare with the tree before it, in one session.
 | [488](488-search-without-preparation.md) | `contains` and `find` look at all 64 places of a text at once, short ones with two aligned loads, longer ones step by step; the compiler prepares no searcher any more | Words 31 to 14 cycles, lines 61 to 20, 65 to 128 bytes 192 to 29, less than half of Rust; behind a `where` 27 to 14 and 34 to 20; 900 lines less |
 | [489](489-one-check-for-a-nest.md) | One test in front of a loop, or of a nest of loops, asks for every place in it, also for clamped ones; what can never be wrong is not checked | A blur 17.7 to 8.8 cycles for each element, a matrix by a vector 2.1 to 1.1, as C; align-media 2 to 16 %, the sampler of align-llm 11 % fewer cycles; its build 1.8 % more instructions |
 | [490](490-llvm-23.md) | LLVM 23 in place of 22, as the minimum toolchain; what worked around 22 is gone | A sum of vectors 0.65 to 0.17 cycles for each number; 651 small programs and the real ones the same together; align-llm built in a quarter less time |
+| [491](491-one-table-for-texts.md) | One table numbers texts for `group_by`, `agg` and `dict_encode`; short ones are in the table themselves, and the search needs no branch on which one it is | Four texts of 8 bytes in random order: `sum` 39 to 11 cycles for each row, `agg` 29 to 20, `dict_encode` 17 to 10; 50,000 texts a third less; above 96 bytes up to 20 % slower, 1.6 times if all are different |
+| [492](492-constant-arrays-of-every-length.md) | Constant arrays of every length are read in place, no longer from 32 elements on | Two reads of 16 numbers of eight bytes 1.9 to 0.7 ns; a pipeline over 20 elements 4.3 to 3.5 |
+| [493](493-noalias-on-parameters.md) | The header of a `borrow mut` carries `noalias`. The checker rejects an owner which moves in beside its view | Loops which write through a `borrow mut` array 1.5 to 0.5 and 1.2 to 0.56 cycles. Elements had it at first, which was wrong |
+| [494](494-arena-storage-without-zeros.md) | Arena storage is no longer filled with zeros before generated code writes it | Arrays in an arena 34 to 21 cycles for each element, `to_soa` 4.4 to 2.6, C 2.7 |
+| [495](495-records-copied-as-a-whole.md) | A small record with many fields is copied as bytes, not field by field | Filtered records of 11 fields 3.3 to 2.2 cycles, as C |
+| [496](496-short-appends-to-buffers.md) | `buffer.append` and a buffered `writer.write` copy short pieces without a call | 38 to 10 cycles and 5.0 to 3.3 ns for each. align-llm tokens to text 3.5 %, tokenizing 1.5 % fewer instructions |
+| [497](497-filtered-bytes-in-blocks.md) | `where` which makes an array of bytes asks for 64 elements in vectors, and the runtime moves the kept ones together | 1.0 to 0.43 cycles for a byte (Rust 2.8), one of five characters 1.3 to 0.54 |
+| [498](498-views-apart-in-nests.md) | A nest which gets a copy without checks also asks whether its views are apart, and LLVM knows it in the copy | Sums of the rows of a matrix 0.46 to 0.26 cycles, a blur 8.8 to 7.8. Real programs the same |
+| [499](499-parts-of-texts-compared-in-place.md) | `starts_with` and `ends_with` of a literal of up to 16 bytes are compared in the program, as `==` | 2.24 to 1.30 cycles for each text, Rust 1.64. Real programs the same |
+| [501](501-a-text-and-its-own-trim.md) | `s == s.trim()` looks at the ends of the text, and the trims of the runtime at one word | `--index` of align-llm 22 % fewer instructions, 9 % fewer cycles |
+| [502](502-searches-ahead-of-a-loop.md) | A loop over the lines of a text finds the ends of the next lines ahead, in blocks of 64 bytes | `--index` of align-llm 27 % fewer cycles. Lines of a long text 0.53 to 0.37 cycles for each byte, of 100 bytes 0.62 to 0.81 |
+| [503](503-buffer-headers-in-the-frame.md) | The header of a buffer which stays in its function is in the frame | 40 to 60 cycles for each buffer: 16 puts of `f32` 7.3 to 4.8 cycles each. Real programs as before |
+| [504](504-parts-of-a-known-length.md) | A part `x[at..at + 3]` is written behind a buffer or builder by the program | 1.8 to 3.9 times faster, hexadecimal digits 10.0 to 2.7 cycles/byte. Real programs as before |
+| [505](505-random-numbers-in-the-program.md) | `r.next()` is written where it is called | 10.4 to 4.2 cycles each; the noise of align-media takes 18 % fewer cycles |
+| [506](506-the-clock-and-short-digests.md) | `time.instant` reads one number; a thread keeps its context for digests | 25 to 11 ns, and 140 to 79 ns for 32 bytes. Real programs as before |
+| [507](507-crc32.md) | `compress.crc32`, and hashes in `par_map` | A PNG without compression takes a tenth of the cycles, once align-media calls it |

@@ -1409,9 +1409,9 @@ pub enum ExprKind {
     /// (a scalar, or a struct for an array-of-structs whose elements are `StructLit`s).
     /// `pooled` (doc-13 §8.4, S3) is set only at a qualifying `let` binding whose every element
     /// folds to a compile-time constant scalar: the local stays a fixed `Ty::Array` (Copy — the
-    /// type is unchanged), but MIR lowers the binding to a single memcpy from a per-unit read-only
-    /// global (the #514 rodata mechanism) instead of `n` element stores. Read-only bindings then
-    /// collapse to a direct rodata read (LLVM eliminates the alloca+memcpy). `false` everywhere
+    /// type is unchanged), but MIR lowers the binding to one statement which names a per-unit
+    /// read-only global (the #514 rodata mechanism) instead of `n` element stores. Where the local
+    /// is only read it is that global, else a copy of it. `false` everywhere
     /// else — a temporary, a `mut`/`align(N)` binding, a runtime-valued element, or a `str`/struct
     /// element keeps the ordinary per-element store path.
     ArrayLit { elems: Vec<Expr>, elem: crate::Ty, pooled: bool },
@@ -2608,7 +2608,7 @@ pub enum ExprKind {
     /// (the ideal fixed-`array<u8; N>` form is not expressible with the current runtime-return ABI,
     /// which hands back a `{ptr,len}` heap array; the length is fixed by `algo` and re-checked in the
     /// runtime — crypto.md "Fixed-size digests as `array<u8>`"). `algo` selects SHA-1, SHA-256 or SHA-512.
-    /// Wraps OpenSSL libcrypto's one-shot `EVP_Digest`. **Impure** (a C-engine call — never `Pure`,
+    /// Wraps OpenSSL libcrypto's one-shot digest. **Impure** (a C-engine call — never `Pure`,
     /// so excluded from `par_map`, matching `std.compress`; the determinism of hashing does not make
     /// it pure). `data` is borrowed, never consumed.
     CryptoHash { algo: HashAlgo, data: Box<Expr> },

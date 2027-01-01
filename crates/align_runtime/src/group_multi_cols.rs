@@ -1,6 +1,7 @@
-use super::{AlignStr, WyBuildHasher, WyKey, align_rt_alloc, safe_len};
-use std::collections::{HashMap, hash_map::Entry};
-use std::hash::{BuildHasher, Hash};
+use super::text_table::number_texts;
+use super::{AlignStr, WyBuildHasher, align_rt_alloc, safe_len};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::mem::size_of;
 use std::ptr;
 
@@ -20,51 +21,52 @@ fn pointer_ok<T>(pointer: *const T, count: usize) -> bool {
     count == 0 || (!pointer.is_null() && pointer.is_aligned())
 }
 
-/// Stage the full reduction before allocating any owned payload or publishing a header.
-unsafe fn fold<K: Hash + Eq, R: Copy, S: BuildHasher>(
+/// Stage the full reduction before allocating any owned payload or publishing a header. `None` for a
+/// key which is not a text.
+unsafe fn fold_texts(
     n: usize,
+    keys: *const AlignStr,
     specs: &[GroupColumnSpec],
     headers: *mut AlignStr,
-    hasher: S,
-    mut key_at: impl FnMut(usize) -> Option<(K, R)>,
 ) -> Option<i64> {
-    let mut ids = HashMap::with_capacity_and_hasher(n.min(1024), hasher);
     let mut representatives = Vec::new();
     let mut accumulators: Vec<i64> = Vec::new();
-    for i in 0..n {
-        let (key, repr) = key_at(i)?;
-        let (start, fresh) = match ids.entry(key) {
-            Entry::Occupied(entry) => (*entry.get(), false),
-            Entry::Vacant(entry) => {
-                let start = accumulators.len();
-                let next = start.checked_add(specs.len())?;
-                byte_extent::<i64>(next)?;
-                accumulators.resize(next, 0);
-                entry.insert(start);
-                representatives.push(repr);
-                (start, true)
+    let value = |spec: &GroupColumnSpec, i| {
+        if spec.op == 3 {
+            1
+        } else {
+            unsafe { *spec.values.add(i) }
+        }
+    };
+    let fold = |i, id: usize, new| {
+        let key = unsafe { *keys.add(i) };
+        if key.len < 0 || (key.len != 0 && key.ptr.is_null()) {
+            return false;
+        }
+        if new {
+            let end = accumulators.len().checked_add(specs.len());
+            if end.and_then(byte_extent::<i64>).is_none() {
+                return false;
             }
-        };
+            representatives.push(key);
+            accumulators.extend(specs.iter().map(|spec| value(spec, i)));
+            return true;
+        }
+        let start = id * specs.len();
         for (spec, acc) in specs
             .iter()
             .zip(&mut accumulators[start..start + specs.len()])
         {
-            let value = if spec.op == 3 {
-                1
-            } else {
-                unsafe { *spec.values.add(i) }
-            };
-            *acc = if fresh {
-                value
-            } else {
-                match spec.op {
-                    1 => (*acc).min(value),
-                    2 => (*acc).max(value),
-                    _ => acc.wrapping_add(value),
-                }
+            let value = value(spec, i);
+            *acc = match spec.op {
+                1 => (*acc).min(value),
+                2 => (*acc).max(value),
+                _ => acc.wrapping_add(value),
             };
         }
-    }
+        true
+    };
+    unsafe { number_texts(n, |i| *keys.add(i), fold) }?;
     unsafe { publish(&representatives, &accumulators, specs.len(), headers) }
 }
 
@@ -258,21 +260,7 @@ pub unsafe extern "C" fn align_rt_group_multi_cols(
         };
         unsafe { fold_integers(keys, specs, headers) }
     } else {
-        unsafe {
-            fold(n, specs, headers, WyBuildHasher::default(), |i| {
-                let key = *keys.cast::<AlignStr>().add(i);
-                let len = safe_len(key.len).ok()?;
-                let bytes = if len == 0 {
-                    &[][..]
-                } else {
-                    if key.ptr.is_null() {
-                        return None;
-                    }
-                    std::slice::from_raw_parts(key.ptr, len)
-                };
-                Some((WyKey::new(bytes), key))
-            })
-        }
+        unsafe { fold_texts(n, keys.cast(), specs, headers) }
     };
     count.unwrap_or(-1)
 }

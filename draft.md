@@ -1523,6 +1523,7 @@ constraint** and a **no-alias optimization**: an `out` argument must not alias a
 (the compiler rejects a call that passes the same backing buffer twice — compared by root buffer,
 so a slice and the array it borrows, or two sub-slices of one array, are all caught), which lets the
 compiler emit `noalias` on the output and vectorize the fill without a runtime overlap check.
+A `borrow mut` argument follows the same rule. Nor may an owner move into a call beside a view of it.
 
 The pipeline terminal `map_into` writes a pipeline's results straight into an `out` (or `mut`)
 slice, the caller-storage counterpart of `to_array` (which allocates a fresh owned array):
@@ -1551,7 +1552,7 @@ It accepts two or more arrays/slices of Copy primitive scalars. Every runtime le
 equal before the loop; fixed unequal lengths are a compile error. The per-index tuple exists only
 as an SSA value, never as an allocated tuple array. `map`/`where`/reducers retain their ordinary
 increasing-index effect and trap rules. For `map_into`, `dst` must be disjoint from every source,
-while the sources may alias each other (the compiler does not emit source-vs-source `noalias`).
+while the sources may alias each other, which is no conflict because they are only read.
 
 ---
 
@@ -4792,7 +4793,14 @@ compress.deflate_raw_compress(data: bytes, level: i64, dictionary: bytes) -> Res
 compress.deflate_raw_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_compress(data: bytes, level: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
+compress.crc32(data: bytes, previous: u32 = 0) -> u32
 ```
+
+`compress.crc32` is the CRC-32 of gzip, PNG and ZIP: reflected polynomial `0xedb88320`, all
+bits inverted before and after. It borrows `data` and is Pure: no allocation, no
+error. `previous` is the checksum of the bytes before `data`, so a checksum can be taken in
+parts: `crc32(b, crc32(a))` is that of `a` with `b` behind it. The checksum of no bytes is 0, and
+of no further bytes `previous`. It finds damage by accident, not by intent; for that take `std.crypto`.
 
 Zlib, raw DEFLATE and Zstandard accept a third positional `dictionary: bytes`
 after the explicit level or output limit. The call borrows both views through
@@ -4813,7 +4821,7 @@ stack overflow probe. Allocator rounding, realloc overlap, native workspace, the
 buffer header and RSS are not bounded by this argument. No full-limit upfront
 allocation is required. Input remains live through limit evaluation.
 
-Inputs are borrowed binary views; successful output is an independent owned buffer. Calls are
+Inputs of the codecs are borrowed binary views; successful output is an independent owned buffer. Their calls are
 Impure. Gzip and zstd decompression consumes one or more complete gzip members or current ordinary/skippable
 zstd frames and concatenates their outputs; skippable frames contribute no bytes. Empty input,
 legacy zstd, corrupt/truncated later frames, and trailing bytes (including gzip zero padding)

@@ -11,7 +11,7 @@ macro_rules! runtime_keys {
         }
 
         impl RuntimeKey {
-            pub const ALL: [Self; 538] = [$(Self::$variant,)*];
+            pub const ALL: [Self; 542] = [$(Self::$variant,)*];
 
             pub const fn logical_name(self) -> &'static str {
                 match self {
@@ -53,6 +53,8 @@ runtime_keys! {
     BufferCapacity => "buffer_capacity",
     BufferFilled => "buffer_filled",
     BufferFree => "buffer_free",
+    BufferFreeStack => "buffer_free_stack",
+    BufferInitStack => "buffer_init_stack",
     BufferLen => "buffer_len",
     BufferNew => "buffer_new",
     BufferPut => "buffer_put",
@@ -151,6 +153,7 @@ runtime_keys! {
     CompressZstdDecompress => "compress_zstd_decompress",
     CompressZstdDecompressDict => "compress_zstd_decompress_dict",
     CompressZstdDecompressTo => "compress_zstd_decompress_to",
+    Crc32 => "crc32",
     CryptoAesGcmOpen => "crypto_aes_gcm_open",
     CryptoAesGcmSeal => "crypto_aes_gcm_seal",
     CryptoArgon2id => "crypto_argon2id",
@@ -391,6 +394,7 @@ runtime_keys! {
     JsonEncodeStructArray => "json_encode_struct_array",
     JsonEncodeUnion => "json_encode_union",
     JsonScanNext => "json_scan_next",
+    KeepBytes => "keep_bytes",
     LenMismatchFail => "len_mismatch_fail",
     LogEnabled => "log_enabled",
     LogFlush => "log_flush",
@@ -456,7 +460,6 @@ runtime_keys! {
     RegexIsMatch => "regex_is_match",
     RegexReplace => "regex_replace",
     RegexSplit => "regex_split",
-    RngNext => "rng_next",
     RngRange => "rng_range",
     RngSample => "rng_sample",
     RngSeedOs => "rng_seed_os",
@@ -508,6 +511,7 @@ runtime_keys! {
     StrEqIgnoreCase => "str_eq_ignore_case",
     StrFind => "str_find",
     StrFindAny => "str_find_any",
+    StrFindNext => "str_find_next",
     StrParseI64 => "str_parse_i64",
     StrRfind => "str_rfind",
     StrSplit => "str_split",
@@ -563,7 +567,7 @@ runtime_keys! {
     XmlText => "xml_text",
 }
 
-const _: [(); 538] = [(); RuntimeKey::ALL.len()];
+const _: [(); 542] = [(); RuntimeKey::ALL.len()];
 
 #[cfg(test)]
 mod tests {
@@ -572,7 +576,7 @@ mod tests {
 
     #[test]
     fn runtime_keys_are_complete_unique_and_alphabetical() {
-        assert_eq!(RuntimeKey::ALL.len(), 538);
+        assert_eq!(RuntimeKey::ALL.len(), 542);
         let names: Vec<_> = RuntimeKey::ALL
             .iter()
             .map(|key| key.logical_name())

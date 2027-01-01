@@ -74,10 +74,11 @@ None — values in, values out.
 
 ## Pitfalls
 
-- P1 — the internal wyhash (group_by interning, dict_encode, JSON PHF — #321 converged them on
-  `align_hash`) and the user-facing `hash64` are the **same mixer on purpose**: structural
-  behavior (e.g. the PHF byte-match) must never depend on a *different* hash than the one users
-  can compute. Change the mixer in one place or not at all.
+- P1 — the internal wyhash (JSON PHF — #321 converged it on `align_hash`) and the user-facing
+  `hash64` are the **same mixer on purpose**: structural behavior (e.g. the PHF byte-match) must
+  never depend on a *different* hash than the one users can compute. Change the mixer in one place
+  or not at all. The table behind `group_by` and `dict_encode` places short texts by a product of
+  its own ([Plan491](../491-one-table-for-texts.md)): nothing else reads that place.
 - P2 — `hash128.0 == hash64` is a pinned property; if a future mixer breaks the lane
   relationship, that is an API break, not an internal detail.
 - P3 — float `min`/`max` are NaN-*propagating* (`llvm.minimum/maximum`, not `minnum/maxnum`);

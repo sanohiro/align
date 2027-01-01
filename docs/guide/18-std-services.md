@@ -285,6 +285,9 @@ limit bounds decoded payload storage, not the native engine's workspace,
 allocator overhead or total process memory. See the
 [compression contract](../impl/std-design/compress.md) for framing and error details.
 
+`compress.crc32(data)` is the checksum which gzip, PNG and ZIP files carry, as a `u32`. For data in parts pass the checksum so far:
+`compress.crc32(second, compress.crc32(first))`. It finds accidental damage; against intent use `std.crypto`.
+
 `std.crypto` provides OS random bytes, SHA-256/512, HMAC-SHA256, HKDF-SHA256, Argon2id, AES-256-GCM, ChaCha20-Poly1305, and constant-time equality through OpenSSL. Argon2id requires the provider added in OpenSSL 3.2; on an older engine that operation returns `Error.Code` without producing output. AEAD open is all-or-nothing: authentication failure releases no plaintext. `constant_time_equal` is constant-time over equal-length contents; input length is public. `crypto.blake3(data)` returns an independently owned 32-byte digest through the official BLAKE3 C library.
 
 ### Hash a file incrementally

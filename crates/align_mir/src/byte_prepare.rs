@@ -53,6 +53,7 @@ fn map_rvalue(
             to: *to,
         },
         Rvalue::SliceLen(a) => Rvalue::SliceLen(operand(a)?),
+        Rvalue::ViewsApart(a, b) => Rvalue::ViewsApart(operand(a)?, operand(b)?),
         Rvalue::BytesRead {
             bytes,
             offset,
@@ -363,6 +364,9 @@ fn order_blocks(f: &mut Function) -> Vec<u32> {
     f.entry = remap[f.entry as usize];
     for edge in &mut f.exceptional_edges {
         edge.block = remap[edge.block as usize];
+    }
+    for block in f.apart.iter_mut().flat_map(|apart| std::iter::once(&mut apart.front).chain(&mut apart.blocks)) {
+        *block = remap[*block as usize];
     }
     for header in &mut f.unrolled {
         *header = remap[*header as usize];

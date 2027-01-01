@@ -137,6 +137,7 @@ fn passes_over(f: &Function, stmt: &Stmt) -> bool {
                 | Rvalue::Cast { .. }
                 | Rvalue::StrLit(_)
                 | Rvalue::StrTrim { .. }
+                | Rvalue::StrIsTrimmed { .. }
                 | Rvalue::StrPredicate { .. }
                 | Rvalue::SliceLen(_)
                 | Rvalue::SliceIndex(..)

@@ -299,7 +299,7 @@ macro_rules! unmodelled_rvalues {
         Rvalue::MakeDictEncoded { .. } | Rvalue::DictField { .. } | Rvalue::GatherColumnI64 { .. } |
         Rvalue::DictLookup { .. } | Rvalue::Chunks { .. } | Rvalue::ParMap { .. } | Rvalue::StaticData { .. } | Rvalue::StrClone { .. } |
         Rvalue::CloneIn { .. } | Rvalue::StrSplit { .. } | Rvalue::StrPredicate { .. } |
-        Rvalue::StrTrim { .. } | Rvalue::BuilderNew { .. } |
+        Rvalue::StrTrim { .. } | Rvalue::StrIsTrimmed { .. } | Rvalue::BuilderNew { .. } |
         Rvalue::BuilderWriteStr { .. } | Rvalue::BuilderWriteInt { .. } | Rvalue::BuilderWriteBool { .. } |
         Rvalue::BuilderWriteChar { .. } | Rvalue::BuilderWriteFloat { .. } |
         Rvalue::BuilderToString { .. } | Rvalue::TemplateHtmlNew { .. } | Rvalue::TemplateHtmlWrite { .. } |
@@ -455,6 +455,7 @@ fn rvalue_facts(rv: &Rvalue) -> RvalueFacts<'_> {
         Rvalue::Select { cond, a, b } => Pure(vec![cond, a, b]),
         Rvalue::Field(_, _) => Pure(Vec::new()),
         Rvalue::SliceLen(a) => Pure(vec![a]),
+        Rvalue::ViewsApart(a, b) => Pure(vec![a, b]),
         Rvalue::IndexedFieldView(a) => Pure(vec![a]),
         Rvalue::SlicePtr(a) => Pure(vec![a]),
         Rvalue::SliceIndex(a, b) => Pure(vec![a, b]),
@@ -1328,6 +1329,8 @@ pub(crate) struct Plan {
     pub(crate) budget_used: usize,
     pub(crate) counted: Option<CountedPlan>,
     pub(crate) extents: Vec<DataExtent>,
+    /// The views which the test found apart, for the fast copy. Its blocks are still those of the loop, and its front is not known.
+    pub(crate) apart: Option<crate::Apart>,
 }
 
 impl Plan {
@@ -2569,6 +2572,7 @@ fn admit(
             bound: latch_bound,
         }),
         extents,
+        apart: None,
     })
 }
 
@@ -2594,6 +2598,7 @@ pub(crate) fn direct_statement_slots(statement: &Stmt) -> Option<Vec<Slot>> {
             | Rvalue::Un(_, _)
             | Rvalue::Bin(_, _, _)
             | Rvalue::SliceLen(_)
+            | Rvalue::ViewsApart(_, _)
             | Rvalue::IndexedFieldView(_)
             | Rvalue::SlicePtr(_)
             | Rvalue::SliceIndex(_, _)
@@ -2959,6 +2964,11 @@ fn apply(function: &mut Function, header: BlockId, plan: Plan) -> Option<Applied
     function.exceptional_edges.extend(cloned_exceptional_edges);
     let unrolled: Vec<_> = function.unrolled.iter().filter_map(|header| block_map.get(header).copied()).collect();
     function.unrolled.extend(unrolled);
+    if let Some(mut apart) = plan.apart {
+        apart.front = preheader_id;
+        apart.blocks = apart.blocks.iter().filter_map(|block| block_map.get(block).copied()).collect();
+        function.apart.push(apart);
+    }
     function.blocks.push(preheader);
     if let (Some(rotate_entry_id), Some(expected_body)) = (rotate_entry_id, rotated_body) {
         function.blocks.push(crate::Block {
@@ -3566,14 +3576,14 @@ fn rederives(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Block, ProgramCall};
     use align_diag::Diagnostics;
     use align_lexer::tokenize;
     use align_parser::parse_file;
 
-    fn unchecked_source(source: &str) -> Function {
+    pub(crate) fn unchecked_source(source: &str) -> Function {
         let mut diagnostics = Diagnostics::new();
         let ast = parse_file(tokenize(0, source, &mut diagnostics), &mut diagnostics);
         let hir = align_sema::check_file(&ast, &mut diagnostics);
@@ -3593,7 +3603,7 @@ mod tests {
     #[test]
     fn versioned_array_construction_preserves_private_alignment() -> Result<(), String> {
         let mut function = unchecked_source(
-            "fn run(n: i64) -> i64 { mut at := 0; mut sum := 0; loop { if at >= n { break }; values := [0, 1, 2, 3]; sum = sum + values[at]; at = at + 1 }; return sum }",
+            "fn run(n: i64) -> i64 { mut at := 0; mut sum := 0; loop { if at >= n { break }; values := [at, 1, 2, 3]; sum = sum + values[at]; at = at + 1 }; return sum }",
         );
         let original_slots = function.slots.len();
         let source = function
@@ -3960,6 +3970,7 @@ mod tests {
             entry: 0,
             exceptional_edges: Vec::new(),
             unrolled: Vec::new(),
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,

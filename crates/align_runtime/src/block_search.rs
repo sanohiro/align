@@ -37,7 +37,7 @@ fn marks_by_bytes<const N: usize>(block: &[u8; 16], needles: [u8; N]) -> u64 {
 
 /// One bit for each byte of a block of 64 which is `needle`.
 #[inline(always)]
-fn marks_of_64(block: &[u8; 64], needle: u8) -> u64 {
+pub(super) fn marks_of_64(block: &[u8; 64], needle: u8) -> u64 {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is always there, and the block has the four times sixteen bytes which are loaded.
     unsafe {

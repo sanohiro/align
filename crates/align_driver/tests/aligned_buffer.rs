@@ -132,7 +132,9 @@ fn build(stage: &align_driver::ArtifactStage, source: &str, per_unit: bool, name
         .unwrap()
         .replace("@align_rt_buffer_new(", "@probe_buffer_new(")
         .replace("@align_rt_buffer_filled(", "@probe_buffer_filled(")
-        .replace("@align_rt_buffer_free(", "@probe_buffer_free(");
+        .replace("@align_rt_buffer_free(", "@probe_buffer_free(")
+        .replace("@align_rt_buffer_init_stack(", "@probe_buffer_init_stack(")
+        .replace("@align_rt_buffer_free_stack(", "@probe_buffer_free_stack(");
         let input = stage.path().join(format!("{name}-{index}.ll"));
         std::fs::write(&input, ir).unwrap();
         assert!(
@@ -178,6 +180,8 @@ fn aligned_buffer_whole_unit_imports_growth_and_control() {
 extern void *align_rt_buffer_new(int64_t, int64_t, int32_t);
 extern void *align_rt_buffer_filled(int64_t, uint8_t, int64_t, int32_t);
 extern void align_rt_buffer_free(void *);
+extern void *align_rt_buffer_init_stack(void *, int64_t, int32_t, int64_t, int32_t);
+extern void align_rt_buffer_free_stack(void *);
 static void *live[128];
 static int acquired, freed;
 static void verify_cleanup(void) {
@@ -197,13 +201,19 @@ void *probe_buffer_new(int64_t capacity, int64_t alignment, int32_t pages) {
 void *probe_buffer_filled(int64_t length, uint8_t value, int64_t alignment, int32_t pages) {
     return track(align_rt_buffer_filled(length, value, alignment, pages));
 }
-void probe_buffer_free(void *p) {
+void *probe_buffer_init_stack(void *out, int64_t capacity, int32_t fill, int64_t alignment, int32_t pages) {
+    for (int i = 0; i < 128; ++i) if (live[i] == out) abort();
+    return track(align_rt_buffer_init_stack(out, capacity, fill, alignment, pages));
+}
+static void release(void *p, void (*end)(void *)) {
     if (!p) return;
     for (int i = 0; i < 128; ++i) if (live[i] == p) {
-        live[i] = 0; ++freed; align_rt_buffer_free(p); return;
+        live[i] = 0; ++freed; end(p); return;
     }
     abort();
 }
+void probe_buffer_free(void *p) { release(p, align_rt_buffer_free); }
+void probe_buffer_free_stack(void *p) { release(p, align_rt_buffer_free_stack); }
 int32_t align_buffer_probe(const unsigned char *bytes, int64_t alignment) {
     return bytes != 0 && (uintptr_t)bytes % (uint64_t)alignment == 0;
 }
@@ -354,7 +364,7 @@ fn aligned_buffer_stack_promotion_requires_default_alignment() {
         );
         let ir = emit_llvm(&source);
         assert_eq!(
-            !ir.contains("call ptr @align_rt_buffer_new"),
+            !ir.contains("call ptr @align_rt_buffer_init_stack") && !ir.contains("call ptr @align_rt_buffer_new"),
             promoted,
             "{argument}: {ir}"
         );

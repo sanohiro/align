@@ -2343,13 +2343,16 @@ reproducibility. `lo >= hi` (`range`) and `k < 0` or
 
 `std.compress`: `gzip_decompress(data: bytes, max_bytes: i64 = 1073741824)` and `zstd_decompress(data: bytes, max_bytes: i64 = 1073741824)` return
 `Result<buffer, Error>` with independently owned output after consuming the entire borrowed input.
-Calls are Impure. Concatenated gzip members and current ordinary/skippable zstd frames are accepted;
+Calls of codecs are Impure. Concatenated gzip members and current ordinary/skippable zstd frames are accepted;
 skippable frames contribute no output. Empty input, legacy zstd, corrupt/truncated later data and
 trailing bytes (including gzip zero padding) return `Error.Invalid` without partial output.
 The inclusive caller limit (default 1 GiB) on aggregate payload permits gzip/zstd exact-cap empty/skippable suffixes and does not
 bound native workspace or RSS. Native resource/output allocation failures retain `Error.Code`;
 final header OOM retains terminal runtime policy. Exact admission and error precedence are in
 [the compression design](impl/std-design/compress.md).
+
+`compress.crc32(data: bytes, previous: u32 = 0) -> u32` is the CRC-32 of gzip, PNG and ZIP. Pure, no
+allocation, no error. `previous` is the checksum of the bytes before `data`, for a checksum in parts.
 
 `zlib_compress` / `zlib_decompress` and `deflate_raw_compress` /
 `deflate_raw_decompress` complete the same family. Compression takes `(data: bytes,

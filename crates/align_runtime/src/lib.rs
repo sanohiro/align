@@ -104,6 +104,7 @@ mod str_find_any;
 mod x86_bytes;
 pub use str_find_any::align_rt_str_find_any;
 mod str_split;
+mod text_table;
 pub use str_split::align_rt_str_split;
 mod json_string;
 use json_string::{
@@ -148,6 +149,10 @@ pub use xml::*;
 mod print_line;
 mod sort_ints;
 pub use sort_ints::*;
+mod keep_bytes;
+mod search_ahead;
+pub use search_ahead::*;
+pub use keep_bytes::*;
 mod sort_keys;
 pub use sort_keys::*;
 mod sort_texts;
@@ -7390,38 +7395,8 @@ pub unsafe extern "C" fn align_rt_group_count_i64(keys: *const i64, len: i64, ou
 /// `base` must point to `n` valid `stride`-byte rows, each holding a valid `AlignStr` at `key_off`;
 /// `value_at` must read only within those rows. `out_keys`/`out_vals` must be valid for `cap`
 /// `AlignStr` / `i64` writes.
-/// A byte-slice map key **pre-hashed with the one canonical `wyhash`** — the string-interning maps in
-/// `group_by`/`dict_encode` key on this, so their hashing converges on the same `wyhash` as the
-/// `hash64` builtin and the JSON PHF (no separate FxHash). `Hash` just replays the precomputed hash
-/// into the (identity) hasher, so each key is `wyhash`'d exactly once (at construction), not restreamed
-/// on every probe; `Eq` still compares the *bytes*, so equal keys collide correctly.
-#[derive(Clone, Copy)]
-struct WyKey<'a> {
-    bytes: &'a [u8],
-    hash: u64,
-}
-impl<'a> WyKey<'a> {
-    #[inline]
-    fn new(bytes: &'a [u8]) -> Self {
-        WyKey { bytes, hash: wyhash(bytes, WY_SEED) }
-    }
-}
-impl PartialEq for WyKey<'_> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
-    }
-}
-impl Eq for WyKey<'_> {}
-impl std::hash::Hash for WyKey<'_> {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        h.write_u64(self.hash);
-    }
-}
-
-/// Pass through a pre-mixed group key. Both WyKey and the integer spill key
-/// feed their complete hash through one write_u64 call.
+/// Pass through a pre-mixed group key. The integer spill key feeds its complete hash through one
+/// write_u64 call.
 #[derive(Default)]
 struct IdentityHasher(u64);
 impl std::hash::Hasher for IdentityHasher {
@@ -7435,7 +7410,7 @@ impl std::hash::Hasher for IdentityHasher {
     }
     #[inline]
     fn write(&mut self, _: &[u8]) {
-        // Both group key types feed a single mixed word through write_u64.
+        // The group key feeds a single mixed word through write_u64.
         debug_assert!(false, "IdentityHasher expects a pre-hashed group key");
     }
 }
@@ -7443,10 +7418,10 @@ impl std::hash::Hasher for IdentityHasher {
 type WyBuildHasher = std::hash::BuildHasherDefault<IdentityHasher>;
 
 // core.hash — Align's one canonical non-cryptographic hash lives in the shared `align_hash` crate
-// (wyhash final v3). The `hash64`/`hash128` builtins, the `group_by`/`dict_encode` interning
-// (`WyKey`, above), and the JSON perfect-hash probe (`json_phf_hash`, below) all route through the
-// same `align_hash::wyhash` — so codegen and runtime cannot compute a different hash for the same
-// bytes. NOT cryptographic (not DoS-resistant, not a stable on-disk/wire format).
+// (wyhash final v3). The `hash64`/`hash128` builtins and the JSON perfect-hash probe (`json_phf_hash`,
+// below) route through the same `align_hash::wyhash` — so codegen and runtime cannot compute a
+// different hash for the same bytes. The places of `text_table` are nobody else's, so it is free to
+// mix short texts in a cheaper way. NOT cryptographic (not DoS-resistant, not a stable on-disk/wire format).
 use align_hash::{WY_SECRET, WY_SEED, wyhash};
 
 /// `core.hash.hash64(data)` — 64-bit non-crypto hash of a byte view (`str` / `slice<u8>`).
@@ -7457,6 +7432,18 @@ use align_hash::{WY_SECRET, WY_SEED, wyhash};
 pub unsafe extern "C" fn align_rt_hash64(ptr: *const u8, len: i64) -> u64 {
     let bytes: &[u8] = unsafe { safe_slice(ptr, len) };
     wyhash(bytes, WY_SEED)
+}
+
+/// `compress.crc32(data, previous)` — the CRC-32 of gzip, PNG and ZIP (polynomial 0xedb88320) of the bytes whose checksum is
+/// `previous`, with `data` behind them. The checksum of no bytes is 0. Nothing is allocated.
+///
+/// # Safety
+/// `ptr`/`len` must describe a valid byte range for the call (`len == 0` ⇒ `ptr` unused).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_crc32(ptr: *const u8, len: i64, previous: u32) -> u32 {
+    let mut state = crc32fast::Hasher::new_with_initial(previous);
+    state.update(unsafe { bytes_view(ptr, len) });
+    state.finalize()
 }
 
 /// 128-bit non-crypto hash result — two `u64` lanes (Align has no `u128`; this maps to the
@@ -7488,175 +7475,48 @@ const OP_MIN: i64 = 1;
 const OP_MAX: i64 = 2;
 const OP_COUNT: i64 = 3;
 
+/// Core of the str-key group-by: number each row's key in **first-occurrence order**
+/// ([`text_table::number_texts`]), seed the caller's result slots with the first row of a group, then
+/// update `out_vals[id]` in place with `combine`. Key and value are **index closures** over `0..n`, so
+/// the same core serves both a strided AoS record (`align_rt_group_*_str`, key+value in one row) and two
+/// separate contiguous soa columns (`align_rt_group_*_str_cols`). Returns the group count, or -1 on a
+/// null/cap error. (Callers validate their own input pointers + `n`.)
+///
+/// # Safety
+/// `key_at` and `value_at` can be called for each place below `n`, and the keys can be read. `out_keys` /
+/// `out_vals` hold at least `cap` elements and overlap nothing which is read.
 #[inline(always)]
-unsafe fn read_key_slice<'a>(row: *const u8, key_off: usize) -> (&'a [u8], AlignStr) {
-    let ks = unsafe { (row.add(key_off) as *const AlignStr).read_unaligned() };
-    let bytes = if ks.ptr.is_null() || ks.len <= 0 {
-        &[]
-    } else {
-        unsafe { safe_slice(ks.ptr, ks.len) }
-    };
-    (bytes, ks)
-}
-
-/// Reconstruct the byte view of a representative `AlignStr` already written to `out_keys` (the same
-/// `{null,0}`/`len<=0` ⇒ empty rule as [`read_key_slice`]), so the short-N linear phase can compare a
-/// candidate key against the reps without re-hashing.
-///
-/// # Safety
-/// `p` must point at a valid `AlignStr` whose `{ptr,len}` describe a live byte range (they borrow the
-/// source key column, as written by [`group_agg_str_thresh`] or [`align_rt_dict_encode_str`]).
-#[inline]
-unsafe fn rep_bytes<'a>(p: *const AlignStr) -> &'a [u8] {
-    let s = unsafe { &*p };
-    if s.ptr.is_null() || s.len <= 0 {
-        &[]
-    } else {
-        unsafe { safe_slice(s.ptr, s.len) }
-    }
-}
-
-/// The short-N group-by crossover (§8.3 / doc-13 P3 gate 4): a key column with at most this many
-/// distinct groups aggregates by a linear scan over the already-written representatives instead of a
-/// heap `HashMap` — no map allocation and, crucially, no per-row `wyhash`. The instant a *new* group
-/// would exceed it the remaining rows promote to the map, so a high-cardinality key column can never
-/// degrade to O(rows × groups). The value is **measured, not the §8.3 hypothesis of 8/16**: on a
-/// Ryzen 9 5950X (`group_short_n_probe`) the linear/hash crossover for adversarial same-length keys is
-/// ~4; at 8 the cardinality-6/8 cases regress up to 0.68x. Four wins 1.07-2.31x at cardinality 1-4
-/// (the common low-cardinality OLAP shape) and stays neutral (≤1-2%) above via promotion.
-const GROUP_LINEAR_MAX: usize = 4;
-
-/// Core of the str-key group-by: intern each row's `str` key to a dense id in **first-occurrence
-/// order**, seed the caller's result slots on a vacant entry, then update `out_vals[id]` in place with
-/// `combine`. Key and value are **index closures** over `0..n`, so the same core serves both a strided
-/// AoS record (`align_rt_group_*_str`, key+value in one row) and two separate contiguous soa columns
-/// (`align_rt_group_*_str_cols`). Returns the group count, or -1 on a null/cap error. `out_keys` /
-/// `out_vals` must hold at least `cap` elements. (Callers validate their own input pointers + `n`.)
-///
-/// Dispatches through [`group_agg_str_thresh`] with the measured [`GROUP_LINEAR_MAX`] crossover.
-unsafe fn group_agg_str<'a>(
+unsafe fn group_agg_str(
     n: usize,
     out_keys: *mut AlignStr,
     out_vals: *mut i64,
     cap: i64,
-    key_at: impl Fn(usize) -> (&'a [u8], AlignStr),
+    key_at: impl Fn(usize) -> AlignStr,
     value_at: impl Fn(usize) -> i64,
     combine: impl Fn(i64, i64) -> i64,
 ) -> i64 {
-    unsafe { group_agg_str_thresh(GROUP_LINEAR_MAX, n, out_keys, out_vals, cap, key_at, value_at, combine) }
-}
-
-/// Adaptive str-key group core. Two phases with one bit-identical output contract (first-occurrence
-/// order, dense ids, direct result writes):
-///
-/// - **Phase 1 (linear)** — while fewer than `linear_max` distinct groups exist, each row scans the
-///   representatives already written to `out_keys[0..count]` (byte compare, length fast-reject). No map
-///   allocation and, crucially, no `wyhash` per row: for a low-cardinality / duplicate-heavy column
-///   this is the whole win. A matched key folds into `out_vals[id]`; a new key appends a group.
-/// - **Phase 2 (hash)** — the moment a *new* group would exceed `linear_max`, the remaining rows switch
-///   to the open-addressing `HashMap<WyKey,id>` path, seeded with the reps found so far, so ordering
-///   and ids continue unbroken and a wide key column can never go O(rows × groups).
-///
-/// `linear_max == 0` skips phase 1 entirely, i.e. the pure-`HashMap` path — used as the differential
-/// oracle and the A/B baseline in `group_short_n_probe`.
-///
-/// # Safety
-/// As [`group_agg_str`].
-#[allow(clippy::too_many_arguments)] // mirrors group_agg_str + the measured crossover parameter
-unsafe fn group_agg_str_thresh<'a>(
-    linear_max: usize,
-    n: usize,
-    out_keys: *mut AlignStr,
-    out_vals: *mut i64,
-    cap: i64,
-    key_at: impl Fn(usize) -> (&'a [u8], AlignStr),
-    value_at: impl Fn(usize) -> i64,
-    combine: impl Fn(i64, i64) -> i64,
-) -> i64 {
-    use std::collections::HashMap;
     if cap < 0 || out_keys.is_null() || out_vals.is_null() {
         return -1;
     }
     let Ok(cap) = safe_len(cap) else { return -1 };
-    let mut count = 0usize;
-    let mut start = 0usize;
-
-    // Phase 1 — linear scan over the written reps while the group count stays small.
-    if linear_max > 0 {
-        while start < n {
-            let (bytes, ks) = key_at(start);
-            let v = value_at(start);
-            let mut hit = usize::MAX;
-            for id in 0..count {
-                // SAFETY: out_keys[0..count] were written in this loop below.
-                if unsafe { rep_bytes(out_keys.add(id)) } == bytes {
-                    hit = id;
-                    break;
-                }
-            }
-            if hit != usize::MAX {
-                unsafe {
-                    let slot = out_vals.add(hit);
-                    *slot = combine(*slot, v);
-                }
+    let fold = |i: usize, id: usize, new: bool| {
+        if new && id == cap {
+            return false;
+        }
+        // SAFETY: the numbers are dense, so `id` is below `cap`, and its slots are written when it is new.
+        unsafe {
+            let slot = out_vals.add(id);
+            if new {
+                out_keys.add(id).write(key_at(i));
+                slot.write(value_at(i));
             } else {
-                if count >= linear_max {
-                    break; // promote to phase 2; row `start` is left unprocessed on purpose.
-                }
-                if count >= cap {
-                    return -1;
-                }
-                unsafe {
-                    out_keys.add(count).write(ks);
-                    out_vals.add(count).write(v);
-                }
-                count += 1;
-            }
-            start += 1;
-        }
-        if start == n {
-            return i64::try_from(count).unwrap_or(-1);
-        }
-    }
-
-    // Phase 2 — hash map, seeded with the reps discovered in phase 1 so ids/order continue unbroken.
-    // Reserve up front to avoid the early grow-and-rehash churn; the group count is unknown, so cap at
-    // a sane starting size (n is the worst case = all-distinct, but don't over-reserve for huge n).
-    let initial = n.min(cap).min(1024);
-    let mut ids: HashMap<WyKey, usize, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
-    for id in 0..count {
-        // SAFETY: reps written in phase 1 borrow the live source key column.
-        let rep = unsafe { rep_bytes(out_keys.add(id)) };
-        ids.insert(WyKey::new(rep), id);
-    }
-    for i in start..n {
-        let (bytes, ks) = key_at(i);
-        let v = value_at(i);
-        let key = WyKey::new(bytes);
-        match ids.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let id = *e.get();
-                // Every inserted id initialized its output slot in the vacant arm below.
-                unsafe {
-                    let slot = out_vals.add(id);
-                    *slot = combine(*slot, v);
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let id = count;
-                if id >= cap {
-                    return -1;
-                }
-                e.insert(id);
-                unsafe {
-                    out_keys.add(id).write(ks);
-                    out_vals.add(id).write(v);
-                }
-                count += 1;
+                *slot = combine(*slot, value_at(i));
             }
         }
-    }
-    i64::try_from(count).unwrap_or(-1)
+        true
+    };
+    let count = unsafe { text_table::number_texts(n, &key_at, fold) };
+    count.and_then(|count| i64::try_from(count).ok()).unwrap_or(-1)
 }
 
 /// Read the i64 value at `base + i*stride + val_off` — the AoS value-column index closure.
@@ -7668,8 +7528,8 @@ unsafe fn aos_value_at(base: *const u8, stride: usize, val_off: usize) -> impl F
 /// The AoS key-column index closure: the `AlignStr` at `base + i*stride + key_off` (the strided
 /// record's key field). The sibling of [`soa_key_at`] for the strided-record layout.
 #[inline(always)]
-unsafe fn aos_key_at<'a>(base: *const u8, stride: usize, key_off: usize) -> impl Fn(usize) -> (&'a [u8], AlignStr) {
-    move |i| unsafe { read_key_slice(base.add(i * stride), key_off) }
+unsafe fn aos_key_at(base: *const u8, stride: usize, key_off: usize) -> impl Fn(usize) -> AlignStr {
+    move |i| unsafe { base.add(i * stride).add(key_off).cast::<AlignStr>().read_unaligned() }
 }
 
 /// `group_by(.str_key).sum(.i64_value)` over an AoS `array<Struct>` (key + value in one strided row).
@@ -7734,11 +7594,10 @@ pub unsafe extern "C" fn align_rt_group_count_str(base: *const u8, n: i64, strid
 // ---- soa two-contiguous-column variants: `key_col` is an `AlignStr` column, `val_col` an i64 column
 // (separate buffers, not a strided record). `n` is the row count. Count ignores `val_col`. ----
 
-/// The soa key-column index closure: the i-th `AlignStr` at `key_col + i*16` (`read_key_slice` with
-/// offset 0 reads the `AlignStr` at the given address).
+/// The soa key-column index closure: the i-th `AlignStr` at `key_col + i*16`.
 #[inline(always)]
-unsafe fn soa_key_at<'a>(key_col: *const AlignStr) -> impl Fn(usize) -> (&'a [u8], AlignStr) {
-    move |i| unsafe { read_key_slice(key_col.add(i) as *const u8, 0) }
+unsafe fn soa_key_at(key_col: *const AlignStr) -> impl Fn(usize) -> AlignStr {
+    move |i| unsafe { key_col.add(i).read_unaligned() }
 }
 
 /// The soa value-column index closure: the i-th i64 at `val_col + i*8`.
@@ -7813,8 +7672,8 @@ pub struct GroupMultiSpec {
 }
 
 /// `group_by(.str_key).agg(sum(.a), max(.b), count(), …)` over an AoS `array<Struct>` — the fused
-/// multi-aggregate str rail. **One pass**: intern each row's `str` key once (a `HashMap<&[u8], id>`),
-/// then fold every aggregate in `specs` into its own dense per-group column — the idiomatic-fast-Rust
+/// multi-aggregate str rail. **One pass**: number each row's `str` key once
+/// ([`text_table::number_texts`]), then fold every aggregate in `specs` into its own dense per-group column — the idiomatic-fast-Rust
 /// `HashMap<&str,[i64;K]>` shape, vs running one whole str group-by per aggregate. Emits the
 /// representative key views into `out_keys` (borrowing the source) and each aggregate `j`'s per-group
 /// result into `specs[j].out_vals`; returns the group count, or -1 if it exceeds `cap`. Empty / null
@@ -7836,7 +7695,6 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
     out_keys: *mut AlignStr,
     cap: i64,
 ) -> i64 {
-    use std::collections::HashMap;
     if n <= 0 || base.is_null() {
         return 0;
     }
@@ -7849,7 +7707,6 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
     let (Ok(stride), Ok(key_off)) = (safe_len(stride), safe_len(key_off)) else { return -1 };
     let specs: &[GroupMultiSpec] = if k == 0 { &[] } else { unsafe { std::slice::from_raw_parts(specs, k) } };
     let initial = n.min(cap).min(1024);
-    let mut ids: HashMap<WyKey, usize, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
     // Accumulators, row-major per group: `acc[id*k + j]`. One contiguous buffer keeps a group's K
     // accumulators adjacent (cache-friendly on the update).
     let mut acc: Vec<i64> = Vec::with_capacity(initial.saturating_mul(k));
@@ -7863,39 +7720,35 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
             unsafe { row.add(offset).cast::<i64>().read_unaligned() }
         }
     };
-    for i in 0..n {
+    let key_at = unsafe { aos_key_at(base, stride, key_off) };
+    let fold = |i: usize, id: usize, new: bool| {
         let row = unsafe { base.add(i * stride) };
-        let (bytes, ks) = unsafe { read_key_slice(row, key_off) };
-        let key = WyKey::new(bytes);
-        match ids.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => {
-                let id = *e.get();
-                let start = id * k;
-                // The row at start was seeded with one value per descriptor.
-                for (j, spec) in specs.iter().enumerate() {
-                    let slot = unsafe { acc.get_unchecked_mut(start + j) };
-                    *slot = match spec.op {
-                        OP_COUNT => slot.wrapping_add(1),
-                        OP_MIN => (*slot).min(read(row, spec)),
-                        OP_MAX => (*slot).max(read(row, spec)),
-                        _ => slot.wrapping_add(read(row, spec)),
-                    };
-                }
+        if new {
+            // Nothing is written behind the caller's output capacity (cap = the row count in generated
+            // code, so unreachable there, but keeps the function safe for any caller).
+            if id == cap {
+                return false;
             }
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let id = reprs.len();
-                // Bail early if the group count would exceed the caller's output capacity, before
-                // growing the tables further (cap = the row count in generated code, so unreachable
-                // there, but keeps the function safe for any caller).
-                if id >= cap {
-                    return -1;
-                }
-                e.insert(id);
-                reprs.push(ks);
-                // Seed each accumulator with the group's first row value.
-                acc.extend(specs.iter().map(|spec| read(row, spec)));
-            }
+            reprs.push(key_at(i));
+            // Seed each accumulator with the group's first row value.
+            acc.extend(specs.iter().map(|spec| read(row, spec)));
+            return true;
         }
+        let start = id * k;
+        // The row at start was seeded with one value per descriptor.
+        for (j, spec) in specs.iter().enumerate() {
+            let slot = unsafe { acc.get_unchecked_mut(start + j) };
+            *slot = match spec.op {
+                OP_COUNT => slot.wrapping_add(1),
+                OP_MIN => (*slot).min(read(row, spec)),
+                OP_MAX => (*slot).max(read(row, spec)),
+                _ => slot.wrapping_add(read(row, spec)),
+            };
+        }
+        true
+    };
+    if unsafe { text_table::number_texts(n, &key_at, fold) }.is_none() {
+        return -1;
     }
     let count = reprs.len();
     let out_keys = unsafe { std::slice::from_raw_parts_mut(out_keys, count) };
@@ -7930,7 +7783,6 @@ pub unsafe extern "C" fn align_rt_group_multi_str(
 /// disjoint from the input and each other.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_dict_encode_str(base: *const u8, n: i64, stride: i64, key_off: i64, out_ids: *mut i64, out_dict: *mut AlignStr, cap: i64) -> i64 {
-    use std::collections::HashMap;
     if n <= 0 || base.is_null() {
         return 0;
     }
@@ -7941,93 +7793,22 @@ pub unsafe extern "C" fn align_rt_dict_encode_str(base: *const u8, n: i64, strid
     let Ok(n) = safe_len(n) else { return 0 };
     let Ok(cap) = safe_len(cap) else { return -1 };
     let (Ok(stride), Ok(key_off)) = (safe_len(stride), safe_len(key_off)) else { return -1 };
-    if cap == 0 {
-        return -1;
-    }
-    // A constant column needs no hash table. Keep the original descriptor
-    // even when another view of the same bytes has a different address.
-    let (first, rep) = unsafe { read_key_slice(base, key_off) };
-    unsafe { out_dict.write(rep) };
-    let mut start = 1usize;
-    while start < n {
-        let (bytes, _) = unsafe { read_key_slice(base.add(start * stride), key_off) };
-        if bytes != first {
-            break;
+    let key_at = unsafe { aos_key_at(base, stride, key_off) };
+    let keep = |i: usize, id: usize, new: bool| {
+        if new && id == cap {
+            return false;
         }
-        start += 1;
-    }
-    unsafe { out_ids.write_bytes(0, start) };
-    if start == n {
-        return 1;
-    }
-    if cap == 1 {
-        return -1;
-    }
-
-    // A one-byte index per bucket addresses the already-written representatives.
-    // On a collision, promote once and retry the same row in the general table.
-    let bucket = |key: &[u8]| usize::from(wyhash(key, WY_SEED).to_le_bytes()[0]);
-    let mut indices = [0u8; 256];
-    indices[bucket(first)] = 1;
-    let mut count = 1u8;
-    while start < n {
-        let (bytes, ks) = unsafe { read_key_slice(base.add(start * stride), key_off) };
-        let slot = &mut indices[bucket(bytes)];
-        let id = if *slot == 0 {
-            if usize::from(count) >= cap {
-                return -1;
+        // SAFETY: the numbers are dense, so a new one is below `cap`, and `i` is a row.
+        unsafe {
+            if new {
+                out_dict.add(id).write(key_at(i));
             }
-            let Some(next) = count.checked_add(1) else { break };
-            let id = count;
-            unsafe { out_dict.add(usize::from(id)).write(ks) };
-            count = next;
-            *slot = next;
-            id
-        } else {
-            let id = *slot - 1;
-            // SAFETY: every nonzero slot follows a write to this dictionary index.
-            if unsafe { rep_bytes(out_dict.add(usize::from(id))) } != bytes {
-                break;
-            }
-            id
-        };
-        unsafe { out_ids.add(start).write(i64::from(id)) };
-        start += 1;
-    }
-    if start == n {
-        return i64::from(count);
-    }
-
-    let initial = (n - start + 1).min(cap).min(1024);
-    let mut ids: HashMap<WyKey, i64, WyBuildHasher> = HashMap::with_capacity_and_hasher(initial, WyBuildHasher::default());
-    for id in 0..count {
-        // SAFETY: these first-seen representatives are all initialized.
-        let key = unsafe { rep_bytes(out_dict.add(usize::from(id))) };
-        ids.insert(WyKey::new(key), i64::from(id));
-    }
-    let mut count = usize::from(count);
-    for i in start..n {
-        let row = unsafe { base.add(i * stride) };
-        let (bytes, ks) = unsafe { read_key_slice(row, key_off) };
-        let key = WyKey::new(bytes);
-        let id = match ids.entry(key) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                let Ok(id) = i64::try_from(count) else { return -1 };
-                // The dictionary would exceed `out_dict`'s capacity — abort early (don't grow the
-                // table for a result we can't return).
-                if count >= cap {
-                    return -1;
-                }
-                e.insert(id);
-                unsafe { out_dict.add(count).write(ks) };
-                count += 1;
-                id
-            }
-        };
-        unsafe { out_ids.add(i).write(id) };
-    }
-    i64::try_from(count).unwrap_or(-1)
+            out_ids.add(i).write(id as i64);
+        }
+        true
+    };
+    let count = unsafe { text_table::number_texts(n, &key_at, keep) };
+    count.and_then(|count| i64::try_from(count).ok()).unwrap_or(-1)
 }
 
 /// Label a column of dictionary ids back to `str` views — the A2 result step. `ids[i]` (a dense id
@@ -12025,7 +11806,13 @@ pub unsafe extern "C" fn align_rt_io_writer_write(w: *mut Writer, ptr: *const u8
             return write_all_fd(w.fd, bytes);
         }
     }
-    w.buf.extend_from_slice(bytes);
+    // The accumulator was made with `BUF_WRITER_CAP` bytes of room, and the bytes fit.
+    let at = w.buf.len();
+    w.buf.reserve(n);
+    unsafe {
+        copy_whole_text(ptr, w.buf.as_mut_ptr().add(at), n);
+        w.buf.set_len(at + n);
+    }
     0
 }
 
@@ -12838,9 +12625,8 @@ fn buffer_storage_with_alignment(alignment: i64, pages: i32) -> BufferStorage {
     storage
 }
 
-/// `buffer(cap, alignment, pages)` — open an owned byte buffer whose read window is `cap` bytes (`<= 0` → empty).
-#[unsafe(no_mangle)]
-pub extern "C" fn align_rt_buffer_new(cap: i64, alignment: i64, pages: i32) -> *mut Buffer {
+/// The value of `buffer(cap, alignment, pages)`.
+fn buffer_value(cap: i64, alignment: i64, pages: i32) -> Buffer {
     let mut data = buffer_storage_with_alignment(alignment, pages);
     let requested = safe_len(cap).unwrap_or(0);
     // `try_reserve` so a bogus/huge capacity fails softly instead of aborting on OOM. The read
@@ -12851,17 +12637,11 @@ pub extern "C" fn align_rt_buffer_new(cap: i64, alignment: i64, pages: i32) -> *
         Ok(()) => requested,
         Err(_) => 0,
     };
-    #[cfg(test)]
-    if owned_allocator_failpoint() { panic_abort("buffer header allocation failed"); }
-    let buffer = Box::into_raw(Box::new(Buffer::new(data, cap)));
-    #[cfg(feature = "alloc-count")]
-    requested_live_insert(1, buffer.cast(), 64usize.saturating_add(cap));
-    buffer
+    Buffer::new(data, cap)
 }
 
-/// `buffer.filled(length, value, alignment, pages)` — exactly initialized bytes in one aligned payload acquisition.
-#[unsafe(no_mangle)]
-pub extern "C" fn align_rt_buffer_filled(length: i64, value: u8, alignment: i64, pages: i32) -> *mut Buffer {
+/// The value of `buffer.filled(length, value, alignment, pages)`.
+fn filled_buffer_value(length: i64, value: u8, alignment: i64, pages: i32) -> Buffer {
     // Validate alignment before count/allocation, as in the ordinary constructor.
     let admitted = buffer_storage_with_alignment(alignment, pages);
     let requested = safe_len(length).unwrap_or_else(|()| align_rt_alloc_size_fail());
@@ -12870,12 +12650,67 @@ pub extern "C" fn align_rt_buffer_filled(length: i64, value: u8, alignment: i64,
     let data = BufferStorage::try_filled(requested, value, admitted.alignment(), pages)
         .unwrap_or_else(|()| panic_abort("buffer allocation failed"));
     let cap = data.capacity();
+    Buffer::new(data, cap)
+}
+
+fn boxed_buffer(value: Buffer) -> *mut Buffer {
     #[cfg(test)]
     if owned_allocator_failpoint() { panic_abort("buffer header allocation failed"); }
-    let buffer = Box::into_raw(Box::new(Buffer::new(data, cap)));
     #[cfg(feature = "alloc-count")]
-    requested_live_insert(1, buffer.cast(), 64usize.saturating_add(cap));
+    let bytes = 64usize.saturating_add(value.window());
+    let buffer = Box::into_raw(Box::new(value));
+    #[cfg(feature = "alloc-count")]
+    requested_live_insert(1, buffer.cast(), bytes);
     buffer
+}
+
+/// `buffer(cap, alignment, pages)` — open an owned byte buffer whose read window is `cap` bytes (`<= 0` → empty).
+#[unsafe(no_mangle)]
+pub extern "C" fn align_rt_buffer_new(cap: i64, alignment: i64, pages: i32) -> *mut Buffer {
+    boxed_buffer(buffer_value(cap, alignment, pages))
+}
+
+/// `buffer.filled(length, value, alignment, pages)` — exactly initialized bytes in one aligned payload acquisition.
+#[unsafe(no_mangle)]
+pub extern "C" fn align_rt_buffer_filled(length: i64, value: u8, alignment: i64, pages: i32) -> *mut Buffer {
+    boxed_buffer(filled_buffer_value(length, value, alignment, pages))
+}
+
+/// Both constructors for a buffer which stays in its function: the header is in the frame, and only the bytes are
+/// allocated. `fill` is the byte of `buffer.filled`, or negative for `buffer`.
+///
+/// # Safety
+/// `out` points to 64 writable bytes, aligned to 16, which outlive the buffer and hold no live one. It ends with
+/// [`align_rt_buffer_free_stack`] and nothing else.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_buffer_init_stack(out: *mut u8, cap: i64, fill: i32, alignment: i64, pages: i32) -> *mut Buffer {
+    debug_assert!(!out.is_null() && out.addr().is_multiple_of(core::mem::align_of::<Buffer>()));
+    let value = match u8::try_from(fill) {
+        Ok(fill) => filled_buffer_value(cap, fill, alignment, pages),
+        Err(_) => buffer_value(cap, alignment, pages),
+    };
+    #[cfg(feature = "alloc-count")]
+    {
+        // Each turn of a loop has the same header, so a buffer which was not freed would disappear from the count.
+        if requested_live_remove(1, out) != 0 { panic_abort("a buffer in the frame was not freed"); }
+        requested_live_insert(1, out, value.window());
+    }
+    let buffer = out.cast::<Buffer>();
+    unsafe { buffer.write(value) };
+    buffer
+}
+
+/// Free the bytes of a buffer whose header is in the frame.
+///
+/// # Safety
+/// `b` is null or a live buffer of [`align_rt_buffer_init_stack`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_buffer_free_stack(b: *mut Buffer) {
+    if !b.is_null() {
+        #[cfg(feature = "alloc-count")]
+        requested_live_remove(1, b.cast());
+        unsafe { b.drop_in_place() };
+    }
 }
 
 /// Acquire both payload and handle before publishing an owner. The header uses the global
@@ -13035,6 +12870,29 @@ pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, 
     if b.is_null() {
         return 0;
     }
+    let storage = unsafe { (*b).storage_mut() };
+    let (at, n) = (storage.len(), len as u64);
+    if n.wrapping_sub(1) >= (storage.capacity() - at) as u64 || ptr.is_null() {
+        return unsafe { buffer_append_far(b, ptr, len) };
+    }
+    // Nothing moves, so the source stays readable, and both copies read before they write where it overlaps.
+    // It is at most the room which is left, so it loses nothing.
+    let n = n as usize;
+    unsafe {
+        storage.set_len(at + n);
+        let place = storage.as_mut_ptr().add(at);
+        if n <= 64 {
+            copy_text(ptr, place, n);
+        } else {
+            core::ptr::copy(ptr, place, n);
+        }
+    }
+    (at + n) as i64
+}
+
+/// [`align_rt_buffer_append`] where the bytes find no room, or there are none.
+#[inline(never)]
+unsafe extern "C" fn buffer_append_far(b: *mut Buffer, ptr: *const u8, len: i64) -> i64 {
     let b = unsafe { &mut *b };
     if let Ok(n) = safe_len(len)
         && n > 0
@@ -17067,25 +16925,62 @@ fn str_subview(s: &[u8]) -> AlignStr {
     AlignStr { ptr: s.as_ptr(), len: s.len() as i64 }
 }
 
-/// The count of ASCII whitespace at the beginning. Indentation is mostly spaces and its depth changes
-/// from line to line, so eight bytes are looked at in one step instead of a branch for each.
+/// The count of spaces at the beginning, or nothing where other whitespace is behind them.
+/// Indentation is mostly spaces and its depth changes from line to line, so eight bytes are looked at
+/// in one step instead of a branch for each. A text of less than eight is one word too, with zeros
+/// behind it, which are no whitespace.
 #[inline(always)]
-fn ascii_space_before(bytes: &[u8]) -> usize {
-    let mut at = 0;
-    while let Some(head) = bytes[at..].first_chunk::<8>() {
-        // The first byte is the low byte on every host.
-        let diff = u64::from_le_bytes(*head) ^ u64::from_le_bytes([b' '; 8]);
-        if diff != 0 {
-            let spaces = (diff.trailing_zeros() / 8) as usize;
-            at += spaces;
-            if !head[spaces].is_ascii_whitespace() {
-                return at;
-            }
-            break;
+fn spaces_before(bytes: &[u8]) -> Option<usize> {
+    let (mut at, mut rest) = (0, bytes);
+    // The first byte is the low byte on every host.
+    let word = loop {
+        let Some((head, behind)) = rest.split_first_chunk::<8>() else { break short_word(rest) };
+        let word = u64::from_le_bytes(*head);
+        if word != SPACES {
+            break word;
         }
-        at += 8;
+        (at, rest) = (at + 8, behind);
+    };
+    // A short word has a zero behind the text, so there is a byte which is no space.
+    let spaces = (word ^ SPACES).trailing_zeros() & 56;
+    let other = matches!((word >> spaces) as u8, b'\t' | b'\n' | b'\x0c' | b'\r');
+    (!other).then_some(at + (spaces / 8) as usize)
+}
+
+const SPACES: u64 = u64::from_le_bytes([b' '; 8]);
+
+/// Up to seven bytes as the low bytes of a word, with zeros above them.
+#[inline(always)]
+fn short_word(bytes: &[u8]) -> u64 {
+    if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        let behind = (bytes.len() - 4) as u32 * 8;
+        return u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (behind & 31);
     }
-    at + bytes[at..].iter().take_while(|byte| byte.is_ascii_whitespace()).count()
+    // One to three bytes: the first, the middle and the last are all of them.
+    let [first, .., last] = bytes else { return bytes.first().map_or(0, |&byte| u64::from(byte)) };
+    let middle = bytes.len() / 2;
+    u64::from(*first) | u64::from(bytes[middle]) << (middle * 8) | u64::from(*last) << ((bytes.len() - 1) * 8)
+}
+
+/// [`align_rt_str_trim_start`] of a text with tabs or line feeds among the spaces. Apart and with the
+/// C convention, so that the entries need no frame for it.
+///
+/// # Safety
+/// `ptr`/`len` must describe a valid byte range for the call.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn trim_start_of_all(ptr: *const u8, len: usize) -> AlignStr {
+    str_subview(unsafe { core::slice::from_raw_parts(ptr, len) }.trim_ascii_start())
+}
+
+/// The same for [`align_rt_str_trim`].
+///
+/// # Safety
+/// As there.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn trim_of_all(ptr: *const u8, len: usize) -> AlignStr {
+    str_subview(unsafe { core::slice::from_raw_parts(ptr, len) }.trim_ascii())
 }
 
 /// `s.trim()` (M5, `core.string`) — return a borrowed sub-`str` `{ptr,len}` of `s` with leading
@@ -17102,7 +16997,13 @@ pub unsafe extern "C" fn align_rt_str_trim(ptr: *const u8, len: i64) -> AlignStr
         return AlignStr { ptr, len: 0 };
     }
     let bytes = unsafe { safe_slice(ptr, len) };
-    str_subview(bytes[ascii_space_before(bytes)..].trim_ascii_end())
+    // SAFETY: the parts of a slice, and a count of its bytes. A check would need a frame.
+    unsafe {
+        match spaces_before(bytes) {
+            Some(spaces) => str_subview(bytes.get_unchecked(spaces..).trim_ascii_end()),
+            None => trim_of_all(bytes.as_ptr(), bytes.len()),
+        }
+    }
 }
 
 /// `s.trim_start()` (M5, `core.string`) — borrowed sub-`str` with leading ASCII whitespace removed
@@ -17116,7 +17017,13 @@ pub unsafe extern "C" fn align_rt_str_trim_start(ptr: *const u8, len: i64) -> Al
         return AlignStr { ptr, len: 0 };
     }
     let bytes = unsafe { safe_slice(ptr, len) };
-    str_subview(&bytes[ascii_space_before(bytes)..])
+    // SAFETY: as in `align_rt_str_trim`.
+    unsafe {
+        match spaces_before(bytes) {
+            Some(spaces) => str_subview(bytes.get_unchecked(spaces..)),
+            None => trim_start_of_all(bytes.as_ptr(), bytes.len()),
+        }
+    }
 }
 
 /// `s.trim_end()` (M5, `core.string`) — borrowed sub-`str` with trailing ASCII whitespace removed
@@ -17514,16 +17421,40 @@ pub extern "C" fn align_rt_time_now() -> i64 {
     }
 }
 
-/// `time.instant()` — a monotonic-clock reading in nanoseconds (`CLOCK_MONOTONIC` via `Instant`),
+/// The clock of `Instant` in nanoseconds. Darwin has a call which returns them as one number, in half the time.
+fn monotonic_ns() -> i64 {
+    #[cfg(target_vendor = "apple")]
+    {
+        // `time.h`; the `libc` crate does not have it.
+        unsafe extern "C" {
+            fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
+        }
+        let ns = unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) };
+        if ns == 0 {
+            panic_abort("time.instant: the clock failed");
+        }
+        ns as i64
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
+            panic_abort("time.instant: the clock failed");
+        }
+        #[allow(clippy::useless_conversion)] // Both are narrower on some targets.
+        let (seconds, rest) = (i64::from(time.tv_sec), i64::from(time.tv_nsec));
+        seconds * 1_000_000_000 + rest
+    }
+}
+
+/// `time.instant()` — a reading of the monotonic clock in nanoseconds,
 /// measured from the first call in this process. Guaranteed non-decreasing (unlike `time.now`), so
 /// it is the correct clock for measuring elapsed intervals.
 #[unsafe(no_mangle)]
 pub extern "C" fn align_rt_time_instant() -> i64 {
-    use std::sync::OnceLock;
-    use std::time::Instant;
-    static BASE: OnceLock<Instant> = OnceLock::new();
-    let base = BASE.get_or_init(Instant::now);
-    base.elapsed().as_nanos() as i64
+    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let base = *BASE.get_or_init(monotonic_ns);
+    monotonic_ns() - base
 }
 
 /// `time.sleep(ns)` — suspend the calling thread for `ns` nanoseconds. A non-positive `ns` is a
@@ -19098,6 +19029,16 @@ impl Bump {
 
 #[cfg(test)]
 impl Arena {
+    /// An allocation of either class of [`Bump`]. Only a task group asks for zeros.
+    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
+        self.bump.alloc::<CHUNK>(size, align, zeroed, &mut self.blocks)
+    }
+
+    /// Exactly the requested range is zero, not the rest of the block.
+    fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
+        self.alloc_class(size, align, true)
+    }
+
     fn first_block(&self) -> usize {
         core::ptr::from_ref(self).addr() + core::mem::size_of::<Self>()
     }
@@ -19111,11 +19052,6 @@ impl Arena {
 }
 
 impl Arena {
-    #[inline]
-    fn alloc_class(&mut self, size: usize, align: usize, zeroed: bool) -> *mut u8 {
-        self.bump.alloc::<CHUNK>(size, align, zeroed, &mut self.blocks)
-    }
-
     /// The free bytes of the active block. A caller which writes there and then allocates what it
     /// wrote, with an alignment of one, gets the same bytes if they fit. The pointer to their
     /// beginning comes from the block, so it may read what was written through the slice.
@@ -19134,13 +19070,7 @@ impl Arena {
 
     /// Allocate raw arena storage. The caller must initialize every byte it can later observe.
     fn alloc_uninit(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, false)
-    }
-
-    /// Conservative allocation class: initialize exactly the requested range, never the chunk's
-    /// untouched spare capacity.
-    fn alloc_zeroed(&mut self, size: usize, align: usize) -> *mut u8 {
-        self.alloc_class(size, align, true)
+        self.bump.alloc::<CHUNK>(size, align, false, &mut self.blocks)
     }
 }
 
@@ -19172,7 +19102,9 @@ pub unsafe extern "C" fn align_rt_arena_begin_frame(storage: *mut u8, bytes: i64
     unsafe { Arena::open(storage.cast(), first, true) }
 }
 
-/// Bump-allocate `size` bytes (with `align`) from the arena.
+/// Bump-allocate `size` bytes (with `align`) from the arena. They hold no value: generated code writes
+/// what it reads later, as it does with [`align_rt_alloc`]. A build with debug assertions fills them
+/// with `0xa5`, so each test of a program with an arena holds this.
 ///
 /// # Safety
 /// `arena` must be null or a valid pointer returned by [`align_rt_arena_begin`] or
@@ -19195,9 +19127,12 @@ pub unsafe extern "C" fn align_rt_arena_alloc(arena: *mut Arena, size: i64, alig
         return core::ptr::null_mut();
     };
     let arena = unsafe { &mut *arena };
-    // The public/generated ABI remains conservative until MIR initialization facts select an
-    // explicit uninitialized call. Runtime-internal proven overwrite/copy sites use `alloc_uninit`.
-    arena.alloc_zeroed(size, align)
+    let storage = arena.alloc_uninit(size, align);
+    if cfg!(debug_assertions) {
+        // SAFETY: the range was just allocated.
+        unsafe { storage.write_bytes(0xa5, size) };
+    }
+    storage
 }
 
 /// Bulk-release every allocation, keeping the arena for reuse.
@@ -20158,7 +20093,8 @@ fn global_zeroed_alloc_bytes() -> usize {
 
 /// Opt-in requested-live-byte probe used by the `pkg.ws` resource owner. It tracks only allocation
 /// families explicitly attributed to the measured operation; the map itself is probe machinery and
-/// therefore outside the measurement. Kind 0 is C-owned payload, 1 a `buffer` shell+payload, and 2
+/// therefore outside the measurement. Kind 0 is C-owned payload, 1 a `buffer` shell+payload
+/// (the payload alone where the header is in the frame), and 2
 /// an `array_builder` shell budget. The builder budget transfers to its frozen payload so the
 /// package's fixed 128-byte shell allowance remains charged through Text conversion.
 #[cfg(feature = "alloc-count")]
@@ -20950,7 +20886,8 @@ pub unsafe extern "C" fn align_rt_array_builder_free_strings_stack(b: *mut Array
 // SplitMix64 (deterministic) or `getrandom` (OS). `range`/`shuffle`/`sample` draw bias-free indices
 // via Lemire's nearly-divisionless bounded generator.
 
-/// One Xoshiro256++ step: advance `s` and return the next 64-bit output.
+/// One Xoshiro256++ step: advance `s` and return the next 64-bit output. `r.next()` is the same step, written by the
+/// compiler (`gen_random_next`).
 #[inline]
 fn xoshiro_next(s: &mut [u64; 4]) -> u64 {
     let result = (s[0].wrapping_add(s[3])).rotate_left(23).wrapping_add(s[0]);
@@ -21049,16 +20986,6 @@ pub unsafe extern "C" fn align_rt_rng_seed_os(state: *mut u64) {
         s[0] = 1;
     }
     unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), state, 4) };
-}
-
-/// `r.next()` — advance the rng and return the next `i64`.
-///
-/// # Safety
-/// `state` must point to a valid, seeded `[u64; 4]` (the caller's `rng` slot).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn align_rt_rng_next(state: *mut u64) -> i64 {
-    let s = unsafe { &mut *(state as *mut [u64; 4]) };
-    xoshiro_next(s) as i64
 }
 
 /// `r.range(lo, hi)` — a uniform `i64` in `[lo, hi)` (bias-free). `lo >= hi` is a programmer error
@@ -21276,16 +21203,15 @@ pub unsafe extern "C" fn align_rt_crypto_random(b: *mut Buffer) {
 // ---------------------------------------------------------------------------------------------
 // std.crypto — sha1 / sha256 / sha512 via OpenSSL libcrypto (EVP). The keystone-library
 // strategy (crypto.md): reuse the existing engine rather than self-host a hash. All three
-// digests share one wrapper over the EVP one-shot digest `EVP_Digest`, which hashes the whole
-// input in a single call — no `EVP_MD_CTX` lifecycle to leak. Each algorithm is fetched by name
-// once per process (OpenSSL >= 3.0). The driver always links `-lcrypto` (crypto.md: a universal system lib in the
+// digests share one wrapper, which hashes the whole input, by SHA-1 and SHA-256 with a context of the thread. Each
+// algorithm is fetched by name once per process (OpenSSL >= 3.0). The driver always links `-lcrypto` (crypto.md: a universal system lib in the
 // `-lz`/`-lzstd` always-link class). A digest failure here has no valid-input case (hashing any
 // byte string succeeds) — an `rc != 1` is an engine/programming error and **aborts** (the
 // total-or-abort class, like `rand.sample`'s bounds check), never a silent wrong digest.
 // ---------------------------------------------------------------------------------------------
 
 /// Longest EVP digest (`EVP_MAX_MD_SIZE` in `openssl/evp.h` — SHA-512's 64 bytes). The output
-/// buffer is sized to this so `EVP_Digest` can never overrun it, whatever algorithm is named.
+/// buffer is sized to this so OpenSSL can never overrun it, whatever algorithm is named.
 const EVP_MAX_MD_SIZE: usize = 64;
 
 #[link(name = "crypto")]
@@ -21295,16 +21221,6 @@ unsafe extern "C" {
     fn EVP_MD_fetch(libctx: *mut c_void, algorithm: *const c_char, properties: *const c_char) -> *mut c_void;
     /// Free an `EVP_MD*` from [`EVP_MD_fetch`]. A null argument is a no-op.
     fn EVP_MD_free(md: *mut c_void);
-    /// `EVP_Digest(data, count, md, size, type, impl)` — one-shot message digest. Writes the digest
-    /// to `md` and its length to `*size`. Returns `1` on success, `0` on failure.
-    fn EVP_Digest(
-        data: *const c_void,
-        count: usize,
-        md: *mut u8,
-        size: *mut c_uint,
-        kind: *const c_void,
-        engine: *mut c_void,
-    ) -> c_int;
 }
 
 /// An OpenSSL object which the process makes once and then only reads. Looking an algorithm up by
@@ -21351,7 +21267,7 @@ fn digest_engine(engine: &Engine, name: &core::ffi::CStr) -> *mut c_void {
 
 /// Shared one-shot EVP digest, param-swapped by its fetched `kind` and its expected
 /// output length `expect_len` (20 / 32 / 64). Views the `{data_ptr, data_len}` byte argument (null /
-/// empty tolerated — the empty input is a valid, well-known hash), runs `EVP_Digest` into a stack
+/// empty tolerated — the empty input is a valid, well-known hash), writes the digest into a stack
 /// buffer, then copies the digest into a freshly heap-allocated owned `array<u8>` `{ptr, len}` (the
 /// caller's bound local `Drop`-frees it via `align_rt_free`, like `rand.sample`'s array).
 ///
@@ -21370,21 +21286,7 @@ unsafe fn crypto_digest(kind: *mut c_void, expect_len: usize, data_ptr: *const u
     let mut mdlen: c_uint = 0;
     // An empty slice's `as_ptr()` is a non-null aligned dangling pointer; `count == 0` means
     // OpenSSL never reads it, so the empty-input hash is well-defined.
-    let rc = if kind.is_null() {
-        0
-    } else {
-        unsafe {
-            EVP_Digest(
-                data.as_ptr() as *const c_void,
-                data.len(),
-                md.as_mut_ptr(),
-                &mut mdlen,
-                kind,
-                core::ptr::null_mut(),
-            )
-        }
-    };
-    if rc != 1 {
+    if !crypto_digest::hash_whole(expect_len != EVP_MAX_MD_SIZE, kind, data, &mut md, &mut mdlen) {
         panic_abort("crypto: EVP digest failed");
     }
     // Defensive: the digest length must be exactly what the caller's `array<u8>` type promises, so a
@@ -31258,7 +31160,7 @@ mod tests {
     fn runtime_effect_memory_claims_have_zero_global_allocation_delta() {
         const CLAIMING_ROWS: &[&str] = &[
             "F32ToBits", "F32FromBits", "F64ToBits", "F64FromBits", "F32TextLen",
-            "F64TextLen", "Hash128", "Hash64", "PathBase", "PathDir", "PathExt", "StrCmp",
+            "F64TextLen", "Crc32", "Hash128", "Hash64", "PathBase", "PathDir", "PathExt", "StrCmp",
             "StrEndsWith", "StrEq", "StrEqIgnoreCase", "StrStartsWith", "StrTrim", "StrTrimEnd",
             "StrTrimStart", "StrContains", "StrFind", "StrFindAny", "StrRfind", "Utf8Valid",
         ];
@@ -31300,6 +31202,7 @@ mod tests {
             ("F64FromBits", Box::new(|| { std::hint::black_box(align_rt_f64_from_bits(1)); })),
             ("F32TextLen", Box::new(|| { std::hint::black_box(align_rt_f32_text_len(1.25)); })),
             ("F64TextLen", Box::new(|| { std::hint::black_box(align_rt_f64_text_len(1.25)); })),
+            ("Crc32", Box::new(|| unsafe { std::hint::black_box(align_rt_crc32(haystack.as_ptr(), haystack.len() as i64, 0)); })),
             ("Hash128", Box::new(|| unsafe { std::hint::black_box(align_rt_hash128(haystack.as_ptr(), haystack.len() as i64)); })),
             ("Hash64", Box::new(|| unsafe { std::hint::black_box(align_rt_hash64(haystack.as_ptr(), haystack.len() as i64)); })),
             ("PathBase", Box::new(|| unsafe { std::hint::black_box(align_rt_path_base(haystack.as_ptr(), haystack.len() as i64)); })),
@@ -31751,6 +31654,31 @@ mod tests {
         assert!(unsafe { abi_c_string(invalid_utf8.as_ptr(), 1) }.is_none());
         let interior_nul = b"a\0b";
         assert!(unsafe { abi_c_string(interior_nul.as_ptr(), interior_nul.len() as i64) }.is_none());
+    }
+
+    /// Beside the definition, bit by bit: every length up to 300 and those around the larger blocks of the kernels, at
+    /// every place in a word, as a whole and in two parts.
+    #[test]
+    fn crc32_is_the_checksum_of_its_definition() {
+        let slow = |bytes: &[u8]| {
+            !bytes.iter().fold(!0u32, |crc, &byte| {
+                (0..8).fold(crc ^ u32::from(byte), |crc, _| (crc >> 1) ^ (0xedb8_8320 * (crc & 1)))
+            })
+        };
+        let of = |bytes: &[u8], previous| unsafe { align_rt_crc32(bytes.as_ptr(), bytes.len() as i64, previous) };
+        let bytes: Vec<u8> = (0..132_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        assert_eq!(of(b"123456789", 0), 0xcbf4_3926);
+        for len in (0..300).chain([511, 512, 513, 1024, 1535, 1536, 1537, 2047, 2048, 2049, 4097, 98_303, 98_304, 98_305, 131_071]) {
+            let start = len % 9;
+            let part = &bytes[start..start + len];
+            let wanted = slow(part);
+            assert_eq!(of(part, 0), wanted, "{len}");
+            let (first, second) = part.split_at(len / 3);
+            assert_eq!(of(second, of(first, 0)), wanted, "{len} in two parts");
+        }
+        for (ptr, len) in [(core::ptr::null(), 0), (core::ptr::null(), 5), (bytes.as_ptr(), 0), (bytes.as_ptr(), -1)] {
+            assert_eq!(unsafe { align_rt_crc32(ptr, len, 77) }, 77);
+        }
     }
 
     /// Boundary lengths around the 4/8/16/48-byte branch cuts must not panic and must differ.
@@ -36198,28 +36126,14 @@ mod tests {
     }
 
     #[test]
-    fn dict_encode_str_retries_collision_and_exhaustion_in_order() {
-        // Pick a representative per low hash byte and a distinct colliding key.
-        let bucket = |s: &[u8]| usize::from(wyhash(s, WY_SEED).to_le_bytes()[0]);
-        let mut keys = [None; 256];
-        let mut collision = None;
-        for value in 0..65536u32 {
-            let bytes = value.to_le_bytes();
-            let i = bucket(&bytes);
-            if keys[i].is_some() {
-                collision = Some(bytes);
-            } else {
-                keys[i] = Some(bytes);
-            }
-        }
-        let keys = keys.map(Option::unwrap);
-        let collision = collision.unwrap();
+    fn dict_encode_str_stops_at_each_capacity_in_order() {
+        let keys: Vec<_> = (0..257u32).map(u32::to_le_bytes).collect();
         let view = |s: &[u8; 4]| AlignStr { ptr: s.as_ptr(), len: 4 };
-        let pair = [keys[bucket(&collision)], collision];
         let stride = i64::try_from(std::mem::size_of::<AlignStr>()).unwrap();
-        for input in [keys.as_slice(), pair.as_slice()] {
-            let distinct = input.len();
-            // Same bytes, different addresses after promotion.
+        // Around the sizes at which the table takes memory and grows.
+        for distinct in [2, 16, 17, 33, 257] {
+            let input = &keys[..distinct];
+            // Same bytes, different addresses at the end.
             let copies = [input[0], input[distinct - 1]];
             let rows: Vec<_> = input.iter().chain(&copies).map(view).collect();
             for cap in [distinct - 1, distinct] {
@@ -36564,18 +36478,17 @@ mod tests {
         assert_eq!(unsafe { align_rt_group_sum_str_cols(std::ptr::null(), val_col.as_ptr(), n, ok.as_mut_ptr(), ov.as_mut_ptr(), n) }, 0);
     }
 
-    // ---- short-N group strategy (doc-13 §8.3 / P3 gate 4): the adaptive linear-then-hash str-key
-    // core must produce a bit-identical result (group count, first-occurrence key order, and per-group
-    // values) at every crossover threshold, including the pure-hash baseline `linear_max == 0`. ----
+    // ---- str-key groups (plan 491): the count, the first-occurrence key order and the per-group values
+    // are those of a map, at every number of groups around the sizes of the table. ----
 
     /// Deterministic key-column generator: `cardinality` distinct keys over `rows` rows, in one of
-    /// several first-occurrence / clustering patterns and key-length shapes that stress the linear
-    /// compare (same-length keys, mixed-length keys, empty key). Returns the owned key bytes (kept
+    /// several first-occurrence / clustering patterns and key-length shapes (same-length keys,
+    /// mixed-length keys, empty key). Returns the owned key bytes (kept
     /// alive), the `AlignStr` column borrowing them, and the value column.
     #[cfg(test)]
     fn gen_str_group_input(cardinality: usize, rows: usize, pattern: u8, samelen: bool) -> (Vec<Vec<u8>>, Vec<i64>) {
-        // Distinct key byte strings. `samelen` makes every key the same width (worst case for the
-        // linear byte compare: no length fast-reject); otherwise widths vary and an empty key appears.
+        // Distinct key byte strings. `samelen` makes every key the same width; otherwise widths vary
+        // and an empty key appears.
         let keys: Vec<Vec<u8>> = (0..cardinality)
             .map(|j| {
                 if samelen {
@@ -36605,8 +36518,7 @@ mod tests {
                     0 => r % cardinality,                 // round-robin (first-occurrence 0,1,2,…)
                     1 => (next() as usize) % cardinality, // random
                     2 => {
-                        // clustered: the LAST distinct key appears only in the final rows, so a
-                        // just-above-threshold cardinality stays linear for most of the input.
+                        // clustered: the LAST distinct key appears only in the final rows.
                         if r + cardinality >= rows && cardinality > 1 {
                             cardinality - 1
                         } else {
@@ -36622,167 +36534,90 @@ mod tests {
         (row_keys, vals)
     }
 
-    /// Run the str-key group-sum core over separate columns at a given `linear_max`, returning the
-    /// emitted groups in first-occurrence order as `(key_bytes, sum)` pairs plus the returned count.
     #[cfg(test)]
-    fn run_group_sum_str_thresh(linear_max: usize, row_keys: &[Vec<u8>], vals: &[i64]) -> (i64, Vec<(Vec<u8>, i64)>) {
-        let key_col: Vec<AlignStr> = row_keys
-            .iter()
-            .map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 })
-            .collect();
-        let n = row_keys.len();
-        let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n.max(1)];
-        let mut ov = vec![0i64; n.max(1)];
-        let count = unsafe {
-            group_agg_str_thresh(
-                linear_max,
-                n,
-                ok.as_mut_ptr(),
-                ov.as_mut_ptr(),
-                n as i64,
-                soa_key_at(key_col.as_ptr()),
-                soa_value_at(vals.as_ptr()),
-                |a, b| a.wrapping_add(b),
-            )
-        };
-        let groups = (0..count.max(0) as usize)
-            .map(|g| {
-                let s = &ok[g];
-                let bytes = if s.ptr.is_null() || s.len <= 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(s.ptr, s.len as usize) }.to_vec() };
-                (bytes, ov[g])
-            })
-            .collect();
-        (count, groups)
+    fn key_views(row_keys: &[Vec<u8>]) -> Vec<AlignStr> {
+        row_keys.iter().map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 }).collect()
     }
 
     #[test]
-    fn group_str_adaptive_matches_hash_only_bit_identical() {
-        // Sweep cardinalities across the crossover and several row counts / patterns / key widths.
-        // For each, the candidate threshold (and every other threshold) must match the pure-hash
-        // baseline (`linear_max == 0`) bit for bit: group count, first-occurrence order, and sums.
-        let thresholds = [0usize, 1, 4, 8, 16, GROUP_LINEAR_MAX];
-        for &cardinality in &[0usize, 1, 2, 4, 7, 8, 9, 16, 33, 64] {
-            for &rows in &[0usize, 1, 5, 8, 9, 64, 500] {
+    fn group_str_matches_a_map() {
+        for &cardinality in &[0usize, 1, 2, 4, 7, 15, 16, 17, 33, 64] {
+            for &rows in &[0usize, 1, 5, 17, 64, 500] {
                 if cardinality > rows && rows != 0 {
                     continue; // can't have more distinct groups than rows
                 }
-                for pattern in 0u8..3 {
-                    for samelen in [false, true] {
-                        let (rk, vals) = gen_str_group_input(cardinality, rows, pattern, samelen);
-                        let (base_count, base) = run_group_sum_str_thresh(0, &rk, &vals);
-                        for &t in &thresholds {
-                            let (c, g) = run_group_sum_str_thresh(t, &rk, &vals);
-                            assert_eq!(
-                                c, base_count,
-                                "count mismatch: card={cardinality} rows={rows} pat={pattern} samelen={samelen} t={t}"
-                            );
-                            assert_eq!(
-                                g, base,
-                                "group order/values mismatch: card={cardinality} rows={rows} pat={pattern} samelen={samelen} t={t}"
-                            );
+                for (pattern, samelen) in [(0u8, false), (0, true), (1, false), (1, true), (2, false), (2, true)] {
+                    let (keys, vals) = gen_str_group_input(cardinality, rows, pattern, samelen);
+                    let mut expected: Vec<(&[u8], i64)> = Vec::new();
+                    for (key, val) in keys.iter().zip(&vals) {
+                        match expected.iter_mut().find(|group| group.0 == key.as_slice()) {
+                            Some(group) => group.1 += val,
+                            None => expected.push((key, *val)),
                         }
+                    }
+                    let groups = expected.len() as i64;
+                    let views = key_views(&keys);
+                    // One less than needed fails, and just enough is enough.
+                    for cap in [groups - 1, groups, groups + 1] {
+                        let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: -1 }; rows + 1];
+                        let mut ov = vec![-1i64; rows + 1];
+                        let count = unsafe { align_rt_group_sum_str_cols(views.as_ptr(), vals.as_ptr(), rows as i64, ok.as_mut_ptr(), ov.as_mut_ptr(), cap) };
+                        if rows == 0 || cap >= groups {
+                            assert_eq!(count, groups);
+                            let found: Vec<_> = ok.iter().zip(&ov).take(expected.len()).map(|(k, v)| (unsafe { safe_slice(k.ptr, k.len) }, *v)).collect();
+                            assert_eq!(found, expected, "cardinality={cardinality} rows={rows} pattern={pattern} samelen={samelen}");
+                        } else {
+                            assert_eq!(count, -1);
+                        }
+                        let written = cap.clamp(0, groups) as usize;
+                        assert!(ok[written..].iter().all(|k| k.len == -1) && ov[written..].iter().all(|&v| v == -1));
                     }
                 }
             }
         }
     }
 
-    #[test]
-    fn group_str_adaptive_cap_and_promotion_edges() {
-        // Exceeding cap returns -1 whether the overflow happens in the linear phase or after promotion.
-        let (rk, vals) = gen_str_group_input(10, 40, 0, false);
-        let key_col: Vec<AlignStr> = rk
-            .iter()
-            .map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 })
-            .collect();
-        let n = rk.len();
-        // cap=3 sits below GROUP_LINEAR_MAX (4) → the ONLY case pinning cap overflow inside the
-        // linear phase; caps 5/8/9 promote at the 5th distinct key and pin overflow in phase 2.
-        for cap in [3usize, 5, 8, 9] {
-            let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n];
-            let mut ov = vec![0i64; n];
-            let got = unsafe {
-                group_agg_str_thresh(GROUP_LINEAR_MAX, n, ok.as_mut_ptr(), ov.as_mut_ptr(), cap as i64, soa_key_at(key_col.as_ptr()), soa_value_at(vals.as_ptr()), |a, b| a.wrapping_add(b))
-            };
-            assert_eq!(got, -1, "cap={cap} (< 10 groups) must return -1");
-        }
-        // cap == exactly the group count succeeds; cap above too.
-        for cap in [10usize, 40] {
-            let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n];
-            let mut ov = vec![0i64; n];
-            let got = unsafe {
-                group_agg_str_thresh(GROUP_LINEAR_MAX, n, ok.as_mut_ptr(), ov.as_mut_ptr(), cap as i64, soa_key_at(key_col.as_ptr()), soa_value_at(vals.as_ptr()), |a, b| a.wrapping_add(b))
-            };
-            assert_eq!(got, 10, "cap={cap} (>= 10 groups) must return the group count");
-        }
-    }
-
-    /// Short-N group strategy adoption probe (doc-13 §8.3 / P3 gate 4), `#[ignore]`d — run manually:
-    /// `cargo test -p align_runtime --release group_short_n_probe -- --ignored --nocapture`.
+    /// What a row costs in `group_by` and `dict_encode` (plan 491), `#[ignore]`d — run manually:
+    /// `cargo test -p align_runtime --release group_str_probe -- --ignored --nocapture`.
     ///
-    /// Drives the SHIPPED str-key group core (`group_agg_str_thresh`, the exact code
-    /// `align_rt_group_sum_str_cols` runs) with the candidate crossover vs the pure-`HashMap` baseline
-    /// (`linear_max == 0`), over a cardinality × rows matrix with duplicate-heavy and all-distinct
-    /// inputs, balanced AB/BA, median of nine, runtime-generated same-length keys (the linear-compare
-    /// worst case — no length fast-reject). Reports candidate speedup vs baseline.
+    /// Keys of one length after the other, in random order: with an order which repeats, a processor
+    /// foresees which key comes next, and no way to find it costs what it costs with real data.
     #[test]
-    #[ignore = "manual adoption probe (short-N group strategy)"]
-    fn group_short_n_probe() {
-        use std::time::Instant;
-        fn median(mut v: Vec<f64>) -> f64 {
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            v[v.len() / 2]
-        }
-        // One timed pass = the full group-sum over the whole column at `linear_max`.
-        fn time_pass(linear_max: usize, key_col: &[AlignStr], vals: &[i64]) -> f64 {
-            let n = key_col.len();
-            let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; n];
-            let mut ov = vec![0i64; n];
-            let t = Instant::now();
-            let c = unsafe {
-                group_agg_str_thresh(linear_max, n, ok.as_mut_ptr(), ov.as_mut_ptr(), n as i64, soa_key_at(key_col.as_ptr()), soa_value_at(vals.as_ptr()), |a, b| a.wrapping_add(b))
-            };
-            let dt = t.elapsed().as_secs_f64();
-            std::hint::black_box(c);
-            std::hint::black_box(ov.as_ptr());
-            dt
-        }
-
-        // Candidate crossover overridable so the gate can sweep it: ALIGN_GROUP_LINEAR_MAX=<n>.
-        let cand_t: usize = std::env::var("ALIGN_GROUP_LINEAR_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(GROUP_LINEAR_MAX);
-        // Key-width shape overridable: ALIGN_GROUP_SAMELEN=0 → mixed widths (length fast-reject).
-        let samelen: bool = std::env::var("ALIGN_GROUP_SAMELEN").ok().map(|v| v != "0").unwrap_or(true);
-        eprintln!("\nshort-N group strategy probe (samelen={samelen}; candidate linear_max={cand_t})");
-        eprintln!("{:>6} {:>8} {:>14} {:>14} {:>10}", "card", "rows", "baseline(ns)", "candidate(ns)", "speedup");
-        // Matrix: cardinality crossing the threshold × row counts (small total input and large).
-        for &rows in &[8usize, 64, 1_000, 100_000, 1_000_000] {
-            for &card in &[1usize, 2, 3, 4, 5, 6, 8, 12, 16, 32, 128, 1024] {
-                if card > rows {
+    #[ignore = "manual probe (str-key groups)"]
+    fn group_str_probe() {
+        eprintln!("{:>6} {:>6} {:>8} {:>10} {:>10}  (ns per row)", "length", "kinds", "rows", "sum", "encode");
+        for length in [3usize, 8, 15, 24, 40] {
+            for (rows, kinds) in [(16usize, 4usize), (4_000, 1), (4_000, 2), (4_000, 4), (4_000, 8), (4_000, 300), (200_000, 50_000)] {
+                if length == 3 && kinds > 1000 {
                     continue;
                 }
-                let (rk, vals) = gen_str_group_input(card, rows, 0, samelen);
-                let key_col: Vec<AlignStr> = rk
-                    .iter()
-                    .map(|k| AlignStr { ptr: if k.is_empty() { std::ptr::null() } else { k.as_ptr() }, len: k.len() as i64 })
+                let mut state = 0x9e37_79b9_u64;
+                let keys: Vec<Vec<u8>> = (0..rows)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        format!("{:0length$}", state % kinds as u64).into_bytes()
+                    })
                     .collect();
-                // warm up both paths.
-                std::hint::black_box(time_pass(0, &key_col, &vals));
-                std::hint::black_box(time_pass(cand_t, &key_col, &vals));
-                let reps = 9;
-                let (mut base, mut cand) = (Vec::with_capacity(reps), Vec::with_capacity(reps));
-                for i in 0..reps {
-                    // balanced AB / BA to cancel drift.
-                    if i % 2 == 0 {
-                        base.push(time_pass(0, &key_col, &vals));
-                        cand.push(time_pass(cand_t, &key_col, &vals));
-                    } else {
-                        cand.push(time_pass(cand_t, &key_col, &vals));
-                        base.push(time_pass(0, &key_col, &vals));
-                    }
-                }
-                let (b, c) = (median(base), median(cand));
-                let per = |t: f64| t / rows as f64 * 1e9;
-                eprintln!("{card:>6} {rows:>8} {:>14.3} {:>14.3} {:>9.2}x", per(b), per(c), b / c);
+                let (views, vals) = (key_views(&keys), vec![1i64; rows]);
+                let mut ok = vec![AlignStr { ptr: std::ptr::null(), len: 0 }; rows];
+                let mut ov = vec![0i64; rows];
+                let mut best = |run: &mut dyn FnMut(*mut AlignStr, *mut i64) -> i64| {
+                    let passes = (400_000 / rows).max(1);
+                    let time = |_| {
+                        let start = std::time::Instant::now();
+                        for _ in 0..passes {
+                            std::hint::black_box(run(ok.as_mut_ptr(), ov.as_mut_ptr()));
+                        }
+                        start.elapsed().as_secs_f64()
+                    };
+                    (0..9).map(time).fold(f64::INFINITY, f64::min) / (passes * rows) as f64 * 1e9
+                };
+                let n = rows as i64;
+                let sum = best(&mut |ok, ov| unsafe { align_rt_group_sum_str_cols(views.as_ptr(), vals.as_ptr(), n, ok, ov, n) });
+                let encode = best(&mut |ok, ov| unsafe { align_rt_dict_encode_str(views.as_ptr().cast(), n, 16, 0, ov, ok, n) });
+                eprintln!("{length:>6} {kinds:>6} {rows:>8} {sum:>10.2} {encode:>10.2}");
             }
         }
     }
@@ -46817,11 +46652,11 @@ mod tests {
 
     // --- std.rand ------------------------------------------------------------------------------
 
-    /// Advance a fresh `[u64;4]` state through the FFI `next` entry, returning `count` outputs.
+    /// The first `count` outputs of a fresh state.
     fn seq_with(seed: i64, count: usize) -> Vec<i64> {
         let mut s = [0u64; 4];
         unsafe { align_rt_rng_seed_with(s.as_mut_ptr(), seed) };
-        (0..count).map(|_| unsafe { align_rt_rng_next(s.as_mut_ptr()) }).collect()
+        (0..count).map(|_| xoshiro_next(&mut s) as i64).collect()
     }
 
     #[test]
@@ -47012,6 +46847,34 @@ mod tests {
         let out = unsafe { std::slice::from_raw_parts(s.ptr, s.len as usize) }.to_vec();
         unsafe { align_rt_free(s.ptr as *mut u8) };
         out
+    }
+
+    /// The three digests take turns in one thread, two of them with its context.
+    #[test]
+    fn digests_share_the_context_of_a_thread() {
+        let hash = |kind: u8, text: &[u8]| {
+            let view = unsafe {
+                match kind {
+                    0 => align_rt_crypto_sha1(text.as_ptr(), text.len() as i64),
+                    1 => align_rt_crypto_sha256(text.as_ptr(), text.len() as i64),
+                    _ => align_rt_crypto_sha512(text.as_ptr(), text.len() as i64),
+                }
+            };
+            let bytes = unsafe { safe_slice(view.ptr, view.len) }.to_vec();
+            unsafe { align_rt_free(view.ptr as *mut u8) };
+            bytes
+        };
+        let text: Vec<u8> = (0..300).map(|i| i as u8).collect();
+        let alone = |kind, n: usize| {
+            let text = text[..n].to_vec();
+            std::thread::spawn(move || hash(kind, &text)).join().unwrap()
+        };
+        for n in [0, 1, 55, 56, 63, 64, 111, 112, 128, 300] {
+            let wanted = [0, 1, 2].map(|kind| alone(kind, n));
+            for kind in [0, 1, 2, 2, 1, 0] {
+                assert_eq!(hash(kind, &text[..n]), wanted[usize::from(kind)], "{kind} {n}");
+            }
+        }
     }
 
     #[test]

@@ -7929,17 +7929,6 @@ fn is_aggregate_const_elem(s: Scalar) -> bool {
     matches!(s, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char | Scalar::Str)
 }
 
-/// The minimum element count at which a local all-constant array literal is pooled into rodata
-/// (doc-13 §8.4, S3). Below this the per-element inline stores are at parity or faster (a small
-/// table stays in registers / L1 and a rodata read only adds a load dependency), so the binding
-/// keeps them; at or above it the single memcpy-from-rodata — which LLVM elides to a direct
-/// read-only rodata access for a non-mutated binding — wins. **Measured crossover** (§8.4 adoption
-/// table, Ryzen 9 5950X release): N=16 pooled regresses ~2.7%, N=32 wins 1.40x and the win grows
-/// (2.5x/9.3x/36x/288x at 64/256/1024/4096). At 32 the per-call store chain is costly enough that
-/// reading rodata is the clear win; below it, nothing is pooled (both toggle states emit identical
-/// code, so there is exactly zero regression under the cutoff).
-const CONST_POOL_MIN_ELEMS: usize = 32;
-
 /// `ALIGN_CONST_POOL=off` disables local const-array pooling (doc-13 §8.4 measurement/regression
 /// toggle, mirroring `ALIGN_BUFFER_DONATE`; `CacheContext::from_env`
 /// force-disables the object cache whenever it is set, so an A/B build is never served a cached
@@ -17711,7 +17700,8 @@ impl EffectScan<'_> {
                 }
                 if func == "print" {
                     self.impure_direct = true;
-                } else {
+                } else if !lends_its_arguments(func) {
+                    // A hash or a checksum has no effect, and no body in any program to take one from.
                     self.calls.push(func.clone());
                 }
                 if self.known_effects.is_some()
@@ -27129,7 +27119,7 @@ impl<'a> EscapeCheck<'a> {
                             work.push(EscapeWalkItem::ExprExit(expression, depth));
                             let call = Self::expr_key(expression);
                             let borrows_args =
-                                matches!(func.as_str(), "print" | "hash64" | "hash128");
+                                lends_its_arguments(func);
                             let modes = self.named_param_modes.get(func);
                             for (index, argument) in args.iter().enumerate().rev() {
                                 let transfers = modes
@@ -39221,6 +39211,125 @@ impl<'a> MoveCheck<'a> {
         self.storage_roots(argument)
     }
 
+    /// The storage which the place of an argument owns itself, without what its contents borrow:
+    /// its elements if it is a fixed array, and its allocations if it owns any. A view of it has
+    /// one of these roots.
+    fn own_storage_roots(&self, argument: &Expr) -> BorrowRoots {
+        let Some((local, _)) = self.expr_origin_place(argument) else {
+            return BorrowRoots::new();
+        };
+        let owner = self.stable_owner_root(local);
+        let mut roots = self.storage_roots(argument);
+        roots.retain(|root| *root == owner || matches!(root, BorrowRoot::StorageLocal(_, of, _) if *of == local));
+        roots
+    }
+
+    /// A call may free what it takes, and write or free what it borrows mutably. Check that no other argument views that: after
+    /// every argument has run, so that each value is known with what it was bound or assigned to on the way, and before the
+    /// action of the call ends anything. `check_call_borrow_aliases` compares the places which are written in the call.
+    fn check_completed_arguments(&mut self, display: &str, args: &[Expr], modes: &[ast::ParamMode]) {
+        for (index, (argument, mode)) in args.iter().zip(modes).enumerate() {
+            let moves = *mode == ast::ParamMode::ByValue;
+            if args.len() < 2 || *mode == ast::ParamMode::Borrow || moves && !self.is_move_ty(argument.ty)
+                || self.reported_invalid_value_actions.contains(&(Self::expr_key(argument), Self::expr_key(argument)))
+            {
+                continue;
+            }
+            let owned = if moves {
+                self.completed_owned_roots(argument)
+            } else if matches!(argument.ty, Ty::Str) {
+                // The callee replaces the view, and cannot write the text.
+                continue;
+            } else {
+                self.own_storage_roots(argument)
+            };
+            let reached = args.iter().enumerate().find(|(peer_index, peer)| {
+                *peer_index != index
+                    && ty_may_borrow(peer.ty, self.structs, self.tuples, self.enums, self.tagged_types)
+                    && {
+                        // Two fields of one record share the root of the record, and not what each of them allocated.
+                        let record = self.expr_origin_place(argument).zip(self.expr_origin_place(peer))
+                            .filter(|(left, right)| left.0 == right.0 && self.is_disjoint_sibling_fields(left.0, &left.1, &right.1))
+                            .map(|(left, _)| self.stable_owner_root(left.0));
+                        self.viewed_roots(peer).iter().any(|root| owned.contains(root) && Some(root) != record.as_ref())
+                    }
+            });
+            if let Some((other, _)) = reached {
+                let (index, other) = (index + 1, other + 1);
+                self.diags.error(if moves {
+                    format!("argument {index} to '{display}' moves an owner which argument {other} views or holds")
+                } else {
+                    format!("borrowed argument {index} to '{display}' aliases argument {other}, whose mode may invalidate the same owner")
+                }, argument.span);
+            }
+        }
+    }
+
+    /// Every root by which a view may name the storage which a completed value owns.
+    fn completed_owned_roots(&self, value: &Expr) -> BorrowRoots {
+        let mut roots = self.generation_roots(value);
+        roots.extend(self.completed_action_values(value, false).into_iter().flat_map(|moved| self.own_storage_roots(moved)));
+        roots
+    }
+
+    /// The roots of the allocations and arrays which a completed value holds itself.
+    fn generation_roots(&self, value: &Expr) -> BorrowRoots {
+        let headers = self.completed_headers(value);
+        storage_type_paths(value.ty, self.storage_type_context()).headers.iter()
+            .filter(|header| header.kind != StorageHeaderKind::View)
+            .filter_map(|header| headers.leaves.get(&header.path))
+            .flat_map(|leaf| &leaf.generations)
+            .filter_map(|reference| self.borrows.storage.directory.entries.get(&reference.generation))
+            .flat_map(|entry| entry.historical_release_roots.iter().cloned())
+            .collect()
+    }
+
+    /// Where `else` finds the value of an `Option` or a `Result`.
+    fn success_projection(&self, container: Ty) -> Option<BorrowProjection> {
+        match expand_tagged_ty(container, self.tagged_types) {
+            Ty::Option(_) => Some(BorrowProjection::OptionSome),
+            Ty::Result(..) => Some(BorrowProjection::ResultOk),
+            _ => None,
+        }
+    }
+
+    /// What a completed value views, whichever of its alternatives it is. A Copy element which is read out of an array views
+    /// what the array views, and not the array.
+    fn viewed_roots(&self, value: &Expr) -> BorrowRoots {
+        let owns = |ty: Ty| self.is_move_ty(ty);
+        let element_owns = |array: Ty| match array {
+            Ty::Array(element, _) | Ty::DynArray(element) | Ty::Slice(element) => owns(scalar_to_ty(element)),
+            Ty::StructArray(id, _) | Ty::DynStructArray(id, _) => owns(Ty::Struct(id)),
+            Ty::DynSliceArray(_) => false,
+            _ => true,
+        };
+        let mut roots = BorrowRoots::new();
+        let mut work = vec![value];
+        while let Some(value) = work.pop() {
+            match &value.kind {
+                ExprKind::Block(block) | ExprKind::FloatScope { block, .. } | ExprKind::Unsafe(block) => work.extend(block.value.as_deref()),
+                ExprKind::If { then, els, .. } => work.extend(then.value.as_deref().into_iter().chain(els.value.as_deref())),
+                ExprKind::Match { arms, .. } => work.extend(arms.iter().map(|arm| &arm.body)),
+                ExprKind::ElseUnwrap { opt, fallback } => {
+                    // What an error views is dropped with it.
+                    let fact = self.completed_value_fact(opt);
+                    let success = match self.success_projection(opt.ty) {
+                        Some(projection) => self.project_fact_or_flatten(opt.ty, fact, &[projection], value.ty),
+                        None => fact,
+                    };
+                    roots.extend(success.flatten());
+                    work.push(fallback);
+                }
+                ExprKind::Index { recv, .. } | ExprKind::ElemField { recv, .. } if !owns(value.ty) && !element_owns(recv.ty) => {
+                    let array = self.generation_roots(recv);
+                    roots.extend(self.completed_value_fact(value).flatten().into_iter().filter(|root| !array.contains(root)));
+                }
+                _ => roots.extend(self.completed_value_fact(value).flatten()),
+            }
+        }
+        roots
+    }
+
     fn expr_origin_place(&self, expression: &Expr) -> Option<(LocalId, StoragePath)> {
         if let Some(inner) = borrow_transparent_value(expression) {
             return self.expr_origin_place(inner);
@@ -39374,14 +39483,11 @@ impl<'a> MoveCheck<'a> {
                 && (left.1.starts_with(&right.1) || right.1.starts_with(&left.1))
         };
         for (index, mode) in modes.iter().copied().enumerate() {
-            if !matches!(mode, ast::ParamMode::Borrow | ast::ParamMode::BorrowMut | ast::ParamMode::Out) {
-                continue;
-            }
             let Some(argument) = args.get(index) else { continue };
-            let roots = if matches!(mode, ast::ParamMode::BorrowMut | ast::ParamMode::Out) {
-                self.borrow_mut_alias_roots(argument)
-            } else {
-                self.storage_roots(argument)
+            let roots = match mode {
+                ast::ParamMode::BorrowMut | ast::ParamMode::Out => self.borrow_mut_alias_roots(argument),
+                ast::ParamMode::Borrow => self.storage_roots(argument),
+                ast::ParamMode::ByValue => continue,
             };
             let argument_place = place(argument);
             let argument_origin = self.expr_origin_place(argument);
@@ -39433,14 +39539,12 @@ impl<'a> MoveCheck<'a> {
                         *root != BorrowRoot::ReadOnly && peer_roots.contains(root) && !parent_roots.contains(root)
                     });
                     if direct_overlap || has_conflicting_roots {
-                        self.diags.error(
-                            format!(
-                                "borrowed argument {} to '{display}' aliases argument {}, whose mode may invalidate the same owner",
-                                index + 1,
-                                peer_index + 1,
-                            ),
-                            argument.span,
+                        let message = format!(
+                            "borrowed argument {} to '{display}' aliases argument {}, whose mode may invalidate the same owner",
+                            index + 1, peer_index + 1,
                         );
+                        self.reported_invalid_value_actions.insert((Self::expr_key(argument), Self::expr_key(argument)));
+                        self.diags.error(message, argument.span);
                         break;
                     }
                 }
@@ -42403,7 +42507,7 @@ impl<'a> MoveCheck<'a> {
     }
 
     fn direct_call_access(&self, target: &str, arguments: &[Expr], mutation: bool) -> BorrowRoots {
-        if matches!(target, "print" | "hash64" | "hash128") { return BorrowRoots::new(); }
+        if lends_its_arguments(target) { return BorrowRoots::new(); }
         let mut roots = self.conditional_direct_access(target, arguments, mutation);
         let summary = self.named_mutable_access.get(target).and_then(Option::as_ref);
         for (index, argument) in arguments.iter().enumerate() {
@@ -46827,11 +46931,7 @@ impl<'a> MoveCheck<'a> {
                         values.push(false);
                         continue;
                     }
-                    let success_projection = match expand_tagged_ty(opt.ty, self.tagged_types) {
-                        Ty::Option(_) => Some(BorrowProjection::OptionSome),
-                        Ty::Result(..) => Some(BorrowProjection::ResultOk),
-                        _ => None,
-                    };
+                    let success_projection = self.success_projection(opt.ty);
                     let success_fact = success_projection.map_or_else(
                         || BorrowFact::from_direct(self.borrow_sources(opt)),
                         |projection| {
@@ -47818,8 +47918,11 @@ impl<'a> MoveCheck<'a> {
                 self.check_callback_requirements(func, args, expression.span);
                 self.add_direct_parallel_transfer(func, args);
                 self.invalidate_call_callback_contents(Some(func), args);
-                self.apply_direct_mutable_call_effects(expression, func, args, moved);
                 let modes = self.named_param_modes.get(func).cloned();
+                if let Some(modes) = &modes {
+                    self.check_completed_arguments(func, args, modes);
+                }
+                self.apply_direct_mutable_call_effects(expression, func, args, moved);
                 self.finish_successful_call_arguments(
                     args,
                     modes.as_deref(),
@@ -47841,6 +47944,7 @@ impl<'a> MoveCheck<'a> {
                     _ => None,
                 };
                 if let Some(modes) = modes {
+                    self.check_completed_arguments("function value", args, &modes);
                     let view_summary = indirect_mutable_view_effect(
                         callee,
                         args.len(),
@@ -47977,7 +48081,7 @@ impl<'a> MoveCheck<'a> {
         };
         let inputs: Vec<&Expr> = match &expression.kind {
             ExprKind::Call { func, args, .. } => {
-                if matches!(func.as_str(), "print" | "hash64" | "hash128") {
+                if lends_its_arguments(func) {
                     return;
                 }
                 let modes = self.named_param_modes.get(func);
@@ -53060,15 +53164,15 @@ impl<'a, 't> Checker<'a, 't> {
                     // the initialization lowering changes, so no downstream use is re-typed or
                     // rejected. Fail-closed — a `mut` binding (needs writable storage), an `align(N)`
                     // binding (needs its own over-aligned stack storage for vector loads), a
-                    // runtime-valued or `str`/struct element, or an array below the measured size
-                    // cutoff all keep the per-element store path.
+                    // runtime-valued or `str`/struct element all keep the per-element store path.
+                    // Any length gains (plan 492): the stores are work in each call, the table none.
                     let pool = !*is_mut
                         && align.is_none()
                         && const_pool_enabled()
                         && matches!(
                             self.resolve(local_ty),
                             Ty::Array(s, n)
-                                if (n as usize) >= CONST_POOL_MIN_ELEMS
+                                if n != 0
                                     && matches!(s, Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char)
                         )
                         && matches!(&init.kind, ExprKind::ArrayLit { elems, pooled: false, .. }
@@ -54921,10 +55025,8 @@ impl<'a, 't> Checker<'a, 't> {
     /// now **rejects** any call it cannot prove disjoint (an unresolvable or unknown-origin
     /// argument), not just same-named locals; (2) a function with an `out` parameter **cannot become
     /// a first-class `fn` value** (rejected — see `resolve_local_fn`), so there is no unchecked
-    /// indirect call; and (3) `extern "C"` is **import-only** (bodyless declarations) — Align has no
-    /// C-ABI *export* of a function body, so no external, unchecked caller exists. If a
-    /// separate-compilation / C-export path is ever added, param-derived `map_into` `noalias`
-    /// emission must be re-gated (its callers would no longer be provably checked).
+    /// indirect call; and (3) no Align source exports a body to C. Only `--export` keeps a function
+    /// visible, and its C callers have to keep the rule themselves (`docs/guide/16-toolchain.md`).
     fn slice_root_is_known(&self, root: LocalId) -> bool {
         let l = &self.locals[root as usize];
         l.is_param || !matches!(self.resolve(l.ty), Ty::Bitset | Ty::Slice(_))
@@ -58106,6 +58208,10 @@ impl<'a, 't> Checker<'a, 't> {
             {
                 self.require_import("std.compress", &format!("compress.{method}"), span);
                 return self.check_compress_op(method, args, span);
+            }
+            if module == "compress" && method == "crc32" {
+                self.require_import("std.compress", "compress.crc32", span);
+                return self.check_crc32(args, span);
             }
             // `std.rand` — a Copy `rng`: `rand.seed()` (OS-seeded) / `rand.seed_with(s)`
             // (deterministic). The `r.next()`/`range`/`shuffle`/`sample` methods dispatch on the
@@ -68493,6 +68599,40 @@ impl<'a, 't> Checker<'a, 't> {
         Some(data)
     }
 
+    /// `compress.crc32(data, previous = 0) -> u32`. A call of a runtime function by name, like `hash64`, and as pure.
+    fn check_crc32(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
+        let u32_ty = Ty::Int(IntTy { bits: 32, signed: false });
+        if !(1..=2).contains(&args.len()) {
+            self.diags.error(
+                format!("'compress.crc32' expects 1 or 2 arguments (data, optional previous), got {}", args.len()),
+                span,
+            );
+            return err;
+        }
+        let Some(data) = self.check_byte_view(&args[0], "compress.crc32") else { return err };
+        let previous = match args.get(1) {
+            Some(argument) => {
+                let value = self.check_expr(argument, Some(u32_ty));
+                match self.resolve(value.ty) {
+                    ty if ty == u32_ty => {}
+                    Ty::IntVar(_) => self.constrain(value.ty, Some(u32_ty), argument.span),
+                    Ty::Error => return err,
+                    other => {
+                        self.diags.error(
+                            format!("'compress.crc32' previous must be u32, got {}", ty_name(other)),
+                            argument.span,
+                        );
+                        return err;
+                    }
+                }
+                value
+            }
+            None => Expr { kind: ExprKind::Int(0), ty: u32_ty, span },
+        };
+        Expr { kind: ExprKind::Call { func: CRC32.to_string(), args: vec![data, previous], type_args: Vec::new() }, ty: u32_ty, span }
+    }
+
     /// `std.compress` delegates gzip/zlib/raw DEFLATE to libz and zstd to libzstd.
     /// One-shot calls return owned buffers; streaming calls borrow both I/O handles.
     /// Compression levels are exact i64; the runtime enforces each codec's range.
@@ -75814,6 +75954,14 @@ pub fn ty_display(
         }
     }
     output
+}
+
+/// The name of `compress.crc32` in a checked call. No function of a program has a name with this point.
+pub const CRC32: &str = "compress.crc32";
+
+/// Whether a named call is one of the builtins which only read their arguments. Other calls take what is not lent.
+pub fn lends_its_arguments(function: &str) -> bool {
+    matches!(function, "print" | "hash64" | "hash128" | CRC32)
 }
 
 /// The [`PrintKind`] of `ty`, or `None` when it is not printable (`print` / a `template` hole then

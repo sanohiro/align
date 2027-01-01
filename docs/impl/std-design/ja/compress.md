@@ -27,6 +27,7 @@ compress.deflate_raw_compress(data: bytes, level: i64, dictionary: bytes) -> Res
 compress.deflate_raw_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_compress(data: bytes, level: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
+compress.crc32(data: bytes, previous: u32 = 0) -> u32
 ```
 
 zlib・raw DEFLATE・Zstandard は、圧縮レベルまたは展開上限を指定した後に、第3引数
@@ -72,13 +73,25 @@ zlib・raw DEFLATE・Zstandard には、明示したレベルまたは上限の�
 reader が 1 ウィンドウ分先に進んでいることがある。入出力ウィンドウはそれぞれ最大
 64 KiB。ネイティブライブラリの作業領域と呼び出し元のバッファは別に必要となる。
 
+## Checksum
+
+`compress.crc32` は gzip・PNG・ZIP の CRC-32 である。反転多項式は `0xedb88320` で、前後に全ビットを
+反転する。`data` を借用し、Pure で、領域を確保せず、失敗もしない。`previous` は `data` より前の
+バイト列のチェックサムで、分割して計算できる。`crc32(b, crc32(a))` は `a` の後に `b` を続けた
+バイト列の値になる。空のバイト列の値は 0、続きが空なら `previous` をそのまま返す。偶発的な破損の
+検出用であり、意図的な改変には `std.crypto` を使う。
+
+結果をファイルや通信に使わない `core.hash` ではなく、ここに置く。引数は左から一度ずつ評価し、第2引数の
+評価中も `data` を借用する。`libz` は呼ばないので、チェックサムだけを使うプログラムは `libz` をリンクしない。
+[Plan 507](../../507-crc32.md) がこの関数を定める。
+
 ## Type & ownership classification
 
 バイト列をバイト列へ変換する処理である。入力の `bytes` は借用ビューであり、そのデータポインタが FFI を越えて渡され、長さは別途渡される（draft §15 の FFI ルールに従う）。出力は所有権を持つ `buffer` であり、Align が buffer 機構を通じてメモリを確保し、C のエンジンがそこへ書き込む。既存の Move 型 `buffer`（#346）を使う。
 
 ## Effect classification
 
-**Impure** である。`extern "C"` の呼び出しは非 Pure と推論される（draft §15: extern を呼ぶ関数はすべて non-Pure になる）ため、compress の関数群を `par_map` の対象クロージャ内に記述することはできない。I/O 的な用途で利用する分には問題にならない。
+**Impure** である。`extern "C"` の呼び出しは非 Pure と推論される（draft §15: extern を呼ぶ関数はすべて non-Pure になる）ため、圧縮・展開の関数を `par_map` の対象クロージャ内に記述することはできない。`crc32` は Pure である。I/O 的な用途で利用する分には問題にならない。
 
 ## Error policy
 
@@ -132,6 +145,7 @@ zlib はチェックサムの不一致と、指定した辞書で満たせない
 - 合計上限と上限ちょうどでの空の後続部分。失敗時は部分 buffer を返さない
 - 展開爆弾（小さく細工した入力 → 巨大な出力） → 上限に達して `Error.Invalid`（P2）
 - level 指定の境界値チェック
+- `crc32`: 既知の値、300 バイトまでの全長と、より大きいブロックの境界前後、2分割、`par_map` 内、gzip のトレーラーとの一致
 - buffer が所有権を持ち、Drop 時に正しく解放されること
 - モジュールの使用に import が必須であること
 - テストには libz / libzstd が必要であり、対応するビルド環境に含める。

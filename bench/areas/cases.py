@@ -31,9 +31,11 @@ LOOP = 'for (int64_t i = 0; i < xs_n; i++)'
 
 ALIGN_HEAD = '''
 pub P { active: bool, id: i32, x: f64, y: f64 }
+pub W { a: i64, b: i64, c: i32, d: i32, e: i32, f: i16, g: i16, h: u8, i: u8, on: bool, off: bool }
 fn in_word(c: u8) -> bool = (c >= 97 as u8 && c <= 122 as u8) || (c >= 65 as u8 && c <= 90 as u8) || c == 95 as u8
 fn is_json(c: u8) -> bool = c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8
 Pair { a: i64, b: i64 }
+Named { name: str, value: i64 }
 fn positive(x: i64) -> bool = x > 0
 fn square(x: i64) -> i64 = x * x
 fn vec_scale(v: vec4<f32>, k: f32) -> vec4<f32> = v * k
@@ -71,12 +73,15 @@ C_HEAD = r'''
 #include <stdlib.h>
 #include <string.h>
 typedef struct { const char *data; int64_t len; } str;
+struct view { void *data; int64_t len; };
 typedef struct { double x, y; int32_t id; bool active; } P; // Align puts the widest field first
+typedef struct { int64_t a, b; int32_t c, d, e; int16_t f, g; uint8_t h, i; bool on, off; } W;
 static inline int64_t mix(int64_t x) { return (int64_t)((uint64_t)(x ^ (x >> 17)) * 6364136223846793005u + 1442695040888963407u); }
 '''
 RUST_HEAD = '''
 use std::collections::HashMap;
 #[repr(C)] #[derive(Clone, Copy)] pub struct P { pub x: f64, pub y: f64, pub id: i32, pub active: bool }
+#[repr(C)] #[derive(Clone, Copy)] pub struct W { pub a: i64, pub b: i64, pub c: i32, pub d: i32, pub e: i32, pub f: i16, pub g: i16, pub h: u8, pub i: u8, pub on: bool, pub off: bool }
 fn mix(x: i64) -> i64 { (x ^ (x >> 17)).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) }
 '''
 INPUTS = r'''
@@ -92,6 +97,8 @@ static int64_t idx[AREA];
 static const int64_t *in_idx_i64(int64_t n) { return idx; }
 static P rows[AREA];
 static const P *in_rows_P(int64_t n) { return rows; }
+static W wide[AREA];
+static const W *in_wide_W(int64_t n) { return wide; }
 static str words[AREA];
 static const str *in_ws_str(int64_t n) { return words; }
 static char texts_s[AREA + 64], texts_u[AREA + 64], texts_d[AREA + 64];
@@ -123,6 +130,7 @@ static void fill(void) {
   for (int64_t i = 0; i < AREA; i++) {
     idx[i] = next() % 256;
     rows[i] = (P){next() % 1000 / 8.0, next() % 1000 / 8.0, next() % 1000, next() % 2};
+    wide[i] = (W){i, rows[i].id, i, i, i, i, i, i, i, rows[i].active, !rows[i].active};
   }
   // Text: words of 1 to 12 letters, a line of 4 to 11 words; the same with letters of two and three bytes; numbers.
   int64_t at = 0, left = 6;
@@ -207,6 +215,14 @@ END = 'int64_t r = a[xs_n - 1]; free(a); return r;'
 case(TO, 'map', 'xs:$T k=3:$T', '{ a := xs.map(fn x { x * k + 1$D }).to_array()\n  return a[a.len() - 1] as i64 }', f'$CT *a = malloc(xs_n * sizeof *a); {LOOP} a[i] = xs[i] * k + 1; {END}', types='u8 i32 i64 f64')
 case(TO, 'where', 'xs:$T k=7:$T', '{ a := xs.where(fn x { x > k }).to_array()\n  return a.len() + (a[a.len() - 1] as i64) }', f'$CT *a = malloc(xs_n * sizeof *a); int64_t c = 0; {LOOP} if (xs[i] > k) a[c++] = xs[i]; int64_t r = c + (int64_t)a[c - 1]; free(a); return r;', 'let a: Vec<$T> = xs.iter().copied().filter(|x| *x > k).collect(); a.len() as i64 + a[a.len() - 1] as i64', types='u8 i32 i64 f64')
 case(TO, 'where_map', 'xs:i64 k=7:i64', '{ a := xs.where(fn x { x > k }).map(fn x { x * 2 }).to_array()\n  return a.len() + a[a.len() - 1] }', f'int64_t *a = malloc(xs_n * 8), c = 0; {LOOP} if (xs[i] > k) a[c++] = xs[i] * 2; int64_t r = c + a[c - 1]; free(a); return r;')
+for name, test, c_test, rust_test in (
+        ('bytes_where', 'c >= 97 as u8', 'c >= 97', 'c >= 97'),
+        ('bytes_where_map', 'c != 32 as u8', 'c != 32', 'c != 32'),
+        ('bytes_where_one_of', 'c == 32 as u8 || c == 9 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8', 'c == 32 || c == 9 || c == 44 || c == 58 || c == 34', 'matches!(c, 32 | 9 | 44 | 58 | 34)')):
+    mapped = name.endswith('map')
+    case(TO, name, 's:text', '{ a := s.bytes().where(fn c { ' + test + ' })' + ('.map(fn c { c ^ 32 as u8 })' if mapped else '') + '.to_array()\n  return a.len() }',
+         'uint8_t *a = malloc(s_n); int64_t n = 0; for (int64_t i = 0; i < s_n; i++) { uint8_t c = s[i]; a[n] = c' + (' ^ 32' if mapped else '') + '; n += (' + c_test + '); } __asm__ volatile("" :: "r"(a) : "memory"); free(a); return n;',
+         'let a: Vec<u8> = s.bytes().filter(|&c| ' + rust_test + ')' + ('.map(|c| c ^ 32)' if mapped else '') + '.collect(); a.len() as i64')
 # Every call sees other numbers, since a processor learns the way through a few thousand branches.
 case(TO, 'fresh_where', 'xs:$T k=fresh:i64', '{ a := xs.where(fn x { (mix((x as i64) ^ k) & 1023) < 512 }).to_array()\n  return a.len() }', f'$CT *a = malloc(xs_n * sizeof *a); int64_t c = 0; {LOOP} if ((mix((int64_t)xs[i] ^ k) & 1023) < 512) a[c++] = xs[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<$T> = xs.iter().copied().filter(|x| mix(*x as i64 ^ k) & 1023 < 512).collect(); a.len() as i64', types='i32 i64')
 case(TO, 'fresh_where_few', 'xs:i64 k=fresh:i64', '{ a := xs.where(fn x { (mix(x ^ k) & 1023) < 20 }).to_array()\n  return a.len() }', f'int64_t *a = malloc(xs_n * 8), c = 0; {LOOP} if ((mix(xs[i] ^ k) & 1023) < 20) a[c++] = xs[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<i64> = xs.iter().copied().filter(|x| mix(*x ^ k) & 1023 < 20).collect(); a.len() as i64')
@@ -245,6 +261,23 @@ case(ROWS, 'where_ranges', 'rows:P', '= rows.where(fn p { (p.id > 100 && p.id < 
 case(ROWS, 'lambda', 'rows:P k=2.5:f64', '= rows.where(fn p { p.active }).map(fn p { p.x * p.y + k }).sum()', f'double s = 0; {EACH} if (rows[i].active) s += rows[i].x * rows[i].y + k; return s;', ret='f64')
 case(ROWS, 'where_to_array', 'rows:P', '{ a := rows.where(fn p { p.active }).to_array()\n  return a.len() + (a[a.len() - 1].id as i64) }', f'P *a = malloc(rows_n * sizeof *a); int64_t c = 0; {EACH} if (rows[i].active) a[c++] = rows[i]; int64_t r = c + a[c - 1].id; free(a); return r;', 'let a: Vec<P> = rows.iter().copied().filter(|p| p.active).collect(); a.len() as i64 + a[a.len() - 1].id as i64')
 case(ROWS, 'fresh_where', 'rows:P k=fresh:i64', '{ a := rows.where(fn p { (mix((p.id as i64) ^ k) & 1023) < 512 }).to_array()\n  return a.len() }', f'P *a = malloc(rows_n * sizeof *a); int64_t c = 0; {EACH} if ((mix(rows[i].id ^ k) & 1023) < 512) a[c++] = rows[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', 'let a: Vec<P> = rows.iter().copied().filter(|p| mix(p.id as i64 ^ k) & 1023 < 512).collect(); a.len() as i64')
+WIDE = EACH.replace('rows', 'wide')
+LAST = 'int64_t r = c + a[c - 1].b; free(a); return r;'
+case(ROWS, 'wide_where', 'wide:W', '{ a := wide.where(fn w { w.on }).to_array()\n  return a.len() + a[a.len() - 1].b }', f'W *a = malloc(wide_n * sizeof *a); int64_t c = 0; {WIDE} if (wide[i].on) a[c++] = wide[i]; {LAST}', 'let a: Vec<W> = wide.iter().copied().filter(|w| w.on).collect(); a.len() as i64 + a[a.len() - 1].b')
+for name, bound in (('fresh_where', 512), ('fresh_where_few', 20)):
+    case(ROWS, f'wide_{name}', 'wide:W k=fresh:i64', f'{{ a := wide.where(fn w {{ (mix(w.a ^ k) & 1023) < {bound} }}).to_array()\n  return a.len() }}', f'W *a = malloc(wide_n * sizeof *a); int64_t c = 0; {WIDE} if ((mix(wide[i].a ^ k) & 1023) < {bound}) a[c++] = wide[i]; __asm__ volatile("" :: "r"(a) : "memory"); free(a); return c;', f'let a: Vec<W> = wide.iter().copied().filter(|w| mix(w.a ^ k) & 1023 < {bound}).collect(); std::hint::black_box(&a); a.len() as i64')
+case(ROWS, 'wide_to_array', 'wide:W', '{ a := wide.to_array()\n  return a.len() + a[a.len() - 1].b }', f'W *a = malloc(wide_n * sizeof *a); int64_t c = wide_n; {WIDE} a[i] = wide[i]; {LAST}', 'let a = wide.to_vec(); a.len() as i64 + a[a.len() - 1].b')
+case(ROWS, 'wide_push', 'wide:W', """{
+  mut b: array_builder<W> := array_builder()
+  mut i := 0
+  loop {
+    if i >= wide.len() { break }
+    b.push(wide[i])
+    i = i + 1
+  }
+  a := b.build()
+  return a.len() + a[a.len() - 1].b
+}""", None, 'let mut a: Vec<W> = Vec::new(); for w in wide { a.push(*w) } a.len() as i64 + a[a.len() - 1].b')
 COLS = 'soa'
 C_COLS = 'const char *base = (const char *)cols; const int32_t *id = (const int32_t *)(base + (cols_n + 3) / 4 * 4); const double *x = (const double *)(base + ((const char *)(id + cols_n) - base + 7) / 8 * 8), *y = x + cols_n; (void)x, (void)y, (void)id;'
 OVER = 'for (int64_t i = 0; i < cols_n; i++)'
@@ -254,6 +287,7 @@ case(COLS, 'where_two', 'cols:P', '= cols.where(.active).x.where(fn x { x > 50.0
 case(COLS, 'zip_columns', 'cols:P', '{ x := cols.x\n  y := cols.y\n  a := zip(x, y).map(fn v { v.0 * v.1 }).to_array()\n  return a[a.len() - 1] as i64 }', f'{C_COLS} double *a = malloc(cols_n * 8); {OVER} a[i] = x[i] * y[i]; int64_t r = a[cols_n - 1]; free(a); return r;', view='soa')
 case(COLS, 'to_soa', 'xs:i64', '{ return arena { a := xs.map(fn x { Pair { a: x, b: x * 2 } }).to_array()\n  s := a.to_soa()\n  s.b.sum() } }', f'struct pair {{ int64_t a, b; }} *a = malloc(xs_n * 16); {LOOP} a[i] = (struct pair){{xs[i], xs[i] * 2}}; int64_t *c = malloc(xs_n * 16), s = 0; {LOOP} c[i] = a[i].a, c[xs_n + i] = a[i].b; {LOOP} s += c[xs_n + i]; free(a), free(c); return s;')
 case(COLS, 'group_sum', 'idx:i64 ys:i64', '{ return arena { a := zip(idx, ys).map(fn v { Pair { a: v.0, b: v.1 } }).to_array()\n  s := a.to_soa()\n  g := s.group_by(.a).sum(.b)\n  g.0.len() + g.1.sum() } }', None, 'let a: Vec<(i64, i64)> = idx.iter().copied().zip(ys.iter().copied()).collect(); let mut m: HashMap<i64, i64> = HashMap::new(); for (k, v) in &a { *m.entry(*k).or_insert(0) += v } m.len() as i64 + m.values().sum::<i64>()')
+case(COLS, 'group_texts', 'ws:str', '{ a := ws.map(fn w { Named { name: w, value: w.len() } }).to_array()\n  g := a.group_by(.name).sum(.value)\n  return g.0.len() + g.1.sum() }', None, 'let a: Vec<(&str, i64)> = ws.iter().map(|w| (*w, w.len() as i64)).collect(); let mut m: HashMap<&str, i64> = HashMap::new(); for (k, v) in &a { *m.entry(*k).or_insert(0) += v } m.len() as i64 + m.values().sum::<i64>()')
 
 # ---- Arrays of text ----------------------------------------------------------------------------
 
@@ -314,6 +348,17 @@ case(LOOPS, 'matrix', 'xs:f64 ys:f64 out:f64', """{
   }
   return 0
 }""", 'for (int i = 0; i < 32; i++) for (int j = 0; j < 32; j++) { double s = 0; for (int k = 0; k < 32; k++) s += xs[i * 32 + k] * ys[k * 32 + j]; out[i * 32 + j] = s; } return 0;', sizes=(1024,), per=32)
+case(LOOPS, 'small_table', 'xs:i64 ys:u8', """{
+  mut s := 0
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    weights := [3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3]
+    s = s + xs[i] * weights[(ys[i] & 15) as i64]
+    i = i + 1
+  }
+  return s
+}""", f'int64_t s = 0; {LOOP} {{ const int64_t weights[] = {{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}}; s += xs[i] * weights[ys[i] & 15]; }} return s;')
 case(LOOPS, 'matrix_rows', 'xs:f64 ys:f64 out:f64', """{
   mut i := 0
   loop {
@@ -340,6 +385,21 @@ case(LOOPS, 'matrix_rows', 'xs:f64 ys:f64 out:f64', """{
   }
   return 0
 }""", 'for (int i = 0; i < 32; i++) { for (int j = 0; j < 32; j++) out[i * 32 + j] = 0; for (int k = 0; k < 32; k++) for (int j = 0; j < 32; j++) out[i * 32 + j] += xs[i * 32 + k] * ys[k * 32 + j]; } return 0;', sizes=(1024,), per=32)
+case(LOOPS, 'rows_of_caller', 'xs:f64 ys:f64 mut_out:f64', """{
+  mut k := 0
+  loop {
+    if k >= 32 { break }
+    x := xs[k]
+    mut m := 0
+    loop {
+      if m >= 32 { break }
+      mut_out[m] = mut_out[m] * 0.5 + x * ys[k * 32 + m]
+      m = m + 1
+    }
+    k = k + 1
+  }
+  return 0
+}""", 'for (int k = 0; k < 32; k++) for (int j = 0; j < 32; j++) mut_out[j] = mut_out[j] * 0.5 + xs[k] * ys[k * 32 + j]; return 0;', sizes=(1024,))
 case(LOOPS, 'find_first', 'xs:i32 k=126:i32', '{' + WALK + '    if xs[i] == k { return i }\n    i = i + 1\n  }\n  return 0 - 1\n}', f'{LOOP} if (xs[i] == k) return i; return -1;')
 case(LOOPS, 'binary_search', 'idx:i64 xs:i64', """{
   mut found := 0
@@ -425,6 +485,17 @@ case(TEXT, 'lines_by_find', 's:text', """{
   }
   return count
 }""", None, "s.split('\\n').filter(|l| l.starts_with(\"ab\")).count() as i64", sizes=BIG)
+case(TEXT, 'lines_by_place', 's:text', """{
+  mut at := 0
+  mut count := 0
+  loop {
+    if at >= s.len() { break }
+    end := match s[at..s.len()].find("\\n") { Some(found) => at + found, None => s.len() }
+    if s[at..end].starts_with("ab") { count = count + 1 }
+    at = end + 1
+  }
+  return count
+}""", None, "s.split('\\n').filter(|l| l.starts_with(\"ab\")).count() as i64", sizes=BIG)
 case(TEXT, 'bytes_count', 's:text', '= s.bytes().where(fn b { b == 32 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) if (s[i] == 32) c++; return c;', "s.bytes().filter(|b| *b == b' ').count() as i64", sizes=BIG)
 case(TEXT, 'count_space', 's:text', '= s.bytes().where(fn c { c == 32 as u8 || c == 9 as u8 || c == 10 as u8 || c == 13 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 32 || s[i] == 9 || s[i] == 10 || s[i] == 13; return c;', "s.bytes().filter(|&c| c == 32 || c == 9 || c == 10 || c == 13).count() as i64", sizes=BIG)
 case(TEXT, 'count_json', 's:text', '= s.bytes().where(fn c { c == 123 as u8 || c == 125 as u8 || c == 91 as u8 || c == 93 as u8 || c == 44 as u8 || c == 58 as u8 || c == 34 as u8 }).count()', 'int64_t c = 0; for (int64_t i = 0; i < s_n; i++) c += s[i] == 123 || s[i] == 125 || s[i] == 91 || s[i] == 93 || s[i] == 44 || s[i] == 58 || s[i] == 34; return c;', "s.bytes().filter(|&c| c == 123 || c == 125 || c == 91 || c == 93 || c == 44 || c == 58 || c == 34).count() as i64", sizes=BIG)
@@ -494,6 +565,7 @@ case(TEXT, 'compare', 'ws:str', """{
   return c
 }""", None, 'let mut c = 0; for i in 1..ws.len() { if ws[i] < ws[i - 1] { c += 1 } if ws[i] == ws[i - 1] { c += 1 } } c')
 case(TEXT, 'trim', 'ws:str', '= ws.map(fn w { w.trim().len() }).sum()', None, "ws.iter().map(|w| w.trim_matches(|c: char| c.is_ascii_whitespace()).len() as i64).sum()")
+case(TEXT, 'own_trim', 'ws:str', '= ws.where(fn w { w == w.trim() }).count()', None, "ws.iter().filter(|w| **w == w.trim_matches(|c: char| c.is_ascii_whitespace())).count() as i64")
 case(TEXT, 'clone', 'ws:str', """{
   mut c := 0
   mut i := 0
@@ -632,6 +704,31 @@ case(BUF, 'put_sized', 'xs:f32', """{
   }
   return b.len()
 }""", None, 'let mut b: Vec<u8> = Vec::with_capacity(xs.len() * 4); for x in xs { b.extend_from_slice(&(x * 0.5).to_le_bytes()) } std::hint::black_box(&b); b.len() as i64')
+case(BUF, 'append_parts', 'xs:u8', """{
+  mut b := buffer(xs.len())
+  mut i := 0
+  loop {
+    if i + 4 > xs.len() { break }
+    b.append(xs[i..i + 3])
+    i = i + 4
+  }
+  return b.len()
+}""", None, 'let mut b: Vec<u8> = Vec::with_capacity(xs.len()); let mut i = 0; while i + 4 <= xs.len() { b.extend_from_slice(&xs[i..i + 3]); i += 4 } std::hint::black_box(&b); b.len() as i64', sizes=(100, 4000))
+case(BUILD, 'hex', 'xs:u8', """{
+  digits := "0123456789abcdef"
+  mut b := builder()
+  mut i := 0
+  loop {
+    if i >= xs.len() { break }
+    high := xs[i] as i64 / 16
+    low := xs[i] as i64 % 16
+    b.write(digits[high..high + 1])
+    b.write(digits[low..low + 1])
+    i = i + 1
+  }
+  t := b.to_string()
+  return t.len()
+}""", None, 'let digits = "0123456789abcdef"; let mut b = String::new(); for x in xs { let (h, l) = ((x / 16) as usize, (x % 16) as usize); b.push_str(&digits[h..h + 1]); b.push_str(&digits[l..l + 1]) } b.len() as i64', sizes=(32, 4000))
 case(BUF, 'append', 'ws:str', """{
   mut b := buffer(0)
   mut i := 0

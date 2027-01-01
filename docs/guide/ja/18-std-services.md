@@ -263,6 +263,10 @@ abort します。不正な入力や出力の上限超過では、部分バッ�
 エンジンの作業領域、アロケータの追加領域、プロセス全体のメモリ量は含みません。
 形式とエラーの詳細は[圧縮の契約](../../impl/std-design/ja/compress.md)を参照してください。
 
+`compress.crc32(data)` は gzip・PNG・ZIP のファイルが持つチェックサムを `u32` で返します。分割されたデータでは、
+それまでの値を渡して `compress.crc32(second, compress.crc32(first))` と書きます。偶発的な破損の検出用です。
+意図的な改変の検出には `std.crypto` を使ってください。
+
 `std.crypto` は OS の乱数、SHA-256/512、HMAC-SHA256、HKDF-SHA256、Argon2id、AES-256-GCM、ChaCha20-Poly1305、定数時間の比較を提供します。暗号処理には OpenSSL を使います。
 
 Argon2id には OpenSSL 3.2 で追加されたプロバイダが必要で、古い環境では出力を生成せず `Error.Code` を返します。AEAD の復号では、認証に失敗すると平文を一切返しません。`constant_time_equal` は同じ長さの入力に対し、内容によらず一定時間で比較します。長さ自体は公開情報として扱います。`crypto.blake3(data)` は公式 BLAKE3 C ライブラリを使い、呼び出し側が所有する32バイトのダイジェストを返します。

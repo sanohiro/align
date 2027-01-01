@@ -83,6 +83,9 @@ Apple M1, cycles for one text, mean over three to nine needles of 1 to 77 bytes,
 - One load of 64 bytes for texts which end before the page does. It would save about six cycles of waiting in chains of `find`, but it touches
   granules of tagged memory which belong to others.
 
+- `memmem` after 8 KB also on AArch64, looked at once more on 2027-01-01: on an Apple M1 a text of 4 to 256 KB takes 24 to 30 ns for each KB, with
+  the needle at the end and without one, and `memmem` 31 to 35. So that bound stays one of x86-64, whose vectors are larger there.
+
 ## Left
 
 `split` with separators of more than one byte and the search for one of several texts still use `memchr::memmem` for each.

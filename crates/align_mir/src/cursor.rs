@@ -6,8 +6,9 @@
 //! other name of it is valid while the loop may write it. After a write which the runtime does, the length is what it
 //! returned, and the others are loaded again. A statement which this module does not know keeps the plain form.
 use crate::loop_facts::{Cfg, direct_statement_slots, discover_loops};
-use crate::{BlockId, Function, Operand, Rvalue, Slot, Stmt, ValueId};
-use align_sema::Ty;
+use crate::{BlockId, Const, Function, Operand, Rvalue, Slot, Stmt, ValueId};
+use align_ast::BinOp;
+use align_sema::{IntTy, Ty};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One buffer or builder in the outermost loop which qualifies for it.
@@ -21,6 +22,7 @@ pub struct Cursor {
 pub struct CursorPlan {
     cursors: Vec<Cursor>,
     writes: BTreeMap<ValueId, usize>,
+    parts: BTreeMap<ValueId, u64>,
 }
 
 impl CursorPlan {
@@ -32,10 +34,16 @@ impl CursorPlan {
     pub fn cursor(&self, value: ValueId) -> Option<usize> {
         self.writes.get(&value).copied()
     }
+
+    /// The number of bytes of a part such as `text[at..at + 3]`, if a program writes as many by itself.
+    pub fn part(&self, text: &Operand) -> Option<u64> {
+        if let Operand::Value(value) = text { self.parts.get(value).copied() } else { None }
+    }
 }
 
-/// A literal which a program writes into a builder by itself takes no more bytes than this.
+/// A literal or a part of a text which a program writes into a buffer or builder by itself takes no more bytes than this.
 pub const SHORT_TEXT: usize = 32;
+const LONGEST: i128 = SHORT_TEXT as i128;
 
 /// The owner which a statement writes behind the last byte of, and whether the program does so by itself while there
 /// is room. `short` says it of a text.
@@ -46,8 +54,8 @@ fn write(rvalue: &Rvalue, short: impl Fn(&Operand) -> bool) -> Option<(&Operand,
         | Rvalue::ArrayBuilderPushStr { builder: owner, .. }
         | Rvalue::BuilderWriteChar(owner, _) => Some((owner, true)),
         Rvalue::BuilderWriteStr(owner, text) => Some((owner, short(text))),
-        Rvalue::BufferAppend { buffer: owner, .. }
-        | Rvalue::BufferAppendFilled { buffer: owner, .. }
+        Rvalue::BufferAppend { buffer: owner, data } => Some((owner, short(data))),
+        Rvalue::BufferAppendFilled { buffer: owner, .. }
         | Rvalue::ArrayBuilderAppend { builder: owner, .. }
         | Rvalue::BuilderWriteInt(owner, _)
         | Rvalue::BuilderWriteBool(owner, _)
@@ -60,6 +68,67 @@ fn is_owner(ty: Ty) -> bool {
     matches!(ty, Ty::Buffer | Ty::Builder) || ty.array_builder_element().is_some()
 }
 
+/// The parts of texts and bytes from a place to one which is 1 to [`SHORT_TEXT`] behind it. The checks in front of such a
+/// part have seen that its end is not before its start, so the sum did not wrap.
+fn parts(f: &Function) -> BTreeMap<ValueId, u64> {
+    /// A value, a literal, or what a slot held between two writes.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Place {
+        Value(ValueId),
+        Literal(i128),
+        Slot(Slot, usize),
+    }
+    let mut places = BTreeMap::new();
+    let (mut ends, mut lengths, mut parts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    // Values are defined before they are used, in the block or in one which a lower number need not have. What is not
+    // known yet stays a call.
+    let mut writes = 0;
+    for block in &f.blocks {
+        // Another block may have written each slot.
+        writes += 1;
+        for stmt in &block.stmts {
+            let Stmt::Let(value, rvalue) = stmt else {
+                writes += 1;
+                continue;
+            };
+            let place = |operand: &Operand| match operand {
+                Operand::Value(value) => places.get(value).copied().or(Some(Place::Value(*value))),
+                Operand::Const(Const::Int(value, _)) => Some(Place::Literal(*value)),
+                _ => None,
+            };
+            match rvalue {
+                Rvalue::Load(slot) => {
+                    places.insert(*value, Place::Slot(*slot, writes));
+                }
+                Rvalue::Bin(BinOp::Add, start, Operand::Const(Const::Int(count @ 1..=LONGEST, _))) => {
+                    if let Some(start) = place(start) {
+                        ends.insert(*value, (start, *count as u64));
+                    }
+                }
+                Rvalue::Bin(BinOp::Sub, Operand::Const(Const::Int(end, _)), Operand::Const(Const::Int(start, _))) => {
+                    if let Some(count @ 1..=LONGEST) = end.checked_sub(*start) {
+                        lengths.insert(*value, count as u64);
+                    }
+                }
+                Rvalue::Bin(BinOp::Sub, Operand::Value(end), start) => {
+                    if let Some(&(from, count)) = ends.get(end)
+                        && place(start) == Some(from)
+                    {
+                        lengths.insert(*value, count);
+                    }
+                }
+                Rvalue::SubSlice { len: Operand::Value(len), elem: Ty::Int(IntTy { bits: 8, .. }), .. } => {
+                    parts.extend(lengths.get(len).map(|&count| (*value, count)));
+                }
+                // A call may write what the function has lent.
+                Rvalue::Use(_) | Rvalue::Un(..) | Rvalue::Bin(..) | Rvalue::Cast { .. } | Rvalue::SliceLen(_) | Rvalue::SliceIndex(..) => {}
+                _ => writes += 1,
+            }
+        }
+    }
+    parts
+}
+
 pub fn plan(f: &Function) -> CursorPlan {
     let mut plan = CursorPlan::default();
     let rvalues = || {
@@ -68,9 +137,14 @@ pub fn plan(f: &Function) -> CursorPlan {
             _ => None,
         })
     };
+    if !rvalues().any(|(_, rvalue)| write(rvalue, |_| true).is_some()) {
+        return plan;
+    }
+    plan.parts = parts(f);
     let texts: BTreeSet<_> = rvalues()
         .filter(|(_, rvalue)| matches!(rvalue, Rvalue::StrLit(text) if text.len() <= SHORT_TEXT))
         .map(|(value, _)| value)
+        .chain(plan.parts.keys().copied())
         .collect();
     let write = |rvalue| write(rvalue, |text| matches!(text, Operand::Value(value) if texts.contains(value)));
     if !rvalues().any(|(_, rvalue)| matches!(write(rvalue), Some((_, true)))) {
@@ -218,6 +292,7 @@ pub(crate) fn named_slots(stmt: &Stmt) -> Option<Vec<Slot>> {
         | Rvalue::StrSplit { source: _, separator: _ }
         | Rvalue::StrPredicate { kind: _, haystack: _, needle: _ }
         | Rvalue::StrTrim { kind: _, recv: _ }
+        | Rvalue::StrIsTrimmed { kind: _, recv: _ }
         | Rvalue::Utf8Valid { data: _ }
         | Rvalue::JsonDocKind { doc: _ }
         | Rvalue::JsonDocLen { doc: _ }

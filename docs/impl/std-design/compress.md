@@ -27,6 +27,7 @@ compress.deflate_raw_compress(data: bytes, level: i64, dictionary: bytes) -> Res
 compress.deflate_raw_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_compress(data: bytes, level: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
+compress.crc32(data: bytes, previous: u32 = 0) -> u32
 ```
 
 Zlib, raw DEFLATE and Zstandard accept a third positional `dictionary: bytes`
@@ -76,6 +77,18 @@ Any nonnegative i64 output limit is accepted, inclusive. Negative limits and inv
 An error can follow committed output, and the reader may have advanced by a window. Each payload
 window is at most 64 KiB; native workspace and caller-owned buffers are separate.
 
+## Checksum
+
+`compress.crc32` is the CRC-32 of gzip, PNG and ZIP: reflected polynomial `0xedb88320`, all
+bits inverted before and after. It borrows `data` and is Pure: no allocation, no
+error. `previous` is the checksum of the bytes before `data`, so a checksum can be taken in
+parts: `crc32(b, crc32(a))` is that of `a` with `b` behind it. The checksum of no bytes is 0, and
+of no further bytes `previous`. It finds damage by accident, not by intent; for that take `std.crypto`.
+
+It is here and not in `core.hash`, whose results are not for files or the wire. Arguments evaluate once in
+order, and `data` stays borrowed through the second. Nothing of `libz` is called for it, so a program which takes only checksums does not link it.
+[Plan 507](../507-crc32.md) owns this function.
+
 ## Type & ownership classification
 
 Byte→byte transformation. Input `bytes` (borrowed view → its data ptr crosses FFI, length passed
@@ -85,7 +98,7 @@ machinery; the C engine writes into it). No new Move type — reuses `buffer` (#
 ## Effect classification
 
 **Impure** — an `extern "C"` call is inferred impure (draft §15: any extern-calling fn is
-non-Pure), so compress can never be a `par_map` callee. Fine for its I/O-shaped use.
+non-Pure), so a codec can never be a `par_map` callee. Fine for its I/O-shaped use. `crc32` is Pure.
 
 ## Error policy
 
@@ -159,6 +172,7 @@ both libraries are required build dependencies.
 - inclusive aggregate cap and exact-cap empty suffixes; errors publish no partial buffer
 - decompress bomb (crafted small→huge) → capped `Error.Invalid` (P2)
 - level bounds
+- `crc32`: known values, every length up to 300 and those around larger blocks, in two parts, in `par_map`, beside the trailer of gzip
 - buffer owned + Drop-freed
 - import-required
 - Tests require libz/libzstd; these are part of the supported build environment.

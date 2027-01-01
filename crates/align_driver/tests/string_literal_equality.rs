@@ -1,5 +1,5 @@
 //! What a program with the bodies of the runtime sees in a text without a call: `==` and `!=` with a literal of up to
-//! 16 bytes (plan 455), `<` and its kin where the first bytes differ, and `trim` of a text which has nothing to trim
+//! 16 bytes (plan 455), `starts_with` and `ends_with` of one (plan 499), `<` and its kin where the first bytes differ, and `trim` of a text which has nothing to trim
 //! (plan 479).
 
 mod common;
@@ -88,6 +88,65 @@ fn only_a_longer_literal_calls_the_runtime() {
         };
         assert_eq!(calls_of(true), calls, "{len} bytes");
         assert_eq!(calls_of(false), if len == 0 { 0 } else { 2 }, "{len} bytes without the bodies");
+    }
+}
+
+/// Plan 499. Parts of every length around the limit, in a text which is one byte too short, as long, or longer, with each byte
+/// changed once.
+#[test]
+fn parts_of_every_length_see_their_own_bytes() {
+    if !backend_available() {
+        return;
+    }
+    let part = |len: usize| &LETTERS[..len];
+    let mut src = String::new();
+    for len in 0..=18 {
+        src.push_str(&format!(
+            "fn f{len}(s: str) -> i64 {{\n  mut found := 0\n  if s.starts_with(\"{0}\") {{ found = found + 1 }}\n  if s.ends_with(\"{0}\") {{ found = found + 2 }}\n  return found\n}}\n",
+            part(len)
+        ));
+    }
+    src.push_str("fn main() -> i32 {\n");
+    let mut want = String::new();
+    for len in 0..=18usize {
+        let whole = part(len).as_bytes();
+        let mut texts = vec![whole.to_vec(), [whole, b"zz"].concat(), [b"zz", whole].concat(), [whole, whole].concat(), Vec::new()];
+        if len > 0 {
+            texts.extend([whole[1..].to_vec(), whole[..len - 1].to_vec()]);
+        }
+        for at in 0..len {
+            let mut text = whole.to_vec();
+            text[at] ^= 1;
+            texts.extend([[&text[..], b"z"].concat(), [b"z", &text[..]].concat()]);
+        }
+        for text in texts {
+            let found = u8::from(text.starts_with(whole)) + 2 * u8::from(text.ends_with(whole));
+            // Each text has an allocation of its own size, so a byte behind it is not one of it.
+            src.push_str(&format!("  print(f{len}(\"{}\".clone()))\n", String::from_utf8(text).expect("ASCII")));
+            want.push_str(&format!("{found}\n"));
+        }
+    }
+    src.push_str("  return 0\n}\n");
+    prints_with_and_without_the_bodies(&src, &want);
+}
+
+#[test]
+fn only_a_longer_part_calls_the_runtime() {
+    if !backend_available() {
+        return;
+    }
+    for (len, calls) in [(0, 0), (1, 0), (16, 0), (17, 1)] {
+        let part = &LETTERS[..len];
+        let mir = mir_of(&format!(
+            "pub fn front(s: str) -> bool = s.starts_with(\"{part}\")\npub fn back(s: str) -> bool = s.ends_with(\"{part}\")\nfn main() -> i32 = 0\n"
+        ));
+        for bodies in [true, false] {
+            let ir = emit_llvm_ir(&mir, BuildTarget::Baseline, Profile::Release, false, &["front".into(), "back".into()], bodies).expect("IR");
+            for symbol in ["align_rt_str_starts_with", "align_rt_str_ends_with"] {
+                let wanted = if bodies || len == 0 { calls } else { 1 };
+                assert_eq!(ir.matches(&format!("call i32 @{symbol}(")).count(), wanted, "{symbol}, {len} bytes, bodies: {bodies}");
+            }
+        }
     }
 }
 

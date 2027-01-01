@@ -239,8 +239,8 @@ fn matrix() {
                         }
                         #[cfg(feature = "alloc-count")]
                         {
-                            let snapshot =
-                                aliases && (reference || matches!(source, Source::Retained));
+                            // Only an append which grows needs one of its own, and no case has both.
+                            let snapshot = aliases && reference;
                             assert_eq!(
                                 measured[usize::from(reference)],
                                 (
@@ -312,5 +312,40 @@ fn prefix_copy_preserves_bytes_and_removes_scratch() {
             "buffer copy source is outside initialized prefix"
         };
         assert!(stderr.contains(expected), "{mode}: {stderr}");
+    }
+}
+
+/// Every length finds just enough room or one byte too little, from outside and out of the buffer itself, where the
+/// source may end in the place to which it goes.
+#[test]
+fn an_append_of_every_length_writes_its_bytes_alone() {
+    let text: Vec<u8> = (0..400u16).map(|i| (i % 251) as u8).collect();
+    for length in 0..=140usize {
+        for room in [length, length.saturating_sub(1), length + 40] {
+            for (at, overlap) in [(0, 0), (9, 0), (9, 1), (9, 8), (40, 40)] {
+                let owner = Owner(align_rt_buffer_new((at + room) as i64, 1, 0));
+                let storage = unsafe { (*owner.0).storage_mut() };
+                storage.extend_from_slice(&text[..at]);
+                let whole = storage.capacity();
+                let base = storage.as_mut_ptr();
+                // What nobody has written yet is known here, so that a byte too many shows.
+                unsafe { core::ptr::copy_nonoverlapping(text[200..].as_ptr(), base.add(at), (whole - at).min(200)) };
+                let from = at - overlap;
+                let inside = overlap > 0 && from + length <= whole;
+                let source = if inside { unsafe { base.add(from) } } else { text[100..].as_ptr() };
+                let mut expected = text[..at].to_vec();
+                expected.extend(unsafe { core::slice::from_raw_parts(source, length) });
+                let end = unsafe { align_rt_buffer_append(owner.0, source, length as i64) };
+                let case = format!("{length} {room} {at} {overlap}");
+                assert_eq!(end as usize, at + length, "{case}");
+                let storage = unsafe { (*owner.0).storage() };
+                assert_eq!(storage.as_slice(), expected, "{case}");
+                if at + length <= whole {
+                    assert_eq!(storage.as_ptr(), base.cast_const(), "{case}: there was room");
+                    let behind = unsafe { core::slice::from_raw_parts(base.add(at + length), (whole - at - length).min(20)) };
+                    assert_eq!(behind, &text[200 + length..][..behind.len()], "{case}: bytes behind the end");
+                }
+            }
+        }
     }
 }

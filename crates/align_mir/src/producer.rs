@@ -7363,7 +7363,9 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::VecLoad { .. }
             | Rvalue::ParMap { .. }
             | Rvalue::SlicePtr(..)
+            | Rvalue::ViewsApart(..)
             | Rvalue::StrPredicate { .. }
+            | Rvalue::StrIsTrimmed { .. }
             | Rvalue::BuilderWriteStr(..)
             | Rvalue::BuilderWriteInt(..)
             | Rvalue::BuilderWriteBool(..)
@@ -13747,6 +13749,11 @@ pub fn direct_runtime_key_is_valid(key: RuntimeKey, args: &[Ty], ret: Ty, progra
                         signed: false,
                     })
         }
+        RuntimeKey::Crc32 => {
+            let u32_ty = Ty::Int(IntTy { bits: 32, signed: false });
+            matches!(args, [Ty::Str | Ty::Slice(Scalar::Int(IntTy { bits: 8, signed: false })), previous] if *previous == u32_ty)
+                && ret == u32_ty
+        }
         RuntimeKey::Hash128 => args.len() == 1
             && matches!(args[0], Ty::Str | Ty::Slice(_))
             && matches!(ret, Ty::Tuple(id)
@@ -13765,6 +13772,13 @@ pub fn direct_runtime_key_is_valid(key: RuntimeKey, args: &[Ty], ret: Ty, progra
             matches!(args, [Ty::DynArray(_) | Ty::DynStructArray(_, align_sema::Layout::Aos), Ty::DynArray(column)]
                 if crate::runtime_sort_by(align_sema::scalar_to_ty(*column)) == Some((key, align_sema::scalar_to_ty(*column))))
                 && ret == Ty::Unit
+        }
+        // Where the kept bytes go and from which place on, a block of them, which ones are kept, and how many it has.
+        RuntimeKey::KeepBytes => {
+            matches!(args, [Ty::Box(out), at, Ty::Box(values), Ty::Box(kept), count]
+                if out == values && crate::keep::is_byte(align_sema::scalar_to_ty(*out)) && align_sema::scalar_to_ty(*kept) == crate::keep::KEPT
+                    && *at == i64_ty && *count == i64_ty)
+                && ret == i64_ty
         }
         RuntimeKey::SortF32 | RuntimeKey::SortF64
         | RuntimeKey::SortI16 | RuntimeKey::SortI32 | RuntimeKey::SortI64 | RuntimeKey::SortI8 | RuntimeKey::SortStr

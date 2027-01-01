@@ -21,15 +21,19 @@ use std::rc::Rc;
 
 pub mod byte_storage;
 pub mod cursor;
+pub mod searches;
 pub mod byte_ranges;
 pub mod byte_prepare;
 mod cold;
 mod computed;
+mod constant_slots;
+pub use constant_slots::constant_slots;
 mod counted_buffer;
 mod counted_builder;
 mod early_exit;
 mod higher_order_choice;
 mod imports;
+mod keep;
 mod lanes;
 pub mod regex_loop;
 mod text_batch;
@@ -49,6 +53,7 @@ mod group_source;
 mod group_backing;
 mod json_encode;
 mod late_trims;
+mod own_trim;
 pub use json_encode::json_encode_sequence_is_valid;
 pub mod print;
 pub mod producer;
@@ -466,6 +471,17 @@ impl Program {
     }
 }
 
+/// Views of which each is fixed for as long as the function runs. In the blocks no element of a written one is an element
+/// of another one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Apart {
+    /// The block which asks. What is known holds from there until it asks again.
+    pub front: BlockId,
+    pub blocks: Vec<BlockId>,
+    pub written: Vec<Slot>,
+    pub read: Vec<Slot>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: ProgramCall,
@@ -500,6 +516,8 @@ pub struct Function {
     pub exceptional_edges: Vec<ExceptionalEdge>,
     /// The headers of loops in which counting takes as long as the work, so that several elements belong into each round.
     pub unrolled: Vec<BlockId>,
+    /// Views whose elements are known to be apart in some blocks, because a test in front of them has asked.
+    pub apart: Vec<Apart>,
     /// Whole-program proof that this definition only returns `Err` (or diverges) and is reached
     /// exclusively from exceptional regions. Per-unit exportable definitions fail closed.
     pub cold: bool,
@@ -612,9 +630,8 @@ pub enum Stmt {
     /// Initialize a fixed `array<T>` slot from a per-unit read-only global holding the folded
     /// constant `elems` — the pooled analogue of a run of [`Stmt::StoreIndex`] (doc-13 §8.4, S3).
     /// Codegen materializes the elements once as a `private unnamed_addr constant [N x elem]`
-    /// (the #514 [`Rvalue::ConstArray`] global) and emits a single `llvm.memcpy` into the slot;
-    /// for a read-only binding LLVM then forwards the constant and eliminates both the alloca and
-    /// the copy. The slot keeps its fixed `array<T>` type (Copy) — this only replaces the `n`
+    /// (the #514 [`Rvalue::ConstArray`] global). A slot of [`constant_slots`] is that global; any
+    /// other gets a single `llvm.memcpy`. The slot keeps its fixed `array<T>` type (Copy) — this only replaces the `n`
     /// per-element stores, so it participates in no ownership/drop bookkeeping.
     StoreConstArray {
         slot: Slot,
@@ -1438,6 +1455,8 @@ pub enum Rvalue {
     },
     /// The `len` of a slice operand.
     SliceLen(Operand),
+    /// Whether the elements of one slice or array share no byte with those of another one, in particular if an empty one is not inside of the other.
+    ViewsApart(Operand, Operand),
     /// Read-only view of a checked indexed fixed/dynamic independent array field.
     /// The operand must be BorrowedElementPlace; no owning header is published.
     IndexedFieldView(Operand),
@@ -1506,6 +1525,11 @@ pub enum Rvalue {
     /// the receiver with ASCII whitespace stripped from one or both ends. Pure read, no allocation;
     /// the result aliases the receiver's bytes.
     StrTrim {
+        kind: hir::StrTrimKind,
+        recv: Operand,
+    },
+    /// Whether that trim keeps the whole receiver, which is what `s == s.trim()` asks. Reads at most the two ends.
+    StrIsTrimmed {
         kind: hir::StrTrimKind,
         recv: Operand,
     },
@@ -3152,6 +3176,13 @@ pub struct SignatureVerifyArgs {
 #[derive(Clone, Copy)]
 pub struct FloatValue(pub f64);
 
+/// The same bits: `-0.0` is not `0.0`, and a NaN is itself.
+impl PartialEq for FloatValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
 impl std::fmt::Debug for FloatValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.0.is_nan() {
@@ -3174,7 +3205,7 @@ pub enum Const {
 
 /// One folded element of an aggregate constant ([`Rvalue::ConstArray`]). The element type is carried
 /// once by the `Rvalue`, so an element only needs its value (no per-element type tag).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ConstElem {
     Int(i128),
     Float(FloatValue),
@@ -4971,6 +5002,14 @@ fn remove_unreachable_blocks(f: &mut Function) {
         edge.block = mapped;
         true
     });
+    f.apart.retain_mut(|apart| {
+        apart.front = remap.get(apart.front as usize).copied().unwrap_or(u32::MAX);
+        apart.blocks.retain_mut(|block| {
+            *block = remap.get(*block as usize).copied().unwrap_or(u32::MAX);
+            *block != u32::MAX
+        });
+        apart.front != u32::MAX
+    });
     f.unrolled.retain_mut(|header| {
         *header = remap.get(*header as usize).copied().unwrap_or(u32::MAX);
         *header != u32::MAX
@@ -6332,6 +6371,7 @@ impl Builder {
             entry,
             exceptional_edges: self.exceptional_edges,
             unrolled: self.unrolled,
+            apart: Vec::new(),
             cold: false,
             // Set by `lower_program_impl` after this returns (needs the whole-program vs per-unit mode).
             exportable: false,
@@ -7217,7 +7257,7 @@ fn lower_stmt(b: &mut Builder, s: &hir::Stmt, builder_hint: Option<Operand>) {
                     b.push(Stmt::Store(*local, value));
                 }
                 // An array literal stores its elements into the slot. A pooled all-constant literal
-                // (doc-13 §8.4, S3) instead copies once from a per-unit rodata global (the #514
+                // (doc-13 §8.4, S3) instead is a per-unit rodata global or one copy of it (the #514
                 // mechanism) — sema sets `pooled` only for a non-`mut`, non-`align(N)`, fixed
                 // `array<T>` binding whose every element folds to a constant scalar.
                 hir::ExprKind::ArrayLit {
@@ -8441,7 +8481,8 @@ fn expression_uses_eager_worklist(e: &hir::Expr) -> bool {
             // its recursive dispatcher so neither sibling can be pre-lowered out of source order.
             false
         }
-        hir::ExprKind::Binary { op, .. } => !matches!(op, BinOp::And | BinOp::Or),
+        // The same for a comparison which needs no trim.
+        hir::ExprKind::Binary { op, lhs, rhs, .. } => !matches!(op, BinOp::And | BinOp::Or) && own_trim::ends(*op, lhs, rhs).is_none(),
         hir::ExprKind::IntArith { .. }
         | hir::ExprKind::MathOp { .. }
         | hir::ExprKind::RawLoad { .. }
@@ -9830,7 +9871,7 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 Operand::Value(v)
             }
             // `r.next()` — the receiver is a bound mut local (sema-checked); its slot id *is* the rng
-            // state, mutated in place by the runtime through a pointer.
+            // state, which the program itself changes in place.
             hir::ExprKind::RandNext { rng } => {
                 let slot = rng_slot(rng);
                 let v = b.fresh_value(e.ty);
@@ -10134,6 +10175,9 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 if let Some(contracted) = lower_contracted_binary(b, e, *op, lhs, rhs, *float_mode)
                 {
                     return contracted;
+                }
+                if let Some(same) = own_trim::lower(b, *op, lhs, rhs) {
+                    return same;
                 }
                 lower_required_binding!(b, l = lower_expr(b, lhs), Operand::Const(Const::Unit));
                 lower_required_binding!(b, r = lower_expr(b, rhs), Operand::Const(Const::Unit));
@@ -12462,6 +12506,7 @@ fn direct_call_target(func: &str, args: &[hir::Expr]) -> DirectCall {
         }),
         "hash64" => Some(RuntimeKey::Hash64),
         "hash128" => Some(RuntimeKey::Hash128),
+        align_sema::CRC32 => Some(RuntimeKey::Crc32),
         "process_exit" => Some(RuntimeKey::ProcessExit),
         "process_abort" => Some(RuntimeKey::ProcessAbort),
         "div_fail" => Some(RuntimeKey::DivFail),
@@ -12633,7 +12678,7 @@ fn lower_direct_call(b: &mut Builder, e: &hir::Expr) -> Operand {
     let hir::ExprKind::Call { func, args, .. } = &e.kind else {
         unreachable!("lower_direct_call on a non-call expression");
     };
-    let borrows_args = matches!(func.as_str(), "print" | "hash64" | "hash128");
+    let borrows_args = align_sema::lends_its_arguments(func);
     let param_modes = b.ctx.named_param_modes.get(func).cloned();
     let may_retain_borrowed_owners = param_modes
         .as_deref()
@@ -16520,6 +16565,10 @@ fn lower_array_collect(
     let straight = appends
         || !matches!(kind, CollectKind::Scan { .. })
             && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
+    let blocks = appends
+        && !matches!(kind, CollectKind::Scan { .. })
+        && struct_view.is_none() && zip.is_none() && virtual_chunks.is_none()
+        && keep::has_blocks(source.ty, elem, &bound, computed::is_straight(&b.ctx.unobserved_callables, stages, last, true));
     let given = if let CollectKind::Map { out, .. } = &kind { out.clone() } else { None };
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
@@ -16670,10 +16719,16 @@ fn lower_array_collect(
         | PreparedCollectKind::AdditiveScanSum(_) => None,
     };
 
-    let header = b.new_block();
+    // Plan 497: whole blocks first, and what is behind them one by one. The elements are the same code in both.
+    for blocks in if blocks { vec![Some(keep::Blocks::new(b, elem, out_ptr, acc, iv)), None] } else { vec![None] } {
+    // The blocks have a header and an end of their own.
+    let header = if blocks.is_none() { b.new_block() } else { b.cur };
     let body = b.new_block();
-    let cont = b.new_block();
+    let cont = if blocks.is_none() { b.new_block() } else { body };
     let exit = b.new_block();
+    let index = if let Some(blocks) = &blocks {
+        blocks.begin(b, &bound, body, exit)
+    } else {
     if short && !matches!(bound, Operand::Const(Const::Int(..=LEFT_TO_LLVM, _))) {
         b.unrolled.push(header);
     }
@@ -16694,7 +16749,8 @@ fn lower_array_collect(
     b.cur = body;
     let idx = b.fresh_value(i64_ty());
     b.push(Stmt::Let(idx, Rvalue::Load(iv)));
-    let index = Operand::Value(idx);
+    Operand::Value(idx)
+    };
 
     let mut cur: Option<Operand> = if let Some(chunks) = &virtual_chunks {
         Some(lower_virtual_chunk(b, chunks, &index))
@@ -16828,7 +16884,7 @@ fn lower_array_collect(
         }
     };
     if let PreparedCollectKind::AdditiveScanSum(scan) = &kind {
-        scan.accumulate(b, bound, index, cur);
+        scan.accumulate(b, bound.clone(), index, cur);
     } else {
         let value = match (&kind, scan_acc) {
             (PreparedCollectKind::Map { func, captures }, _) => {
@@ -16853,6 +16909,11 @@ fn lower_array_collect(
             }
             _ => cur,
         };
+        if let Some(blocks) = &blocks {
+            blocks.end(b, value, kept.expect("a filter asks"), body);
+            b.cur = exit;
+            continue;
+        }
         let out_idx = b.fresh_value(i64_ty());
         b.push(Stmt::Let(out_idx, Rvalue::Load(acc)));
         b.push(Stmt::PtrStore(
@@ -16875,9 +16936,10 @@ fn lower_array_collect(
     ));
     b.push(Stmt::Store(iv, Operand::Value(inc)));
     b.terminate(Term::Goto(header));
+    b.cur = exit;
+    }
 
     // exit: build the owned array { out_ptr, out_idx }.
-    b.cur = exit;
     let len = b.fresh_value(i64_ty());
     b.push(Stmt::Let(len, Rvalue::Load(acc)));
     if given.is_some() {
@@ -25405,6 +25467,7 @@ mod tests {
                 kind: ExceptionalKind::BoundsCheck,
             }],
             unrolled: vec![3, 5],
+            apart: Vec::new(),
             cold: false,
             exportable: false,
             available_externally: false,
@@ -25631,6 +25694,26 @@ mod tests {
             assert_eq!(function.as_ref().map(trims_at_once), Some(at_once), "{body}");
             assert!(function.iter().flat_map(|function| &function.blocks).all(|block| block.stmt_lines.is_empty()), "{body}");
             assert_eq!(run(source("mut t")).as_ref().map(trims_at_once), Some(true), "mut: {body}");
+        }
+    }
+
+    #[test]
+    fn a_binding_and_its_own_trim_are_compared_by_their_ends() {
+        for (condition, trims, asked) in [
+            ("s == s.trim()", 0, Some(hir::StrTrimKind::Both)),
+            ("s.trim_start() == s", 0, Some(hir::StrTrimKind::Start)),
+            ("s != s.trim_end()", 0, Some(hir::StrTrimKind::End)),
+            ("s == t.trim()", 1, None),
+            ("s < s.trim()", 1, None),
+            ("s.trim() == s.trim()", 2, None),
+            ("s == s.trim().trim_end()", 2, None),
+        ] {
+            let source = format!("fn run(s: str, t: str) -> bool = {condition}\nfn main() -> i32 = 0\n");
+            let program = lower(&source);
+            let run = program.fns.iter().filter(|function| function.name.as_str() == "run");
+            let values = || run.clone().flat_map(|function| &function.blocks).flat_map(|block| &block.stmts).filter_map(|stmt| if let Stmt::Let(_, value) = stmt { Some(value) } else { None });
+            assert_eq!(values().filter(|value| matches!(value, Rvalue::StrTrim { .. })).count(), trims, "{condition}");
+            assert_eq!(values().find_map(|value| if let Rvalue::StrIsTrimmed { kind, .. } = value { Some(*kind) } else { None }), asked, "{condition}");
         }
     }
 
@@ -28888,6 +28971,7 @@ fn main() -> i32 = 0
                 entry: 0,
                 exceptional_edges: Vec::new(),
                 unrolled: Vec::new(),
+                apart: Vec::new(),
                 cold: false,
                 exportable: false,
                 available_externally: false,

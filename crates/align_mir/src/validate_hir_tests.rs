@@ -8503,6 +8503,36 @@ fn hir_body_validator_accepts_builtin_display_and_hash_calls() {
 }
 
 #[test]
+fn hir_body_validator_checks_the_types_of_crc32() {
+    let checked = || {
+        checked_source_program("import std.compress\nfn main() -> i32 {\n  sum := compress.crc32(\"x\", 1)\n  return 0\n}\n")
+    };
+    assert!(body_core_metadata_is_valid(&checked()));
+    let wrong: [fn(&mut hir::Expr, &mut Vec<hir::Expr>); 4] = [
+        |_, args| args[0].ty = Ty::String,
+        |_, args| args[1].ty = Ty::Int(align_sema::IntTy { bits: 64, signed: true }),
+        |_, args| args.truncate(1),
+        |call, _| call.ty = Ty::Int(align_sema::IntTy { bits: 64, signed: false }),
+    ];
+    for change in wrong {
+        let mut program = checked();
+        let hir::Stmt::Let { init, .. } = &mut program.fns[0].body.stmts[0] else {
+            panic!("the program lost its let");
+        };
+        let hir::ExprKind::Call { args, .. } = &mut init.kind else {
+            panic!("crc32 is a call");
+        };
+        let mut args = std::mem::take(args);
+        change(init, &mut args);
+        let hir::ExprKind::Call { args: place, .. } = &mut init.kind else {
+            panic!("crc32 is a call");
+        };
+        *place = args;
+        assert!(!body_core_metadata_is_valid(&program));
+    }
+}
+
+#[test]
 fn hir_body_validator_rejects_unborrowed_builtin_string() {
     let mut program = checked_source_program(
         "fn main() -> i32 {\n  s := \"x\".clone()\n  print(s)\n  return 0\n}\n",
@@ -10626,7 +10656,7 @@ fn hir_body_validator_storage_vector_array() {
         ),
         body_unit_case("vec_literal_case", vector(2)),
     ]);
-    let pooled_elements = (0..32)
+    let pooled_elements = (0..1)
         .map(|value| body_test_expr(hir::ExprKind::Int(value), integer))
         .collect::<Vec<_>>();
     program.fns.push(body_test_function(
@@ -10639,7 +10669,7 @@ fn hir_body_validator_storage_vector_array() {
                         elem: integer,
                         pooled: true,
                     },
-                    Ty::Array(scalar, 32),
+                    Ty::Array(scalar, 1),
                 ),
             }],
             value: Some(Box::new(body_test_expr(hir::ExprKind::Unit, Ty::Unit))),
@@ -10647,7 +10677,7 @@ fn hir_body_validator_storage_vector_array() {
         vec![hir::Local {
             id: 0,
             name: "table".to_string(),
-            ty: Ty::Array(scalar, 32),
+            ty: Ty::Array(scalar, 1),
             is_mut: false,
             is_param: false,
             align: None,

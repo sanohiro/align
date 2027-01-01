@@ -1276,13 +1276,13 @@ struct constants and struct elements; in an element position — function calls,
 arrays, and references to other aggregate constants (all fail-closed). **S3 SHIPPED 2026-07-17
 (implementation-only, no language surface):** a function-local all-constant array literal binding is
 pooled into the same S1 rodata via one memcpy (LLVM elides it to a direct rodata read) when it is
-non-`mut`, non-`align(N)`, a fixed `array<T>` of a scalar, all elements fold to constants, and its
-length is ≥32 (measured crossover). The binding **keeps its fixed `array<T>` type** — the observable
+non-`mut`, non-`align(N)`, a fixed `array<T>` of a scalar, and all elements fold to constants. Every
+length gains (`impl/492-…`). The binding **keeps its fixed `array<T>` type** — the observable
 type is unchanged, so no program is re-typed or rejected (the tempting `slice<T>`-rewrite was
 rejected precisely because it would change the type and a single-pass checker cannot prove every use
 is slice-compatible). `ALIGN_CONST_POOL=off` reverts. Deferred: `mut`/`align(N)` bindings (memcpy
 template is sound but a smaller win), `str`/struct elements, and folded-*expression* elements
-(fail-closed). See `impl/13-…` §8.4 for the measured cutoff table and gates.
+(fail-closed). See `impl/13-…` §8.4 for the gates.
 Record: `draft.md` §3 (Constants) / §12, `docs/language-spec.md`, `docs/design-notes.md` (Memory model v2),
 `impl/02-frontend.md` §3, `impl/13-…` §8.4, `tests/constants_aggregate.rs`, `tests/per_unit.rs`, `tests/cache_codegen.rs`, `align_interface/tests/summary.rs`
 
@@ -1359,7 +1359,9 @@ The roadmap pairs these two as "#6", but they split cleanly by their prerequisit
     ≤16-byte fast path); the string-keyed `group_by`/`dict_encode` path (`bench/group_by_reuse`) got
     **~1.5–1.8× faster** (wyhash is a cheaper per-lookup hash than the old FxHash finalizer; the win is
     largest when the group map fits in cache and hashing dominates). Integer-key `group_by`
-    (`bench/group_by`) is untouched (its dense-id direct-index path never hashes).
+    (`bench/group_by`) is untouched (its dense-id direct-index path never hashes). Since 2027-01-01
+    (`impl/491-…`) `group_by`/`dict_encode` number texts in a table of their own in place of `WyKey`
+    and the map; only texts above 96 bytes still go through `wyhash` there.
   - **Build plan:** runtime `align_rt_hash64`/`align_rt_hash128` (`{ptr,len}` → `u64` / `{u64,u64}`),
     sema builtins `hash64`/`hash128` (like `print`/`error`), MIR rvalue + codegen call, `tests`,
     `examples/hash.align`. Record on build: `draft.md` §18.1, `docs/language-spec.md`,
@@ -3791,7 +3793,7 @@ the same convention as the external audit: **CONFIRMED** = read against the code
   `arena_alloc_rejects_negative_or_oversized_size_and_align` in `align_runtime/src/lib.rs` tests.
 
 **Perf backlog (non-blocking; recorded so none of it is re-discovered from scratch):**
-- **Top lever: no-alias information never reaches LLVM**, even though the language guarantees it (see
+- **Top lever: no-alias information never reaches LLVM** (since [plan 493](impl/493-noalias-on-parameters.md) the headers of parameters say it), even though the language guarantees it (see
   "`out` parameters + `noalias`" above). When this was looked into, the slice ABI passed `{ptr, i64}` **by value**, and there was
   no standalone pointer parameter to attach a `noalias` *attribute* to (since plan 472 there is one); the workable form is **`!alias.
   scope`/`!noalias` metadata** on the fused loop's element loads/stores. **Investigated 2026-07-02 —
@@ -3853,7 +3855,7 @@ the same convention as the external audit: **CONFIRMED** = read against the code
   in passing so it isn't "fixed" by accident. **Arena-zeroing correction (audit 2026-07-13):** the
   earlier claim that JSON missing fields make the full 64 KiB zero-fill load-bearing is stale; the
   current known-schema decoder rejects missing declared fields and writes every semantic field on
-  success. Blanket zeroing still must not simply be deleted: move a callsite to uninitialized storage
+  success. Since [plan 494](impl/494-arena-storage-without-zeros.md) no arena storage is zeroed. The rule which its callsites had to meet: move a callsite to uninitialized storage
   only after proving every semantically readable/copied/FFI/drop byte or field is initialized first,
   while unwritten capacity/padding is never covered by an initialized bulk view. Full gate in
   `impl/12-pipeline-closure-memory-io-simd-audit.md` §6.2.

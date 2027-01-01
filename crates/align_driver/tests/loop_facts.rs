@@ -18,9 +18,7 @@
 //!   * **`!tbaa`.** `align.view.header` and `align.elem` are siblings under one root, so a header
 //!     access and an element access are proven not to alias. There is exactly one element class for
 //!     every element type, so two element accesses still may alias.
-//!   * **`noalias`.** Only on a read-only `borrow` header, and only when the body has no raw pointer:
-//!     the checker lets nobody else write it during the call. A `borrow mut` header has no `readonly` companion claim, so `noalias` on it would
-//!     turn an aliasing pair of arguments into undefined behaviour instead of a diagnostic.
+//!   * **`noalias`.** Only on each borrowed header, when the body has no raw pointer (plan 493).
 //!   * **`!range !{i64 0, i64 4611686018427387904}`.** A length is non-negative by construction, and
 //!     no process maps `2^62` bytes (plan 472). It is attached to the length *load*. A view passed
 //!     by value is a pointer and a length, and the parameter of the length states the same range.
@@ -100,7 +98,7 @@ fn g1_view_header_hoisted() {
     }
 }
 
-/// The header parameter attributes. `noalias` lands on a read-only `borrow` header; `dereferenceable(16) align 8` is the header's own extent, never the buffer's.
+/// The header parameter attributes. `dereferenceable(16) align 8` is the header's own extent, never the buffer's.
 #[test]
 fn g1_borrow_header_attributes() {
     let ir = emit_llvm_with_exports(DOT, &["dot"]);
@@ -181,7 +179,7 @@ fn g1_tbaa_absent_for_header_bearing_elements() {
 }
 
 /// I3: a body that writes a view header anywhere loses the entry-block materialization of every
-/// header parameter. Only a shared `borrow` keeps `noalias`. Both shapes below compile today: a borrowed
+/// header parameter. `noalias` stays. Both shapes below compile today: a borrowed
 /// replacement through a `borrow mut` binding, and an owned struct field replacement.
 #[test]
 fn g1_header_cache_absent_when_header_written() {
@@ -211,8 +209,8 @@ fn observe(borrow xs: slice<i64>, borrow mut cur: slice<i64>) -> i64 {
         );
         assert_eq!(
             body.matches("noalias").count(),
-            usize::from(name == "observe"),
-            "[{name}] only a shared borrow states `noalias`:\n{body}"
+            match name { "replace_view" => 1, "observe" => 2, _ => 0 },
+            "[{name}] each borrowed header states `noalias`:\n{body}"
         );
         assert!(
             !body.contains("!tbaa"),
@@ -252,9 +250,8 @@ fn sums(borrow xs: slice<i64>, borrow mut log: array_builder<i64>) -> i64 {
 }
 ";
     let define = signature(&emit_llvm_with_exports(source, &["sums"]), "sums");
-    let (shared, exclusive) = define.split_once(',').expect("two parameters");
-    assert!(shared.contains("noalias"), "{define}");
-    assert!(!exclusive.contains("noalias"), "{define}");
+    let (shared, builder) = define.split_once(',').expect("two parameters");
+    assert!(shared.contains("noalias") && !builder.contains("noalias"), "{define}");
     let optimized = emit_llvm_optimized(source, &["sums"]);
     let checks = optimized.lines().filter(|line| line.contains("call") && line.contains("bounds_fail"));
     assert_eq!(checks.count(), 0, "the length is read once:\n{optimized}");
@@ -265,6 +262,16 @@ fn sums(borrow xs: slice<i64>, borrow mut log: array_builder<i64>) -> i64 {
 fn no_call_may_write_what_it_borrows() {
     let row = "Row { a: string, b: string }\n";
     let aliases = "aliases argument";
+    // `w` views another array, so each of these is found by what the other value views.
+    let chosen = |view: &'static str| (view, format!("V {{ v: slice<i64>, n: i64 }}
+fn put(borrow mut a: slice<i64>, b: slice<i64>) {{ a = b }}
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 {{ xs := [1, 2].to_array()
+  ys := [3].to_array()
+  v: slice<i64> := xs
+  w: slice<i64> := ys
+  o: Option<slice<i64>> := Some(v)
+  return g(xs, {view}) as i32 }}\n"), "moves an owner");
     for (name, source, expected) in [
         ("the owner of a field", format!("{row}fn g(borrow x: string, borrow mut r: Row) -> i64 = x.len()
 fn main() -> i32 {{ mut r := Row {{ a: \"abc\".clone(), b: \"d\".clone() }}
@@ -313,30 +320,315 @@ fn main() -> i32 { mut rs := [Row { a: \"abc\", n: 1 }, Row { a: \"d\", n: 2 }]
 fn g(borrow x: string, n: i64) -> i64 = x.len() + n
 fn main() -> i32 { mut s := \"abcd\".clone()
   return g(s, set(s)) as i32 }\n".into(), "invalidated before the enclosing operation"),
+        // Plan 493: no argument reaches what a `borrow mut` or an `out` may write.
+        ("one place twice", "fn g(borrow mut a: i64, borrow mut b: i64) { a = 1
+  b = 2 }
+fn main() -> i32 { mut x := 1
+  g(x, x)
+  return x as i32 }\n".into(), aliases),
+        ("a parameter twice", "fn g(borrow mut a: i64, borrow mut b: i64) { a = 1
+  b = 2 }
+fn both(borrow mut c: i64) { g(c, c) }
+fn main() -> i32 { mut x := 1
+  both(x)
+  return x as i32 }\n".into(), aliases),
+        ("a view by value beside its owner", "fn g(borrow mut a: array<i64>, b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut xs := [1, 2].to_array()
+  g(xs, xs[0..2])
+  return 0 }\n".into(), aliases),
+        ("a view which has a name", "fn g(borrow mut a: array<i64>, b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut xs := [1, 2].to_array()
+  s: slice<i64> := xs
+  g(xs, s)
+  return 0 }\n".into(), aliases),
+        ("a view which a function gave", "fn part(borrow xs: array<i64>) -> slice<i64> = xs[0..2]
+fn g(borrow mut a: array<i64>, b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut xs := [1, 2].to_array()
+  g(xs, part(xs))
+  return 0 }\n".into(), aliases),
+        ("a view in an option", "fn g(borrow mut a: array<i64>, b: Option<slice<i64>>) { a[0] = 1 }
+fn main() -> i32 { mut xs := [1, 2].to_array()
+  s: slice<i64> := xs
+  g(xs, Some(s))
+  return 0 }\n".into(), aliases),
+        ("a view through a function value", "fn g(borrow mut a: array<i64>, b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut xs := [1, 2].to_array()
+  h := g
+  h(xs, xs[0..2])
+  return 0 }\n".into(), aliases),
+        ("a text beside its owner", "fn g(borrow mut a: string, b: str) { a = b.clone() }
+fn main() -> i32 { mut s := \"abc\".clone()
+  g(s, s[0..2])
+  return 0 }\n".into(), aliases),
+        ("bytes beside their buffer", "fn g(borrow mut b: buffer, s: slice<u8>) { b.append(s) }
+fn main() -> i32 { mut b := buffer(4)
+  b.append(\"abc\".bytes())
+  g(b, b.bytes())
+  return 0 }\n".into(), aliases),
+        ("an output beside a record with its view", "H { v: slice<i64>, k: i64 }
+fn g(out d: slice<i64>, h: H) { d[0] = h.v[1] }
+fn main() -> i32 { mut xs := [1, 2]
+  g(xs, H { v: xs, k: 1 })
+  return 0 }\n".into(), aliases),
+        ("an output beside its owner", "fn g(out d: slice<i64>, borrow a: array<i64>) { d[0] = a[1] }
+fn main() -> i32 { mut xs := [1, 2].to_array()
+  g(xs, xs)
+  return 0 }\n".into(), aliases),
+        ("an output beside an owner which moves", "fn g(out d: slice<i64>, a: array<i64>) { d[0] = a[1] }
+fn main() -> i32 { mut xs := [1, 2].to_array()
+  g(xs, xs)
+  return 0 }\n".into(), aliases),
+        ("an output whose view was replaced", "fn g(out d: slice<i64>, a: slice<i64>) { d[0] = a[1] }
+fn main() -> i32 { mut xs := [1, 2]
+  mut ys := [3, 4]
+  mut s: slice<i64> := ys
+  s = xs
+  g(s, xs)
+  return 0 }\n".into(), aliases),
+        ("a fixed array beside its view", "fn g(borrow mut a: [i64; 2], b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut xs := [1, 2]
+  s: slice<i64> := xs
+  g(xs, s)
+  return 0 }\n".into(), aliases),
+        ("a field beside its view", "K { q: [i64; 2], z: i64 }
+fn g(borrow mut a: [i64; 2], b: slice<i64>) { a[0] = b[1] }
+fn main() -> i32 { mut k := K { q: [1, 2], z: 1 }
+  g(k.q, k.q[0..2])
+  return 0 }\n".into(), aliases),
+        // A view does not outlive its owner, which the callee may free.
+        ("an owner which moves beside its view", "fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  return g(xs, xs[0..2]) as i32 }\n".into(), "moves an owner"),
+        ("a view before its owner, in a record", "H { v: str, k: i64 }
+fn g(h: H, a: string) -> i64 = a.len() + h.v.len()
+fn main() -> i32 { s := \"abc\".clone()
+  return g(H { v: s, k: 1 }, s) as i32 }\n".into(), "moves an owner"),
+        ("one of two owners", "fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  ys := [3].to_array()
+  return g(if ys.len() > 1 { xs } else { ys }, xs[0..2]) as i32 }\n".into(), "moves an owner"),
+        ("an element which its array owns", "fn g(a: array<string>, b: str) -> i64 = a.len() + b.len()
+fn main() -> i32 { mut all: array_builder<string> := array_builder()
+  all.push(\"ab\".clone())
+  xs := all.build()
+  return g(xs, xs[0]) as i32 }\n".into(), "moves an owner"),
+        ("a record with an array and a view of it", "R { a: array<i64>, v: slice<i64> }
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  r := R { a: xs, v: xs[0..1] }
+  return g(r.a, r.v) as i32 }\n".into(), "moves an owner"),
+        chosen("if xs.len() > 1 { w } else { v }"),
+        chosen("match o { Some(k) => k, None => w }"),
+        chosen("o else { w }"),
+        chosen("{ k := v\n k[0..1] }"),
+        chosen("{ mut k := w\n k = v\n k }"),
+        chosen("{ mut k := w\n put(k, v)\n k }"),
+        chosen("{ mut k := [V { v: w, n: 1 }, V { v: w, n: 1 }]\n k[0].v = v\n k[0].v }"),
+        ("a view which an argument before it assigned", "fn g(n: i64, a: array<i64>, b: slice<i64>) -> i64 = n + a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  ys := [3].to_array()
+  mut w: slice<i64> := ys
+  return g({ w = xs
+    1 }, xs, w) as i32 }\n".into(), "moves an owner"),
+        ("an owner which moves through a name", "fn g(b: slice<i64>, a: array<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  return g(xs[0..1], { a := xs
+    a }) as i32 }\n".into(), "moves an owner"),
+        ("an array and an element which views it in one record", "V { v: slice<i64>, n: i64 }
+R { a: array<i64>, vs: [V; 2] }
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  v := xs[0..1]
+  r := R { a: xs, vs: [V { v: v, n: 1 }, V { v: v, n: 1 }] }
+  return g(r.a, r.vs[0].v) as i32 }\n".into(), "moves an owner"),
+        ("the same with an array on the heap", "V { v: slice<i64>, n: i64 }
+R { a: array<i64>, vs: array<V> }
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn main() -> i32 { xs := [1, 2].to_array()
+  v := xs[0..1]
+  r := R { a: xs, vs: [V { v: v, n: 1 }].to_array() }
+  return g(r.a, r.vs[0].v) as i32 }\n".into(), "moves an owner"),
+        // The other side of it, an error, is in `a_call_takes_an_owner_beside_what_it_does_not_own`.
+        ("the value of a result behind else", "E { Text(str), Fixed }\nfn g(a: string, b: str) -> i64 = a.len() + b.len()\nfn main() -> i32 {\n  t := \"abc\".clone()\n  r: Result<str, E> := Ok(t[0..3])\n  return g(t, r else \"z\") as i32 }\n".into(), "moves an owner"),
+        ("a text which an element got", "fn g(a: string, b: str) -> i64 = a.len() + b.len()
+fn main() -> i32 { s := \"abc\".clone()
+  v := s[0..2]
+  return g(s, { mut k := [\"z\", \"y\"]
+    k[0] = v
+    k[0] }) as i32 }\n".into(), "moves an owner"),
     ] {
         let diagnostics = check_diagnostics("loop-facts-borrowed-write", &source);
         assert!(diagnostics.contains(expected), "{name}:\n{diagnostics}");
     }
 }
 
-/// `noalias` is never stated for a writable header, and `readonly` never is either. The structural
+/// Plan 493: elements never say `noalias`, since the checker overlooks some calls in which two arguments reach the same
+/// ones. Each call below is one of them, and `a[0]` changes while the loop runs. A checker which rejects one may drop it.
+#[test]
+fn elements_which_two_arguments_reach_state_no_noalias() {
+    let twice = "\
+H { v: slice<i64>, n: i64 }
+fn twice(out d: slice<i64>, a: slice<i64>) -> i64 {
+  mut t := 0
+  mut i := 0
+  loop { if i >= 8 { break }
+    d[0] = d[0] + a[0]
+    t = t + a[0]
+    i = i + 1 }
+  return t
+}
+fn between(borrow mut xs: array<i64>, v: slice<i64>) -> i64 = twice(xs, v)
+fn fixed(borrow mut d: [i64; 2], b: slice<i64>) { d[0] = b[0] }
+fn columns(borrow mut d: soa<Q>, b: slice<i64>) { d[0].x = b[0] }
+fn header(borrow mut d: array<i64>, borrow b: slice<i64>) { d[0] = b[0] }
+Q { x: i64, y: i64 }
+";
+    let cases = [("twice", 0), ("between", 1), ("fixed", 0), ("columns", 1), ("header", 2)];
+    let ir = emit_llvm_with_exports(twice, &cases.map(|(name, _)| name));
+    for (name, count) in cases {
+        let define = signature(&ir, name);
+        assert_eq!(define.matches("noalias").count(), count, "{define}");
+    }
+    let calls = "\
+fn main() -> i32 {
+  arena {
+    mut xs := [1, 2].to_array()
+    print(between(xs, xs[0..2]))
+  }
+  arena {
+    mut xs := [1, 2].to_array()
+    h := H { v: xs, n: 1 }
+    print(twice(xs, h.v))
+  }
+  return 0
+}
+";
+    if cc_available() {
+        let output = build_and_run("loop-facts-two-reach", &format!("{twice}{calls}"));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "510\n510\n");
+    }
+}
+
+/// Plan 493: a loop which writes through a `borrow mut` or an `out` is in vectors.
+#[test]
+fn loops_which_write_through_parameters_keep_what_they_read() {
+    let body = "{
+  mut k := 0
+  loop {
+    if k >= 32 { break }
+    x := xs[k]
+    mut m := 0
+    loop {
+      if m >= 32 { break }
+      d[m] = d[m] + x * ys[k * 32 + m]
+      m = m + 1
+    }
+    k = k + 1
+  }
+}";
+    for to in ["borrow mut d: array<f64>", "borrow mut d: slice<f64>", "out d: slice<f64>"] {
+        let source = format!("pub fn add({to}, xs: slice<f64>, ys: slice<f64>) {body}\n");
+        let ir = emit_llvm_optimized(&source, &["add"]);
+        assert!(ir.contains(" x double>"), "{to}: no vectors:\n{ir}");
+    }
+}
+
+/// What an owner which moves does not free may go beside it: another field, what its elements view, a number of it.
+#[test]
+fn a_call_takes_an_owner_beside_what_it_does_not_own() {
+    let source = "\
+R { a: array<i64>, b: array<i64> }
+fn g(a: array<i64>, b: slice<i64>) -> i64 = a[0] + b[0]
+fn words(a: array<str>, b: str) -> i64 = a.len() + b.len()
+fn sized(a: array<i64>, n: i64, x: i64) -> i64 = a[0] + n + x
+fn fill(borrow mut a: [i64; 2], x: i64) { a[0] = x }
+N { a: array<i64>, q: [i64; 2], name: str }
+fn named(a: array<i64>, n: str) -> i64 = a[0] + n.len()
+fn first(borrow mut a: [str; 2], n: str) { a[0] = n }
+P { name: str, n: i64 }
+O { a: array<i64>, o: Option<str> }
+fn held(a: array<i64>, o: Option<str>) -> i64 = a[0]
+fn put(borrow mut a: array<i64>, b: slice<i64>) { a[0] = b[0] }
+S { a: buffer, b: buffer }
+fn copy(borrow a: slice<u8>, borrow mut b: slice<u8>) { b[0] = a[0] }
+fn among(a: array<P>, b: str) -> i64 = a[0].n + b.len()
+fn copied(borrow mut two: S) {
+  from := two.a.bytes()
+  mut to := two.b.bytes()
+  copy(from, to)
+}
+fn row(a: array<P>, p: P) -> i64 = a[0].n + p.n + p.name.len()
+ViewError { Text(str), Fixed }
+fn taken(a: string, b: str) -> i64 = a.len() + b.len()
+fn main() -> i32 {
+  r := R { a: [1].to_array(), b: [2].to_array() }
+  print(g(r.a, r.b))
+  t := \"a b\".clone()
+  ws := t.split(\" \").to_array()
+  print(words(ws, t))
+  xs := [4, 5].to_array()
+  print(sized(xs, xs.len(), xs[1]))
+  n := N { a: [1].to_array(), q: [1, 2], name: \"abc\" }
+  print(named(n.a, n.name))
+  mut q := [\"a\", \"bc\"]
+  first(q, q[1])
+  print(q[0])
+  o := O { a: [7].to_array(), o: Some(\"x\") }
+  print(held(o.a, o.o))
+  rs := [P { name: \"a\", n: 1 }, P { name: \"b\", n: 2 }].to_array()
+  print(row(rs, rs[1]))
+  ks := [8].to_array()
+  ls := [9].to_array()
+  print(g(ks, { upto := ks.len()
+    ls[0..upto] }))
+  // The length of a view of what moves.
+  ms := [3].to_array()
+  print(g(ms, { k := ms[0..1]
+    ls[0..k.len()] }))
+  mut us := [6].to_array()
+  some: Option<slice<i64>> := Some(us[0..1])
+  put(us, match some { Some(k) => ls[0..k.len()], None => ls[0..1] })
+  print(us[0])
+  mut two := S { a: buffer.filled(2, 1 as u8), b: buffer.filled(2, 2 as u8) }
+  copied(two)
+  // An element which views something else than its array, as one of several values.
+  ns := [P { name: \"ab\", n: 1 }].to_array()
+  print(among(ns, if us[0] == 9 { ns[0].name } else { \"z\" }))
+  os := [P { name: \"ab\", n: 1 }].to_array()
+  print(among(os, match Some(1) { Some(k) => os[0].name, None => \"z\" }))
+  ps := [P { name: \"ab\", n: 1 }].to_array()
+  lost: Option<str> := None
+  t2 := \"abc\".clone()
+  print(among(ps, lost else { ps[0].name }))
+  // An error which views the owner is dropped by `else`.
+  failed: Result<str, ViewError> := Err(ViewError.Text(t2[0..3]))
+  print(taken(t2, failed else \"z\"))
+  print(two.b.bytes()[0])
+  mut ys := [1, 2]
+  fill(ys, ys[1])
+  print(ys[0])
+  return 0
+}
+";
+    if cc_available() {
+        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n12\n9\n3\n3\n3\n4\n1\n2\n");
+    }
+}
+
+/// `readonly` is never stated for a writable header. The structural
 /// facts (`nonnull dereferenceable(16) align 8`) are stated for both borrowed modes — 1079 §1
 /// records that a `borrow mut` header carried no parameter attribute at all.
 #[test]
-fn g1_noalias_absent_on_mutable_headers() {
+fn g1_mutable_header_attributes() {
     let source = "fn observe_mut(borrow mut xs: slice<i64>) -> i64 = xs.len()\n";
     let ir = emit_llvm_with_exports(source, &["observe_mut"]);
     let define = signature(&ir, "observe_mut");
-    for attribute in ["nonnull", "dereferenceable(16)", "align 8"] {
+    for attribute in ["noalias", "nonnull", "dereferenceable(16)", "align 8"] {
         assert!(
             define.contains(attribute),
             "a `borrow mut` header states `{attribute}`:\n{define}"
         );
     }
-    assert!(
-        !define.contains("noalias"),
-        "a writable header never states `noalias`:\n{define}"
-    );
     assert!(
         !define.contains("readonly"),
         "a writable header is not read-only:\n{define}"
@@ -646,9 +938,8 @@ fn g1_len_range_is_not_stated_for_a_non_length_header_field() {
     );
 }
 
-/// Two views of the same buffer stay correct. `noalias` lands only on read-only headers
-/// which nothing writes during the call, so passing one place as two `borrow` arguments cannot be made
-/// unsound by it. This owner is executable, not
+/// Two views of the same buffer stay correct. Nobody may write what they address during the call, and
+/// `noalias` says nothing about memory which is only read. This owner is executable, not
 /// IR-shape: it runs the aliasing calls and checks the values.
 #[test]
 fn g1_two_views_of_one_buffer_stay_correct() {
@@ -679,8 +970,7 @@ fn main() -> i32 {
 }
 
 /// The other half of the same cell: an aliasing `borrow`/`borrow mut` pair never reaches codegen at
-/// all — sema rejects it — so `noalias` is not what makes that shape sound, and widening it to a
-/// writable header would buy nothing while costing the diagnostic.
+/// all, because sema rejects it. `noalias` on both rests on that.
 #[test]
 fn g1_aliasing_exclusive_view_pair_is_still_rejected() {
     let source = "\

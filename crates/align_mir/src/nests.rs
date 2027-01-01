@@ -21,7 +21,7 @@ use crate::loop_facts::{
     Analysis, Cfg, Guard, LOOP_FACTS_VERSION_BUDGET, LoopShape, Plan, Preheader, direct_statement_slots, i64_ty, int, is_call, isolated_array_constructors,
     same_operand, successors,
 };
-use crate::{BlockId, Const, Function, Operand, Rvalue, Slot, Stmt, Term, ValueId};
+use crate::{Apart, BlockId, Const, Function, Operand, Rvalue, Slot, Stmt, Term, ValueId};
 
 /// The most statements in front of the loop, and the most steps to find them.
 const FRONT_BUDGET: usize = 128;
@@ -251,6 +251,7 @@ fn written_slots(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
             | Rvalue::BuilderBytes(_)
             | Rvalue::StrPredicate { .. }
             | Rvalue::StrTrim { .. }
+            | Rvalue::StrIsTrimmed { .. }
             | Rvalue::Utf8Valid { .. },
         ) => Some(Vec::new()),
         // The elements of what the slot points to, and not where or how many they are.
@@ -262,7 +263,7 @@ fn written_slots(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
 }
 
 /// The same for a statement which stays where it is. `None` if nothing is known of it.
-fn written_in_place(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
+pub(crate) fn written_in_place(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
     match stmt {
         // It marks a place, and does nothing.
         Stmt::BorrowedElementReservation { .. } => Some(Vec::new()),
@@ -343,13 +344,14 @@ pub(crate) fn plan(
         let mut front = Front::new(&region, Some(size))?;
         let proved = guards.iter().all(|guard| front.prove(guard).is_some());
         if proved && front.out.stmts.len() <= FRONT_BUDGET {
-            found = Some((front.out, front.conditions));
+            let apart = front.set_apart(views_to_set_apart(&region, &blocks));
+            found = Some((front.out, front.conditions, apart));
         }
         if found.is_some() || !front.too_large {
             break;
         }
     }
-    let (mut preheader, conditions) = found?;
+    let (mut preheader, conditions, apart) = found?;
     let admit = preheader.all(conditions);
     Some(Plan {
         body: blocks,
@@ -359,7 +361,54 @@ pub(crate) fn plan(
         budget_used,
         counted: None,
         extents: Vec::new(),
+        apart,
     })
+}
+
+/// The most views of which a test in front of a loop asks whether they are apart. It asks for each pair with a written one.
+const VIEWS: usize = 6;
+
+/// The views from which the loop reads numbers, and to which it writes them, with whether it does. Only those which are the same for as
+/// long as the function runs: LLVM may compare two rounds of a loop around this one, where another view would be another
+/// place.
+fn views_to_set_apart(region: &Region<'_>, blocks: &[BlockId]) -> Vec<(Slot, Operand, bool)> {
+    let Region { function, analysis, .. } = region;
+    // LLVM asks by itself in front of an innermost loop, and does not for a short one.
+    if !region.loops.iter().any(|shape| shape.header != region.header && region.body.contains(&shape.header)) {
+        return Vec::new();
+    }
+    let mut views: Vec<(Slot, Operand, bool)> = Vec::new();
+    let mut add = |view: &Operand, written: bool| {
+        let slot = match view {
+            Operand::BorrowedPlace(place) if place.path.is_empty() => place.slot,
+            _ => match analysis.def(view) {
+                Some((_, _, Rvalue::Load(slot))) => *slot,
+                _ => return,
+            },
+        };
+        let holds_numbers = matches!(function.slots.get(slot as usize), Some(Ty::Slice(element) | Ty::DynArray(element))
+            if matches!(align_sema::scalar_to_ty(*element), Ty::Int(_) | Ty::Float(_) | Ty::Bool | Ty::Char));
+        match views.iter_mut().find(|(other, ..)| *other == slot) {
+            Some((_, _, is_written)) => *is_written |= written,
+            None if holds_numbers => views.push((slot, view.clone(), written)),
+            None => {}
+        }
+    };
+    for stmt in blocks.iter().flat_map(|block| &function.blocks[*block as usize].stmts) {
+        match stmt {
+            Stmt::Let(_, Rvalue::SliceIndex(view, _)) => add(view, false),
+            Stmt::PtrStore(pointer, ..) => {
+                if let Some((_, _, Rvalue::SlicePtr(view))) = analysis.def(pointer) {
+                    add(view, true);
+                }
+            }
+            _ => {}
+        }
+    }
+    // What is behind the loop may be among the blocks, with views which are not there yet where the test is.
+    views.retain(|(slot, ..)| region.is_fixed(*slot) && region.is_fixed_in_the_function(*slot));
+    let is_of_use = views.len() > 1 && views.len() <= VIEWS && views.iter().any(|(_, _, written)| *written);
+    if is_of_use { views } else { Vec::new() }
 }
 
 /// The checks of a loop which are right whatever is in front of it, but for those in `known`. The loop stays where it is, so
@@ -569,6 +618,16 @@ impl<'a> Region<'a> {
     /// Whether the slot has one value as long as the loop runs, and has it before.
     fn is_fixed(&self, slot: Slot) -> bool {
         !self.writes.contains_key(&slot) && !self.may_be_written_by_a_call(slot) && self.has_value_before(slot)
+    }
+
+    /// Whether nothing writes the slot but one statement outside of every loop, so that all rounds of a loop see one value.
+    fn is_fixed_in_the_function(&self, slot: Slot) -> bool {
+        let all = self.analysis.writes();
+        let in_a_loop = |block: BlockId| self.loops.iter().any(|shape| shape.body.contains(&block));
+        let calls = || all.calls.iter().any(|(block, _)| !matches!(self.function.blocks[*block as usize].term, Term::Unreachable));
+        all.unknown.is_empty()
+            && all.slots.get(&slot).is_none_or(|writes| matches!(writes[..], [(block, _)] if !in_a_loop(block)))
+            && !(self.lent.contains(&slot) && calls())
     }
 
     fn may_be_written_by_a_call(&self, slot: Slot) -> bool {
@@ -956,6 +1015,28 @@ impl<'a, 'r> Front<'a, 'r> {
         if !self.conditions.iter().any(|condition| same_operand(condition, &holds)) {
             self.conditions.push(holds);
         }
+    }
+
+    /// Ask that no element of a written view is one of another view.
+    fn set_apart(&mut self, views: Vec<(Slot, Operand, bool)>) -> Option<Apart> {
+        let mut before = Vec::new();
+        for (slot, view, written) in &views {
+            let view = match view {
+                Operand::Value(_) => self.emit(self.region.function.slots[*slot as usize], Rvalue::Load(*slot)),
+                place => place.clone(),
+            };
+            before.push((view, *written));
+        }
+        for (number, (a, a_written)) in before.iter().enumerate() {
+            for (b, b_written) in &before[number + 1..] {
+                if *a_written || *b_written {
+                    let holds = self.out.emit(Ty::Bool, Rvalue::ViewsApart(a.clone(), b.clone()));
+                    self.conditions.push(holds);
+                }
+            }
+        }
+        let of = |written: bool| views.iter().filter(|view| view.2 == written).map(|view| view.0).collect();
+        (!views.is_empty()).then(|| Apart { front: self.region.header, blocks: self.region.body.iter().copied().collect(), written: of(true), read: of(false) })
     }
 
     fn demand_natural(&mut self, bound: &Bound) -> Option<Bound> {

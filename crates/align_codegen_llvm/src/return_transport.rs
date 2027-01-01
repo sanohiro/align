@@ -1123,7 +1123,7 @@ next:
   call void @fill(ptr %r)
   %v = load %Big, ptr %r, align 8
   store %Big %v, ptr %to, align 8
-  call void @other()", &["memmove"]),
+  call void @other()", &["memcpy"]),
             ("written_in_another_block", "%Big", "%v = load %Big, ptr %from, align 8
   %c = icmp eq ptr %from, %to
   br i1 %c, label %change, label %next
@@ -1213,6 +1213,30 @@ right:
   store %Lanes %v, ptr %to, align 8", &[]),
             ("short", "[8 x i64]", "%v = load [8 x i64], ptr %from, align 8
   store [8 x i64] %v, ptr %to, align 8", &[]),
+            ("many_fields", "%Many", "%v = load %Many, ptr %from, align 8
+  store %Many %v, ptr %to, align 8", &["memmove"]),
+            ("many_fields_into_fresh_memory", "%Many", "%r = call ptr @region()
+  %v = load %Many, ptr %from, align 8
+  store %Many %v, ptr %r, align 8
+  call void @keep(ptr %r)", &["memcpy"]),
+            ("many_fields_which_change", "%Many", "%v = load %Many, ptr %from, align 8
+  call void @fill(ptr %from)
+  store %Many %v, ptr %to, align 8", &[]),
+            ("many_fields_read_too", "%Nested", "%v = load %Nested, ptr %from, align 8
+  %part = extractvalue %Nested %v, 1, 2
+  store i8 %part, ptr %slot, align 1
+  store %Nested %v, ptr %to, align 8", &["memmove"]),
+            ("four_fields", "%Few", "%v = load %Few, ptr %from, align 8
+  store %Few %v, ptr %to, align 8", &[]),
+            ("many_fields_of_a_slot", "%Many", "%small = alloca %Many, align 8
+  call void @fill(ptr %small)
+  %v = load %Many, ptr %small, align 8
+  store %Many %v, ptr %to, align 8", &[]),
+            ("many_fields_read_from_a_slot", "%Many", "%small = alloca %Many, align 8
+  %v = load %Many, ptr %from, align 8
+  store %Many %v, ptr %small, align 8
+  %part = load i64, ptr %small, align 8
+  store i64 %part, ptr %to, align 8", &[]),
         ];
         let tm = target()?;
         for (name, ty, body, expected) in cases {
@@ -1223,6 +1247,9 @@ right:
                     "{BIG}
 %Union = type {{ i8, {{ [0 x i64], [9 x <8 x i8>] }} }}
 %Lanes = type {{ i8, {{ [0 x i64], [9 x i64] }} }}
+%Many = type {{ i64, i32, i16, i8, i8 }}
+%Few = type {{ i64, i8, i64, i8 }}
+%Nested = type {{ i64, [8 x i8] }}
 declare void @fill(ptr captures(none))
 declare void @keep(ptr)
 declare void @look(ptr readonly captures(none))

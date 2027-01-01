@@ -4176,7 +4176,7 @@ impl<'a> BodyValidator<'a> {
         !local.is_mut
             && !local.is_param
             && local.align.is_none()
-            && length >= BODY_CONST_POOL_MIN_ELEMS
+            && length != 0
             && matches!(
                 scalar,
                 Scalar::Int(_) | Scalar::Float(_) | Scalar::Bool | Scalar::Char
@@ -7880,6 +7880,23 @@ impl<'a> BodyValidator<'a> {
                         return None;
                     }
                     return Some((expression.ty, flow.falls, flow.breaks));
+                }
+                if func == align_sema::CRC32 {
+                    let u32_ty = Ty::Int(align_sema::IntTy { bits: 32, signed: false });
+                    let u8_scalar = Scalar::Int(align_sema::IntTy { bits: 8, signed: false });
+                    let flows = self.expr_flows(args)?;
+                    let [data, previous] = flows.as_slice() else {
+                        return None;
+                    };
+                    if !type_args.is_empty()
+                        || !(data.ty == Ty::Str || data.ty == Ty::Slice(u8_scalar))
+                        || previous.ty != u32_ty
+                        || expression.ty != u32_ty
+                    {
+                        return None;
+                    }
+                    let (falls, breaks) = strict_flow(&flows);
+                    return Some((u32_ty, falls, breaks));
                 }
                 let sig = self.resolve_signature(func)?;
                 if func == "pkg.db.internal.resource$new_stmt_state"
@@ -14488,8 +14505,6 @@ fn scalar_numeric(ty: Ty) -> bool {
 fn valid_vector_lanes(lanes: u32) -> bool {
     matches!(lanes, 2 | 4 | 8 | 16)
 }
-
-const BODY_CONST_POOL_MIN_ELEMS: u32 = 32;
 
 fn valid_vector_scalar(scalar: Scalar) -> bool {
     matches!(scalar, Scalar::Int(integer) if valid_int(integer.bits))
