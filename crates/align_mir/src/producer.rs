@@ -7365,6 +7365,7 @@ impl<'a> XmlAccessAnalyzer<'a> {
             | Rvalue::SlicePtr(..)
             | Rvalue::ViewsApart(..)
             | Rvalue::StrPredicate { .. }
+            | Rvalue::StrIsTrimmed { .. }
             | Rvalue::BuilderWriteStr(..)
             | Rvalue::BuilderWriteInt(..)
             | Rvalue::BuilderWriteBool(..)

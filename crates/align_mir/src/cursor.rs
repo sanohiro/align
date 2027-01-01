@@ -218,6 +218,7 @@ pub(crate) fn named_slots(stmt: &Stmt) -> Option<Vec<Slot>> {
         | Rvalue::StrSplit { source: _, separator: _ }
         | Rvalue::StrPredicate { kind: _, haystack: _, needle: _ }
         | Rvalue::StrTrim { kind: _, recv: _ }
+        | Rvalue::StrIsTrimmed { kind: _, recv: _ }
         | Rvalue::Utf8Valid { data: _ }
         | Rvalue::JsonDocKind { doc: _ }
         | Rvalue::JsonDocLen { doc: _ }

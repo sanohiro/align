@@ -52,6 +52,7 @@ mod group_source;
 mod group_backing;
 mod json_encode;
 mod late_trims;
+mod own_trim;
 pub use json_encode::json_encode_sequence_is_valid;
 pub mod print;
 pub mod producer;
@@ -1523,6 +1524,11 @@ pub enum Rvalue {
     /// the receiver with ASCII whitespace stripped from one or both ends. Pure read, no allocation;
     /// the result aliases the receiver's bytes.
     StrTrim {
+        kind: hir::StrTrimKind,
+        recv: Operand,
+    },
+    /// Whether that trim keeps the whole receiver, which is what `s == s.trim()` asks. Reads at most the two ends.
+    StrIsTrimmed {
         kind: hir::StrTrimKind,
         recv: Operand,
     },
@@ -8474,7 +8480,8 @@ fn expression_uses_eager_worklist(e: &hir::Expr) -> bool {
             // its recursive dispatcher so neither sibling can be pre-lowered out of source order.
             false
         }
-        hir::ExprKind::Binary { op, .. } => !matches!(op, BinOp::And | BinOp::Or),
+        // The same for a comparison which needs no trim.
+        hir::ExprKind::Binary { op, lhs, rhs, .. } => !matches!(op, BinOp::And | BinOp::Or) && own_trim::ends(*op, lhs, rhs).is_none(),
         hir::ExprKind::IntArith { .. }
         | hir::ExprKind::MathOp { .. }
         | hir::ExprKind::RawLoad { .. }
@@ -10167,6 +10174,9 @@ fn lower_expr_recursive(b: &mut Builder, e: &hir::Expr) -> Operand {
                 if let Some(contracted) = lower_contracted_binary(b, e, *op, lhs, rhs, *float_mode)
                 {
                     return contracted;
+                }
+                if let Some(same) = own_trim::lower(b, *op, lhs, rhs) {
+                    return same;
                 }
                 lower_required_binding!(b, l = lower_expr(b, lhs), Operand::Const(Const::Unit));
                 lower_required_binding!(b, r = lower_expr(b, rhs), Operand::Const(Const::Unit));
@@ -25682,6 +25692,26 @@ mod tests {
             assert_eq!(function.as_ref().map(trims_at_once), Some(at_once), "{body}");
             assert!(function.iter().flat_map(|function| &function.blocks).all(|block| block.stmt_lines.is_empty()), "{body}");
             assert_eq!(run(source("mut t")).as_ref().map(trims_at_once), Some(true), "mut: {body}");
+        }
+    }
+
+    #[test]
+    fn a_binding_and_its_own_trim_are_compared_by_their_ends() {
+        for (condition, trims, asked) in [
+            ("s == s.trim()", 0, Some(hir::StrTrimKind::Both)),
+            ("s.trim_start() == s", 0, Some(hir::StrTrimKind::Start)),
+            ("s != s.trim_end()", 0, Some(hir::StrTrimKind::End)),
+            ("s == t.trim()", 1, None),
+            ("s < s.trim()", 1, None),
+            ("s.trim() == s.trim()", 2, None),
+            ("s == s.trim().trim_end()", 2, None),
+        ] {
+            let source = format!("fn run(s: str, t: str) -> bool = {condition}\nfn main() -> i32 = 0\n");
+            let program = lower(&source);
+            let run = program.fns.iter().filter(|function| function.name.as_str() == "run");
+            let values = || run.clone().flat_map(|function| &function.blocks).flat_map(|block| &block.stmts).filter_map(|stmt| if let Stmt::Let(_, value) = stmt { Some(value) } else { None });
+            assert_eq!(values().filter(|value| matches!(value, Rvalue::StrTrim { .. })).count(), trims, "{condition}");
+            assert_eq!(values().find_map(|value| if let Rvalue::StrIsTrimmed { kind, .. } = value { Some(*kind) } else { None }), asked, "{condition}");
         }
     }
 

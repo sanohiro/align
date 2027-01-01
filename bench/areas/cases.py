@@ -554,6 +554,7 @@ case(TEXT, 'compare', 'ws:str', """{
   return c
 }""", None, 'let mut c = 0; for i in 1..ws.len() { if ws[i] < ws[i - 1] { c += 1 } if ws[i] == ws[i - 1] { c += 1 } } c')
 case(TEXT, 'trim', 'ws:str', '= ws.map(fn w { w.trim().len() }).sum()', None, "ws.iter().map(|w| w.trim_matches(|c: char| c.is_ascii_whitespace()).len() as i64).sum()")
+case(TEXT, 'own_trim', 'ws:str', '= ws.where(fn w { w == w.trim() }).count()', None, "ws.iter().filter(|w| **w == w.trim_matches(|c: char| c.is_ascii_whitespace())).count() as i64")
 case(TEXT, 'clone', 'ws:str', """{
   mut c := 0
   mut i := 0

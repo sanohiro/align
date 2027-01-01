@@ -16861,25 +16861,62 @@ fn str_subview(s: &[u8]) -> AlignStr {
     AlignStr { ptr: s.as_ptr(), len: s.len() as i64 }
 }
 
-/// The count of ASCII whitespace at the beginning. Indentation is mostly spaces and its depth changes
-/// from line to line, so eight bytes are looked at in one step instead of a branch for each.
+/// The count of spaces at the beginning, or nothing where other whitespace is behind them.
+/// Indentation is mostly spaces and its depth changes from line to line, so eight bytes are looked at
+/// in one step instead of a branch for each. A text of less than eight is one word too, with zeros
+/// behind it, which are no whitespace.
 #[inline(always)]
-fn ascii_space_before(bytes: &[u8]) -> usize {
-    let mut at = 0;
-    while let Some(head) = bytes[at..].first_chunk::<8>() {
-        // The first byte is the low byte on every host.
-        let diff = u64::from_le_bytes(*head) ^ u64::from_le_bytes([b' '; 8]);
-        if diff != 0 {
-            let spaces = (diff.trailing_zeros() / 8) as usize;
-            at += spaces;
-            if !head[spaces].is_ascii_whitespace() {
-                return at;
-            }
-            break;
+fn spaces_before(bytes: &[u8]) -> Option<usize> {
+    let (mut at, mut rest) = (0, bytes);
+    // The first byte is the low byte on every host.
+    let word = loop {
+        let Some((head, behind)) = rest.split_first_chunk::<8>() else { break short_word(rest) };
+        let word = u64::from_le_bytes(*head);
+        if word != SPACES {
+            break word;
         }
-        at += 8;
+        (at, rest) = (at + 8, behind);
+    };
+    // A short word has a zero behind the text, so there is a byte which is no space.
+    let spaces = (word ^ SPACES).trailing_zeros() & 56;
+    let other = matches!((word >> spaces) as u8, b'\t' | b'\n' | b'\x0c' | b'\r');
+    (!other).then_some(at + (spaces / 8) as usize)
+}
+
+const SPACES: u64 = u64::from_le_bytes([b' '; 8]);
+
+/// Up to seven bytes as the low bytes of a word, with zeros above them.
+#[inline(always)]
+fn short_word(bytes: &[u8]) -> u64 {
+    if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+        let behind = (bytes.len() - 4) as u32 * 8;
+        return u64::from(u32::from_le_bytes(*first)) | u64::from(u32::from_le_bytes(*last)) << (behind & 31);
     }
-    at + bytes[at..].iter().take_while(|byte| byte.is_ascii_whitespace()).count()
+    // One to three bytes: the first, the middle and the last are all of them.
+    let [first, .., last] = bytes else { return bytes.first().map_or(0, |&byte| u64::from(byte)) };
+    let middle = bytes.len() / 2;
+    u64::from(*first) | u64::from(bytes[middle]) << (middle * 8) | u64::from(*last) << ((bytes.len() - 1) * 8)
+}
+
+/// [`align_rt_str_trim_start`] of a text with tabs or line feeds among the spaces. Apart and with the
+/// C convention, so that the entries need no frame for it.
+///
+/// # Safety
+/// `ptr`/`len` must describe a valid byte range for the call.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn trim_start_of_all(ptr: *const u8, len: usize) -> AlignStr {
+    str_subview(unsafe { core::slice::from_raw_parts(ptr, len) }.trim_ascii_start())
+}
+
+/// The same for [`align_rt_str_trim`].
+///
+/// # Safety
+/// As there.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn trim_of_all(ptr: *const u8, len: usize) -> AlignStr {
+    str_subview(unsafe { core::slice::from_raw_parts(ptr, len) }.trim_ascii())
 }
 
 /// `s.trim()` (M5, `core.string`) — return a borrowed sub-`str` `{ptr,len}` of `s` with leading
@@ -16896,7 +16933,13 @@ pub unsafe extern "C" fn align_rt_str_trim(ptr: *const u8, len: i64) -> AlignStr
         return AlignStr { ptr, len: 0 };
     }
     let bytes = unsafe { safe_slice(ptr, len) };
-    str_subview(bytes[ascii_space_before(bytes)..].trim_ascii_end())
+    // SAFETY: the parts of a slice, and a count of its bytes. A check would need a frame.
+    unsafe {
+        match spaces_before(bytes) {
+            Some(spaces) => str_subview(bytes.get_unchecked(spaces..).trim_ascii_end()),
+            None => trim_of_all(bytes.as_ptr(), bytes.len()),
+        }
+    }
 }
 
 /// `s.trim_start()` (M5, `core.string`) — borrowed sub-`str` with leading ASCII whitespace removed
@@ -16910,7 +16953,13 @@ pub unsafe extern "C" fn align_rt_str_trim_start(ptr: *const u8, len: i64) -> Al
         return AlignStr { ptr, len: 0 };
     }
     let bytes = unsafe { safe_slice(ptr, len) };
-    str_subview(&bytes[ascii_space_before(bytes)..])
+    // SAFETY: as in `align_rt_str_trim`.
+    unsafe {
+        match spaces_before(bytes) {
+            Some(spaces) => str_subview(bytes.get_unchecked(spaces..)),
+            None => trim_start_of_all(bytes.as_ptr(), bytes.len()),
+        }
+    }
 }
 
 /// `s.trim_end()` (M5, `core.string`) — borrowed sub-`str` with trailing ASCII whitespace removed

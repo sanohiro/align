@@ -2789,6 +2789,44 @@ fn str_trim_edge_cases() {
     assert_eq!(out.status.code(), Some(7));
 }
 
+/// A binding compared with its own trim is asked for the bytes at its ends (plan 501). `same` compares the same two texts
+/// byte by byte. Every ASCII byte is at either end, alone, and around another one.
+#[test]
+fn str_equal_to_its_own_trim() {
+    if !backend_available() {
+        return;
+    }
+    let src = r#"fn same(a: str, b: str) -> bool = a == b
+fn wrong(text: str) -> i64 {
+  mut count := 0
+  if (text == text.trim_start()) != same(text, text.trim_start()) { count = count + 1 }
+  if (text.trim_end() == text) != same(text, text.trim_end()) { count = count + 1 }
+  if (text == text.trim()) != same(text, text.trim()) { count = count + 1 }
+  if (text != text.trim_start()) == same(text, text.trim_start()) { count = count + 1 }
+  if (text.trim_end() != text) == same(text, text.trim_end()) { count = count + 1 }
+  if (text != text.trim()) == same(text, text.trim()) { count = count + 1 }
+  return count
+}
+fn main() -> i32 {
+  all := "TEXT"
+  mut count := wrong("") + wrong("é") + wrong("  ") + wrong(all)
+  mut i := 0
+  loop {
+    if i == all.len() { break }
+    byte := all[i..i + 1]
+    count = count + wrong(byte) + wrong(template "{byte}x") + wrong(template "x{byte}") + wrong(template "{byte}x{byte}")
+    i = i + 1
+  }
+  print(all.len())
+  print(count)
+  return 0
+}
+"#;
+    let all: String = (0..128).map(|byte| format!("\\u{{{byte:x}}}")).collect();
+    let out = build_and_run("str-own-trim", &src.replace("TEXT", &all));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "128\n0\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// A trim moves into the arm which reads it (plan 459). The arms of a bounds check have a fixed form,
 /// so one that nobody reads must not move there, and one read behind the check must do no harm.
 #[test]

@@ -27,8 +27,8 @@ normal build puts some functions into their callers.
 
 | | Candidate | Estimated, millions of cycles | What is known |
 | ---: | --- | ---: | --- |
-| 1 | Trims of a line | 2,050 | Three calls for a line of 40 bytes. The indentation of the next line is not foreseen, and a byte which is no space ends the step of eight with a second branch |
-| 2 | `find` of one byte | 2,370 | A search in less than 64 bytes goes to a second function. Behind 64 bytes `memchr` starts anew. [Plan 460](460-one-look-at-64-bytes.md) did the first 64 |
+| 1 | Trims of a line | 2,050 | [Done](501-a-text-and-its-own-trim.md): `--index` takes 9 % fewer cycles |
+| 2 | `find` of one byte | 2,370 | Two trials inside of it [had no effect](501-a-text-and-its-own-trim.md#rejected). Left are the checks around it in the program: where a part of a text begins and ends |
 | 3 | `==` of texts of unknown length | 550 | [Plan 499](499-parts-of-texts-compared-in-place.md) did literals |
 | 4 | `pow` with a constant exponent | 320 | The result must stay the same bits as now |
 | 5 | Small allocations of the tokenizer | 170 | Which of them can be reused is not known. No other allocator |

@@ -299,7 +299,7 @@ macro_rules! unmodelled_rvalues {
         Rvalue::MakeDictEncoded { .. } | Rvalue::DictField { .. } | Rvalue::GatherColumnI64 { .. } |
         Rvalue::DictLookup { .. } | Rvalue::Chunks { .. } | Rvalue::ParMap { .. } | Rvalue::StaticData { .. } | Rvalue::StrClone { .. } |
         Rvalue::CloneIn { .. } | Rvalue::StrSplit { .. } | Rvalue::StrPredicate { .. } |
-        Rvalue::StrTrim { .. } | Rvalue::BuilderNew { .. } |
+        Rvalue::StrTrim { .. } | Rvalue::StrIsTrimmed { .. } | Rvalue::BuilderNew { .. } |
         Rvalue::BuilderWriteStr { .. } | Rvalue::BuilderWriteInt { .. } | Rvalue::BuilderWriteBool { .. } |
         Rvalue::BuilderWriteChar { .. } | Rvalue::BuilderWriteFloat { .. } |
         Rvalue::BuilderToString { .. } | Rvalue::TemplateHtmlNew { .. } | Rvalue::TemplateHtmlWrite { .. } |

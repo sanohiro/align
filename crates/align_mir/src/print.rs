@@ -614,6 +614,14 @@ fn rvalue_str(rv: &Rvalue) -> String {
             };
             format!("{name}({})", operand_str(recv))
         }
+        Rvalue::StrIsTrimmed { kind, recv } => {
+            let ends = match kind {
+                align_sema::hir::StrTrimKind::Both => "both",
+                align_sema::hir::StrTrimKind::Start => "start",
+                align_sema::hir::StrTrimKind::End => "end",
+            };
+            format!("str_is_trimmed.{ends}({})", operand_str(recv))
+        }
         Rvalue::BuilderNew { capacity } => format!("builder_new(cap={})", operand_str(capacity)),
         Rvalue::BuilderWriteStr(b, s) => format!("builder_write({}, {})", operand_str(b), operand_str(s)),
         Rvalue::BuilderWriteInt(b, n) => format!("builder_write_int({}, {})", operand_str(b), operand_str(n)),

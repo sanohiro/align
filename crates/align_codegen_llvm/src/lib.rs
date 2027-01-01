@@ -15508,6 +15508,7 @@ impl<'c, 'a> FnGen<'c, 'a> {
                 self.clone_in_value(value, ty, handle)?
             }
             Rvalue::StrTrim { kind, recv } => self.gen_str_trim(*kind, recv)?,
+            Rvalue::StrIsTrimmed { kind, recv } => self.gen_str_is_trimmed(*kind, recv)?,
             Rvalue::StrParseI64 { input, out } => {
                 let out_ptr = self.slots.get(out).copied().ok_or_else(|| self.err("missing parse_i64 output slot"))?;
                 let (ptr, len) = self.split_str(input)?;
@@ -24833,6 +24834,39 @@ impl<'c, 'a> FnGen<'c, 'a> {
         self.builder.position_at_end(done);
         let result = self.builder.build_phi(trimmed.get_type(), "trimmed").map_err(|e| self.err(e))?;
         result.add_incoming(&[(&whole, ends), (&trimmed, spaces)]);
+        Ok(result.as_basic_value())
+    }
+
+    /// Whether a trim keeps all of a text: it is empty, or has no white space at the ends which are asked about.
+    fn gen_str_is_trimmed(&mut self, kind: hir::StrTrimKind, text: &Operand) -> Result<BasicValueEnum<'c>, CodegenError> {
+        let (ptr, len) = self.split_str(text)?;
+        let (ptr, len) = (ptr.into_pointer_value(), len.into_int_value());
+        let (empty, byte) = (self.builder.get_insert_block().ok_or_else(|| self.err("no block"))?, self.ctx.i8_type());
+        let [ends, done] = ["trimmed.ends", "trimmed.done"].map(|name| self.ctx.append_basic_block(self.func, name));
+        let filled = self.not_empty(len)?;
+        self.builder.build_conditional_branch(filled, ends, done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(ends);
+        let asked = match kind {
+            hir::StrTrimKind::Both => &[None, Some(len)][..],
+            hir::StrTrimKind::Start => &[None],
+            hir::StrTrimKind::End => &[Some(len)],
+        };
+        let mut trimmed = self.ctx.bool_type().const_all_ones();
+        for &last_of in asked {
+            let end = self.byte_of_text(ptr, last_of)?;
+            // What the trims of the runtime take. LLVM makes one test of bits of it.
+            for space in *b" \t\n\x0c\r" {
+                let other = self
+                    .builder
+                    .build_int_compare(IntPredicate::NE, end, byte.const_int(u64::from(space), false), "other")
+                    .map_err(|e| self.err(e))?;
+                trimmed = self.builder.build_and(trimmed, other, "trimmed").map_err(|e| self.err(e))?;
+            }
+        }
+        self.builder.build_unconditional_branch(done).map_err(|e| self.err(e))?;
+        self.builder.position_at_end(done);
+        let result = self.builder.build_phi(self.ctx.bool_type(), "is_trimmed").map_err(|e| self.err(e))?;
+        result.add_incoming(&[(&self.ctx.bool_type().const_all_ones(), empty), (&trimmed, ends)]);
         Ok(result.as_basic_value())
     }
 

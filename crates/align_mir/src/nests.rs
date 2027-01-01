@@ -251,6 +251,7 @@ fn written_slots(function: &Function, stmt: &Stmt) -> Option<Vec<Slot>> {
             | Rvalue::BuilderBytes(_)
             | Rvalue::StrPredicate { .. }
             | Rvalue::StrTrim { .. }
+            | Rvalue::StrIsTrimmed { .. }
             | Rvalue::Utf8Valid { .. },
         ) => Some(Vec::new()),
         // The elements of what the slot points to, and not where or how many they are.
