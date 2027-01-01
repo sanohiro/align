@@ -133,6 +133,7 @@ fn views_which_are_set_apart() {
         // It is another place in the next round of the loop around them.
         ("a view for each round", up_to("n", &format!("mut row := ys[i * w .. i * w + w]; {}", "j = 0; loop { if j >= w { break }; k = 0; loop { if k >= h { break }; row[j] = row[j] + xs[k]; k = k + 1 }; j = j + 1 }")), ""),
         ("one which changes", format!("mut view := xs; {}; view = zs; i = 0; {}", nest("ys[j] = view[i]"), nest("ys[j] = view[i]")), ""),
+        ("a view behind the loop", up_to("h", &format!("j = 0; {}; if zs[i] == 7 {{ v := ys[n .. n + 4]; a := v[0]; ys[0] = a + i; return a + v[0] }}", "loop { if j >= w { break }; ys[i * w + j] = xs[j]; j = j + 1 }")), "[5] of [0, 1]"),
         ("texts", nest("ys[i * w + j] = if names[j] == \"a\" { 1 } else { xs[j] }"), "[5] of [0]"),
     ] {
         let program = lowered(&format!(

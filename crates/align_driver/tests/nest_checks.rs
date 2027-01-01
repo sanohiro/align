@@ -413,3 +413,45 @@ int main(void) {
     let output = std::process::Command::new(path("nest")).output().expect("run");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n", "{output:?}");
 }
+
+/// Plan 498. The block behind the loop belongs to the copy. Its view is a part of the written one, and is not there yet in front.
+#[test]
+fn a_view_which_is_made_behind_the_loop_is_not_asked_about() {
+    if !backend_available() || !cc_available() {
+        return;
+    }
+    let source = "\
+fn f(xs: slice<i64>, borrow mut ys: slice<i64>, w: i64, h: i64, d: i64) -> i64 {
+  mut i := 0
+  loop {
+    if i >= h { break }
+    mut j := 0
+    loop {
+      if j >= w { break }
+      ys[i * w + j] = ys[i * w + j] + xs[j]
+      j = j + 1
+    }
+    o: Option<i64> := if xs[i] == 77 { Some(xs[i]) } else { None }
+    match o {
+      Some(q) => {
+        v := ys[d..d + 4]
+        a := v[0]
+        ys[0] = q + 5
+        return a * 1000 + v[0]
+      }
+      None => {}
+    }
+    i = i + 1
+  }
+  return 0
+}
+fn main() -> i32 {
+  xs := [1, 77, 3, 4].to_array()
+  base := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].to_array()
+  mut ys: slice<i64> := base
+  print(f(xs, ys, 4, 4, xs[0] - 1))
+  return 0
+}
+";
+    assert_eq!(String::from_utf8_lossy(&build_and_run("nest-view-behind", source).stdout), "1082\n");
+}

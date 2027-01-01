@@ -39293,16 +39293,23 @@ impl<'a> MoveCheck<'a> {
             Ty::DynSliceArray(_) => false,
             _ => true,
         };
-        let mut roots = self.completed_value_fact(value).flatten();
-        let mut inner = value;
-        while let Some(next) = borrow_transparent_value(inner) {
-            inner = next;
-        }
-        if let ExprKind::Index { recv, .. } | ExprKind::ElemField { recv, .. } = &inner.kind
-            && !owns(inner.ty) && !element_owns(recv.ty)
-        {
-            let array = self.generation_roots(recv);
-            roots.retain(|root| !array.contains(root));
+        let mut roots = BorrowRoots::new();
+        let mut work = vec![value];
+        while let Some(value) = work.pop() {
+            match &value.kind {
+                ExprKind::Block(block) | ExprKind::FloatScope { block, .. } | ExprKind::Unsafe(block) => work.extend(block.value.as_deref()),
+                ExprKind::If { then, els, .. } => work.extend(then.value.as_deref().into_iter().chain(els.value.as_deref())),
+                ExprKind::Match { arms, .. } => work.extend(arms.iter().map(|arm| &arm.body)),
+                ExprKind::ElseUnwrap { opt, fallback } => {
+                    roots.extend(self.completed_value_fact(opt).flatten());
+                    work.push(fallback);
+                }
+                ExprKind::Index { recv, .. } | ExprKind::ElemField { recv, .. } if !owns(value.ty) && !element_owns(recv.ty) => {
+                    let array = self.generation_roots(recv);
+                    roots.extend(self.completed_value_fact(value).flatten().into_iter().filter(|root| !array.contains(root)));
+                }
+                _ => roots.extend(self.completed_value_fact(value).flatten()),
+            }
         }
         roots
     }

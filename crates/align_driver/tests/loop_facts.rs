@@ -549,6 +549,7 @@ fn held(a: array<i64>, o: Option<str>) -> i64 = a[0]
 fn put(borrow mut a: array<i64>, b: slice<i64>) { a[0] = b[0] }
 S { a: buffer, b: buffer }
 fn copy(borrow a: slice<u8>, borrow mut b: slice<u8>) { b[0] = a[0] }
+fn among(a: array<P>, b: str) -> i64 = a[0].n + b.len()
 fn copied(borrow mut two: S) {
   from := two.a.bytes()
   mut to := two.b.bytes()
@@ -586,6 +587,14 @@ fn main() -> i32 {
   print(us[0])
   mut two := S { a: buffer.filled(2, 1 as u8), b: buffer.filled(2, 2 as u8) }
   copied(two)
+  // An element which views something else than its array, as one of several values.
+  ns := [P { name: \"ab\", n: 1 }].to_array()
+  print(among(ns, if us[0] == 9 { ns[0].name } else { \"z\" }))
+  os := [P { name: \"ab\", n: 1 }].to_array()
+  print(among(os, match Some(1) { Some(k) => os[0].name, None => \"z\" }))
+  ps := [P { name: \"ab\", n: 1 }].to_array()
+  lost: Option<str> := None
+  print(among(ps, lost else { ps[0].name }))
   print(two.b.bytes()[0])
   mut ys := [1, 2]
   fill(ys, ys[1])
@@ -594,7 +603,7 @@ fn main() -> i32 {
 }
 ";
     if cc_available() {
-        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n12\n9\n1\n2\n");
+        assert_eq!(String::from_utf8_lossy(&build_and_run("loop-facts-owner-beside", source).stdout), "3\n5\n11\n4\nbc\n7\n4\n17\n12\n9\n3\n3\n3\n1\n2\n");
     }
 }
 

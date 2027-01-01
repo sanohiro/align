@@ -9,7 +9,7 @@ said first that it is not, as the checker promises. That was wrong where the che
 | Boundary | Rule |
 | --- | --- |
 | Which nest | One which plan 489 copies, with a loop in it. In front of a single loop LLVM asks by itself, and for 16 elements its choice not to is right |
-| Which views | Slices and arrays of numbers which the nest reads by an index or writes, two to six of them, at least one written. Each slot has one value from its first use to the end of the function. LLVM compares rounds of loops around the nest too, and another view would be another place there |
+| Which views | Slices and arrays of numbers which the nest reads by an index or writes, two to six of them, at least one written. Each slot is written at most once, outside of every loop, and neither in the nest nor behind it where the copy goes on. LLVM compares rounds of loops around the nest too, and another view would be another place there |
 | The question | `ViewsApart(a, b)` for each pair with a written view: one ends before the other begins. If not, the nest runs as it did before plan 489, with its checks |
 | What LLVM is told | `Function.apart` names the front, the blocks of the copy and the views. Each load and store there has a scope of its view in `alias.scope`, and those of the others in `noalias`. Two views which are only read are not compared |
 | How long it holds | The front declares the scopes with `llvm.experimental.noalias.scope.decl`. If the function is inlined into a loop, each call has asked for its own views, and nothing is known about those of two calls |
@@ -22,6 +22,7 @@ Nothing here depends on the checker. An array which the function allocates itsel
 | --- | --- |
 | Which views, and no question for one loop, one view, no write, a view for each round, one which changes, an array of the function | `views_which_are_set_apart` |
 | The same numbers as one step after the other, for views from C which overlap in every way, touch or are the same, for `i64` and bytes, `borrow mut` and `out`, and for calls in a loop which read what the calls before them wrote | `a_nest_over_views_which_overlap_does_each_step_in_turn` |
+| A view which is made behind the loop, in a block which the copy has too | `a_view_which_is_made_behind_the_loop_is_not_asked_about`. The reader of this plan found it: an older value of its slot was asked about |
 | The scopes are declared once for each front, and no loop of the copy asks again | The same |
 | Random nests, also with a source which overlaps the output | `fuzz/nests.py` of the [tools](optimization-loop-handoff.md#measure): 2,480 functions, no difference |
 

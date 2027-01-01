@@ -1453,7 +1453,7 @@ pub enum Rvalue {
     },
     /// The `len` of a slice operand.
     SliceLen(Operand),
-    /// Whether the elements of one slice or array share no byte with those of another one, or one of both has none.
+    /// Whether the elements of one slice or array share no byte with those of another one, in particular if an empty one is not inside of the other.
     ViewsApart(Operand, Operand),
     /// Read-only view of a checked indexed fixed/dynamic independent array field.
     /// The operand must be BorrowedElementPlace; no owning header is published.

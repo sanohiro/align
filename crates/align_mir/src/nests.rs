@@ -404,7 +404,8 @@ fn views_to_set_apart(region: &Region<'_>, blocks: &[BlockId]) -> Vec<(Slot, Ope
             _ => {}
         }
     }
-    views.retain(|(slot, ..)| region.is_fixed_in_the_function(*slot));
+    // What is behind the loop may be among the blocks, with views which are not there yet where the test is.
+    views.retain(|(slot, ..)| region.is_fixed(*slot) && region.is_fixed_in_the_function(*slot));
     let is_of_use = views.len() > 1 && views.len() <= VIEWS && views.iter().any(|(_, _, written)| *written);
     if is_of_use { views } else { Vec::new() }
 }
@@ -618,7 +619,7 @@ impl<'a> Region<'a> {
         !self.writes.contains_key(&slot) && !self.may_be_written_by_a_call(slot) && self.has_value_before(slot)
     }
 
-    /// Whether the slot has one value from its first use to the end of the function.
+    /// Whether nothing writes the slot but one statement outside of every loop, so that all rounds of a loop see one value.
     fn is_fixed_in_the_function(&self, slot: Slot) -> bool {
         let all = self.analysis.writes();
         let in_a_loop = |block: BlockId| self.loops.iter().any(|shape| shape.body.contains(&block));
