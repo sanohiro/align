@@ -106,3 +106,23 @@ fn hash_with_wrong_arity_is_rejected() {
         "fn main() -> i32 {\n  x := hash64(\"a\", \"b\")\n  return 0\n}\n",
     ));
 }
+
+/// The hashes are pure: a parallel closure can call them.
+#[test]
+fn hashes_in_a_parallel_closure() {
+    if !backend_available() {
+        return;
+    }
+    let out = build_and_run(
+        "hash-parallel",
+        r#"fn main() -> i32 {
+  words := ["a", "b"]
+  short := words.par_map(fn word { hash64(word) }).to_array()
+  long := words.par_map(fn word { hash128(word).0 }).to_array()
+  print(short[0] == hash64("a") && short[1] == hash64("b") && long[1] == hash128("b").0)
+  return 0
+}
+"#,
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "true\n", "{}", String::from_utf8_lossy(&out.stderr));
+}

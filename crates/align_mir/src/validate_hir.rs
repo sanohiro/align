@@ -7881,6 +7881,23 @@ impl<'a> BodyValidator<'a> {
                     }
                     return Some((expression.ty, flow.falls, flow.breaks));
                 }
+                if func == align_sema::CRC32 {
+                    let u32_ty = Ty::Int(align_sema::IntTy { bits: 32, signed: false });
+                    let u8_scalar = Scalar::Int(align_sema::IntTy { bits: 8, signed: false });
+                    let flows = self.expr_flows(args)?;
+                    let [data, previous] = flows.as_slice() else {
+                        return None;
+                    };
+                    if !type_args.is_empty()
+                        || !(data.ty == Ty::Str || data.ty == Ty::Slice(u8_scalar))
+                        || previous.ty != u32_ty
+                        || expression.ty != u32_ty
+                    {
+                        return None;
+                    }
+                    let (falls, breaks) = strict_flow(&flows);
+                    return Some((u32_ty, falls, breaks));
+                }
                 let sig = self.resolve_signature(func)?;
                 if func == "pkg.db.internal.resource$new_stmt_state"
                     && !self.prepared_stmt_formation_matches(context, args)

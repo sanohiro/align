@@ -2351,6 +2351,9 @@ bound native workspace or RSS. Native resource/output allocation failures retain
 final header OOM retains terminal runtime policy. Exact admission and error precedence are in
 [the compression design](impl/std-design/compress.md).
 
+`compress.crc32(data: bytes, previous: u32 = 0) -> u32` is the CRC-32 of gzip, PNG and ZIP. Pure, no
+allocation, no error. `previous` is the checksum of the bytes before `data`, for a checksum in parts.
+
 `zlib_compress` / `zlib_decompress` and `deflate_raw_compress` /
 `deflate_raw_decompress` complete the same family. Compression takes `(data: bytes,
 level: i64)`; decompression takes `(data: bytes, max_bytes: i64 = 1073741824)`; all return `Result<buffer, Error>`.

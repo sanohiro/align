@@ -18727,6 +18727,18 @@ impl<'c, 'a> FnGen<'c, 'a> {
             Rvalue::Call(DirectCall::Runtime(RuntimeKey::Hash64), args) => {
                 return self.gen_hash(RuntimeKey::Hash64, args);
             }
+            Rvalue::Call(DirectCall::Runtime(RuntimeKey::Crc32), args) => {
+                let [data, previous] = args.as_slice() else {
+                    return Err(self.err("crc32 takes bytes and a checksum"));
+                };
+                let (ptr, len) = self.split_str(data)?;
+                let previous = self.operand(previous)?;
+                let call = self
+                    .builder
+                    .build_call(self.runtime(RuntimeKey::Crc32), &[ptr.into(), len.into(), previous.into()], "crc32")
+                    .map_err(|e| self.err(e))?;
+                return Ok(call.try_as_basic_value().basic());
+            }
             Rvalue::Call(DirectCall::Runtime(RuntimeKey::Hash128), args) => {
                 return self.gen_hash(RuntimeKey::Hash128, args);
             }

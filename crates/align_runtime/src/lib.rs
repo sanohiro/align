@@ -7434,6 +7434,18 @@ pub unsafe extern "C" fn align_rt_hash64(ptr: *const u8, len: i64) -> u64 {
     wyhash(bytes, WY_SEED)
 }
 
+/// `compress.crc32(data, previous)` — the CRC-32 of gzip, PNG and ZIP (polynomial 0xedb88320) of the bytes whose checksum is
+/// `previous`, with `data` behind them. The checksum of no bytes is 0. Nothing is allocated.
+///
+/// # Safety
+/// `ptr`/`len` must describe a valid byte range for the call (`len == 0` ⇒ `ptr` unused).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn align_rt_crc32(ptr: *const u8, len: i64, previous: u32) -> u32 {
+    let mut state = crc32fast::Hasher::new_with_initial(previous);
+    state.update(unsafe { bytes_view(ptr, len) });
+    state.finalize()
+}
+
 /// 128-bit non-crypto hash result — two `u64` lanes (Align has no `u128`; this maps to the
 /// `(u64, u64)` tuple the `hash128` builtin returns). By-value `#[repr(C)]`, like [`AlignStr`].
 #[repr(C)]
@@ -12864,16 +12876,18 @@ pub unsafe extern "C" fn align_rt_buffer_append(b: *mut Buffer, ptr: *const u8, 
         return unsafe { buffer_append_far(b, ptr, len) };
     }
     // Nothing moves, so the source stays readable, and both copies read before they write where it overlaps.
+    // It is at most the room which is left, so it loses nothing.
+    let n = n as usize;
     unsafe {
-        storage.set_len(at + n as usize);
+        storage.set_len(at + n);
         let place = storage.as_mut_ptr().add(at);
         if n <= 64 {
-            copy_text(ptr, place, n as usize);
+            copy_text(ptr, place, n);
         } else {
-            core::ptr::copy(ptr, place, n as usize);
+            core::ptr::copy(ptr, place, n);
         }
     }
-    (at + n as usize) as i64
+    (at + n) as i64
 }
 
 /// [`align_rt_buffer_append`] where the bytes find no room, or there are none.
@@ -31146,7 +31160,7 @@ mod tests {
     fn runtime_effect_memory_claims_have_zero_global_allocation_delta() {
         const CLAIMING_ROWS: &[&str] = &[
             "F32ToBits", "F32FromBits", "F64ToBits", "F64FromBits", "F32TextLen",
-            "F64TextLen", "Hash128", "Hash64", "PathBase", "PathDir", "PathExt", "StrCmp",
+            "F64TextLen", "Crc32", "Hash128", "Hash64", "PathBase", "PathDir", "PathExt", "StrCmp",
             "StrEndsWith", "StrEq", "StrEqIgnoreCase", "StrStartsWith", "StrTrim", "StrTrimEnd",
             "StrTrimStart", "StrContains", "StrFind", "StrFindAny", "StrRfind", "Utf8Valid",
         ];
@@ -31188,6 +31202,7 @@ mod tests {
             ("F64FromBits", Box::new(|| { std::hint::black_box(align_rt_f64_from_bits(1)); })),
             ("F32TextLen", Box::new(|| { std::hint::black_box(align_rt_f32_text_len(1.25)); })),
             ("F64TextLen", Box::new(|| { std::hint::black_box(align_rt_f64_text_len(1.25)); })),
+            ("Crc32", Box::new(|| unsafe { std::hint::black_box(align_rt_crc32(haystack.as_ptr(), haystack.len() as i64, 0)); })),
             ("Hash128", Box::new(|| unsafe { std::hint::black_box(align_rt_hash128(haystack.as_ptr(), haystack.len() as i64)); })),
             ("Hash64", Box::new(|| unsafe { std::hint::black_box(align_rt_hash64(haystack.as_ptr(), haystack.len() as i64)); })),
             ("PathBase", Box::new(|| unsafe { std::hint::black_box(align_rt_path_base(haystack.as_ptr(), haystack.len() as i64)); })),
@@ -31639,6 +31654,31 @@ mod tests {
         assert!(unsafe { abi_c_string(invalid_utf8.as_ptr(), 1) }.is_none());
         let interior_nul = b"a\0b";
         assert!(unsafe { abi_c_string(interior_nul.as_ptr(), interior_nul.len() as i64) }.is_none());
+    }
+
+    /// Beside the definition, bit by bit: every length around the blocks of each kernel, at every place in a word, as a whole
+    /// and in two parts.
+    #[test]
+    fn crc32_is_the_checksum_of_its_definition() {
+        let slow = |bytes: &[u8]| {
+            !bytes.iter().fold(!0u32, |crc, &byte| {
+                (0..8).fold(crc ^ u32::from(byte), |crc, _| (crc >> 1) ^ (0xedb8_8320 * (crc & 1)))
+            })
+        };
+        let of = |bytes: &[u8], previous| unsafe { align_rt_crc32(bytes.as_ptr(), bytes.len() as i64, previous) };
+        let bytes: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        assert_eq!(of(b"123456789", 0), 0xcbf4_3926);
+        for len in (0..300).chain([511, 512, 513, 1023, 1024, 1025, 2048, 4095, 4096, 4097, 4990]) {
+            let start = len % 9;
+            let part = &bytes[start..start + len];
+            let wanted = slow(part);
+            assert_eq!(of(part, 0), wanted, "{len}");
+            let (first, second) = part.split_at(len / 3);
+            assert_eq!(of(second, of(first, 0)), wanted, "{len} in two parts");
+        }
+        for (ptr, len) in [(core::ptr::null(), 0), (core::ptr::null(), 5), (bytes.as_ptr(), 0), (bytes.as_ptr(), -1)] {
+            assert_eq!(unsafe { align_rt_crc32(ptr, len, 77) }, 77);
+        }
     }
 
     /// Boundary lengths around the 4/8/16/48-byte branch cuts must not panic and must differ.

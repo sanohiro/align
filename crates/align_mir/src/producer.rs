@@ -13749,6 +13749,11 @@ pub fn direct_runtime_key_is_valid(key: RuntimeKey, args: &[Ty], ret: Ty, progra
                         signed: false,
                     })
         }
+        RuntimeKey::Crc32 => {
+            let u32_ty = Ty::Int(IntTy { bits: 32, signed: false });
+            matches!(args, [Ty::Str | Ty::Slice(Scalar::Int(IntTy { bits: 8, signed: false })), previous] if *previous == u32_ty)
+                && ret == u32_ty
+        }
         RuntimeKey::Hash128 => args.len() == 1
             && matches!(args[0], Ty::Str | Ty::Slice(_))
             && matches!(ret, Ty::Tuple(id)

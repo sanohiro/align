@@ -8,8 +8,8 @@ ownership. Six native-observation rows and the lossy/SHA-1 rows are implemented.
 returning independently owned pointer/length results from borrowed bytes. Canonical leaf tags are unchanged. R88 adds the ordinary-path regular-reader row (plan 58). Plan 65's
 SIMD-surface consistency capability adds `BufferAppendFilled`. Unsigned integer display adds `PrintU64`, a non-retaining `u64` input with
 `void(i64)` native ABI and the same stdout/flush behavior as signed display.
-Current inventory: 541 keyed,
-561 base, 566 alloc-count, 563 par-map-probe and 568 maximum exports.
+Current inventory: 542 keyed,
+562 base, 567 alloc-count, 564 par-map-probe and 569 maximum exports.
 
 [Plan 301](301-loop-regex-validation.md) adds A140 for repeated searches.
 The trailing exclusive validation byte belongs to one generated search
@@ -119,7 +119,7 @@ owned JSON, exclusive filesystem publication, retained-root regular-file access,
 lifecycle, HTTP client
 raw/SSE receive streaming, asymmetric signatures, `std.log`, `core.codec`, `pkg.frame`, `pkg.kv`,
 `pkg.csv`, `pkg.ws`, `pkg.template`, named time/path wire formats, incremental SHA-256 host observation and ordinary directory operations, there
-are 541 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
+are 542 `RuntimeKey` variants and a one-to-one native-symbol record. Relative to Am-c1, F-B added
 `ArrayBuilderNewIn`; the four
 AEAD symbols that were previously selected from `AeadCipher × AeadDir` become
 ordinary typed keys; they may no longer bypass the registry. Twenty always-built
@@ -165,7 +165,7 @@ added six keyed rows, `core.codec` then added eight, `pkg.frame` added two, `pkg
 source-reachable unkeyed row, `pkg.csv` added one keyed row, `pkg.ws` added eleven keyed rows, and
 `pkg.template` added five keyed rows. Their runtime
 definitions and registry entries activated atomically at their respective capability boundaries: the current exact counts
-are 541 keyed records, 561 base records, and 568 records in the maximum optional-probe export table.
+are 542 keyed records, 562 base records, and 569 records in the maximum optional-probe export table.
 No new probe category was introduced. The implemented `pkg.kv` row reuses an existing ABI shape. Its two
 independently useful prerequisites first hardened the shared TCP timeout substrate and existing
 TCP-derived writers without changing a symbol, key, shape, attribute, or count.
@@ -314,6 +314,7 @@ declaration golden owns the emitted declaration and the class token together.
 | `CompressZstdDecompress` | `align_rt_compress_zstd_decompress` | `Foreign` |
 | `CompressZstdDecompressDict` | `align_rt_compress_zstd_decompress_dict` | `Foreign` |
 | `CompressZstdDecompressTo` | `align_rt_compress_zstd_decompress_to` | `Foreign` |
+| `Crc32` | `align_rt_crc32` | `DispatchCache` |
 | `CryptoAesGcmOpen` | `align_rt_crypto_aes_gcm_open` | `Foreign` |
 | `CryptoAesGcmSeal` | `align_rt_crypto_aes_gcm_seal` | `Foreign` |
 | `CryptoArgon2id` | `align_rt_crypto_argon2id` | `Foreign` |
@@ -1878,7 +1879,7 @@ LLVM construction and receives no runtime-feature input.
 
 Tests compare:
 
-- all 541 keys, mapped symbols, LLVM declaration types, and derived effects
+- all 542 keys, mapped symbols, LLVM declaration types, and derived effects
   against this table through the checked-in
   `crates/align_codegen_llvm/tests/golden/runtime_abi_declarations.txt`;
 - the base native symbols against default-feature `align_runtime` exports,
@@ -2175,6 +2176,7 @@ migrate together; no compatibility exports are retained.
 | ArrayBuilderCapacity | `noalias ptr @align_rt_array_builder_new(i64 stride, i64 capacity) {nofree nounwind}` | Fresh heap header; validated count × stride before any acquisition; initialized length zero; nonzero requested storage reserved. |
 | ArrayBuilderRegionCapacity | `noalias ptr @align_rt_array_builder_new_in(ptr arena, i64 stride, i64 align, i64 capacity) {nounwind}` | Existing arena/stride/alignment validation precedes count/layout validation and allocation. Header and initial chunk belong to the arena; length zero. |
 | ArrayBuilderStackCapacity | `ptr @align_rt_array_builder_init_stack(ptr out, i64 stride, i64 capacity)` | Existing writable 64-byte/16-aligned header precondition; same count/layout validation; heap payload with stack header. |
+| Crc32 | `i32 @align_rt_crc32(ptr data, i64 len, i32 previous)` | Reads the bytes only. No bytes, a null address or a negative length return `previous`. Which instructions the processor has is asked once for the process |
 | BufferInitStack | `ptr @align_rt_buffer_init_stack(ptr out, i64 capacity, i32 fill, i64 alignment, i32 pages)` | The same header precondition. A negative fill is `buffer`, a byte is `buffer.filled`, each with the checks and the allocation of its boxed constructor. Ends with `align_rt_buffer_free_stack` |
 
 Plan231 preserves an exact zero element stride in heap as well as region headers. Heap

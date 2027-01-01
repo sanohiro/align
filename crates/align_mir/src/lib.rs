@@ -12506,6 +12506,7 @@ fn direct_call_target(func: &str, args: &[hir::Expr]) -> DirectCall {
         }),
         "hash64" => Some(RuntimeKey::Hash64),
         "hash128" => Some(RuntimeKey::Hash128),
+        align_sema::CRC32 => Some(RuntimeKey::Crc32),
         "process_exit" => Some(RuntimeKey::ProcessExit),
         "process_abort" => Some(RuntimeKey::ProcessAbort),
         "div_fail" => Some(RuntimeKey::DivFail),
@@ -12677,7 +12678,7 @@ fn lower_direct_call(b: &mut Builder, e: &hir::Expr) -> Operand {
     let hir::ExprKind::Call { func, args, .. } = &e.kind else {
         unreachable!("lower_direct_call on a non-call expression");
     };
-    let borrows_args = matches!(func.as_str(), "print" | "hash64" | "hash128");
+    let borrows_args = align_sema::lends_its_arguments(func);
     let param_modes = b.ctx.named_param_modes.get(func).cloned();
     let may_retain_borrowed_owners = param_modes
         .as_deref()

@@ -4793,7 +4793,14 @@ compress.deflate_raw_compress(data: bytes, level: i64, dictionary: bytes) -> Res
 compress.deflate_raw_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_compress(data: bytes, level: i64, dictionary: bytes) -> Result<buffer, Error>
 compress.zstd_decompress(data: bytes, max_bytes: i64, dictionary: bytes) -> Result<buffer, Error>
+compress.crc32(data: bytes, previous: u32 = 0) -> u32
 ```
+
+`compress.crc32` is the CRC-32 of gzip, PNG and ZIP: reflected polynomial `0xedb88320`, all
+bits inverted before and after. It borrows `data` and is Pure: no allocation, no
+error. `previous` is the checksum of the bytes before `data`, so a checksum can be taken in
+parts: `crc32(b, crc32(a))` is that of `a` with `b` behind it. The checksum of no bytes is 0, and
+of no further bytes `previous`. It finds damage by accident, not by intent; for that take `std.crypto`.
 
 Zlib, raw DEFLATE and Zstandard accept a third positional `dictionary: bytes`
 after the explicit level or output limit. The call borrows both views through

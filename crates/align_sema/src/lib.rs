@@ -17700,7 +17700,8 @@ impl EffectScan<'_> {
                 }
                 if func == "print" {
                     self.impure_direct = true;
-                } else {
+                } else if !lends_its_arguments(func) {
+                    // A hash or a checksum has no effect, and no body in any program to take one from.
                     self.calls.push(func.clone());
                 }
                 if self.known_effects.is_some()
@@ -27118,7 +27119,7 @@ impl<'a> EscapeCheck<'a> {
                             work.push(EscapeWalkItem::ExprExit(expression, depth));
                             let call = Self::expr_key(expression);
                             let borrows_args =
-                                matches!(func.as_str(), "print" | "hash64" | "hash128");
+                                lends_its_arguments(func);
                             let modes = self.named_param_modes.get(func);
                             for (index, argument) in args.iter().enumerate().rev() {
                                 let transfers = modes
@@ -42506,7 +42507,7 @@ impl<'a> MoveCheck<'a> {
     }
 
     fn direct_call_access(&self, target: &str, arguments: &[Expr], mutation: bool) -> BorrowRoots {
-        if matches!(target, "print" | "hash64" | "hash128") { return BorrowRoots::new(); }
+        if lends_its_arguments(target) { return BorrowRoots::new(); }
         let mut roots = self.conditional_direct_access(target, arguments, mutation);
         let summary = self.named_mutable_access.get(target).and_then(Option::as_ref);
         for (index, argument) in arguments.iter().enumerate() {
@@ -48080,7 +48081,7 @@ impl<'a> MoveCheck<'a> {
         };
         let inputs: Vec<&Expr> = match &expression.kind {
             ExprKind::Call { func, args, .. } => {
-                if matches!(func.as_str(), "print" | "hash64" | "hash128") {
+                if lends_its_arguments(func) {
                     return;
                 }
                 let modes = self.named_param_modes.get(func);
@@ -58207,6 +58208,10 @@ impl<'a, 't> Checker<'a, 't> {
             {
                 self.require_import("std.compress", &format!("compress.{method}"), span);
                 return self.check_compress_op(method, args, span);
+            }
+            if module == "compress" && method == "crc32" {
+                self.require_import("std.compress", "compress.crc32", span);
+                return self.check_crc32(args, span);
             }
             // `std.rand` — a Copy `rng`: `rand.seed()` (OS-seeded) / `rand.seed_with(s)`
             // (deterministic). The `r.next()`/`range`/`shuffle`/`sample` methods dispatch on the
@@ -68594,6 +68599,40 @@ impl<'a, 't> Checker<'a, 't> {
         Some(data)
     }
 
+    /// `compress.crc32(data, previous = 0) -> u32`. A call of a runtime function by name, like `hash64`, and as pure.
+    fn check_crc32(&mut self, args: &[ast::Expr], span: Span) -> Expr {
+        let err = Expr { kind: ExprKind::Bool(false), ty: Ty::Error, span };
+        let u32_ty = Ty::Int(IntTy { bits: 32, signed: false });
+        if !(1..=2).contains(&args.len()) {
+            self.diags.error(
+                format!("'compress.crc32' expects 1 or 2 arguments (data, optional previous), got {}", args.len()),
+                span,
+            );
+            return err;
+        }
+        let Some(data) = self.check_byte_view(&args[0], "compress.crc32") else { return err };
+        let previous = match args.get(1) {
+            Some(argument) => {
+                let value = self.check_expr(argument, Some(u32_ty));
+                match self.resolve(value.ty) {
+                    ty if ty == u32_ty => {}
+                    Ty::IntVar(_) => self.constrain(value.ty, Some(u32_ty), argument.span),
+                    Ty::Error => return err,
+                    other => {
+                        self.diags.error(
+                            format!("'compress.crc32' previous must be u32, got {}", ty_name(other)),
+                            argument.span,
+                        );
+                        return err;
+                    }
+                }
+                value
+            }
+            None => Expr { kind: ExprKind::Int(0), ty: u32_ty, span },
+        };
+        Expr { kind: ExprKind::Call { func: CRC32.to_string(), args: vec![data, previous], type_args: Vec::new() }, ty: u32_ty, span }
+    }
+
     /// `std.compress` delegates gzip/zlib/raw DEFLATE to libz and zstd to libzstd.
     /// One-shot calls return owned buffers; streaming calls borrow both I/O handles.
     /// Compression levels are exact i64; the runtime enforces each codec's range.
@@ -75915,6 +75954,14 @@ pub fn ty_display(
         }
     }
     output
+}
+
+/// The name of `compress.crc32` in a checked call. No function of a program has a name with this point.
+pub const CRC32: &str = "compress.crc32";
+
+/// Whether a named call is one of the builtins which only read their arguments. Other calls take what is not lent.
+pub fn lends_its_arguments(function: &str) -> bool {
+    matches!(function, "print" | "hash64" | "hash128" | CRC32)
 }
 
 /// The [`PrintKind`] of `ty`, or `None` when it is not printable (`print` / a `template` hole then

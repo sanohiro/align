@@ -76,7 +76,7 @@ None is a new candidate. `is_match` answers from a table. What is short and freq
 
 | What | Why |
 | --- | --- |
-| CRC of align-media | The program computes it itself, four bits at a time. Neither `core` nor `std` has a CRC. A new function is a decision about the libraries, not an optimization |
+| CRC of align-media | The program computes it itself, four bits at a time. The owner decided for a function: with [`compress.crc32`](507-crc32.md) 100 PNG take 136 million cycles and not 1,325, once the program calls it |
 | `strict_lexical` of align-llm | It reads each document byte by byte before `json.doc`, because the parser once took raw control bytes in strings and numbers such as `01`. [The specification](../../draft.md) refuses both, and so does the compiler: tried in values, keys, arrays and records, by `json.doc` and by `json.decode`. Without this function the reading of a request would take about 70 % less. `apps/auth` has dropped the same check in bb6946de |
 | `pair_hash` of align-llm | Half of tokenizing is the search for a pair of tokens. Its machine code is as it should be, but the hash is FNV by bytes: 17 multiplications, each waiting for the one before. With two multiplications of whole numbers in a copy, tokenizing took 15 to 16 % fewer cycles, with the same tokens |
 | `sync` of WAV files | The program asks for it |
