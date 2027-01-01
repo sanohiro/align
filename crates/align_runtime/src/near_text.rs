@@ -1,5 +1,6 @@
 //! Search a text for another. Two bytes of the needle are looked for at 64 places at once, so there is no branch on the
 //! length of a text of up to 64 bytes, and none on a place where the needle is not. Nothing has to be prepared.
+//! `as usize` is of places in 64 bits and of addresses.
 
 /// How many bits of what [`block::short`] gives stand for a place, and one for each.
 const MARK_BITS: usize = if cfg!(target_arch = "aarch64") { 4 } else { 1 };

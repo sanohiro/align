@@ -1,6 +1,8 @@
 //! `sort()` of integers and characters. Nobody can tell equal ones apart, so the order of the work is free:
 //! small ranges are counted, what is nearly in order is mended, long arrays are moved byte by byte, and the
 //! rest is compared.
+//!
+//! `as usize` is of counts below 2^32, of numbers of bits, and of a digit, where `& 0xff` leaves one byte of it.
 
 use std::mem::MaybeUninit;
 

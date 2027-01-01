@@ -2721,7 +2721,8 @@ impl ParLoop {
         (self.kernel)(self.context, output, start as i64, end as i64)
     }
 
-    /// Where a result goes which has `before` others before it.
+    /// Where a result goes which has `before` others before it. Like every count of results here, that is between zero and
+    /// the number of elements, which [`safe_len`] has seen, so it loses nothing as a `usize`.
     fn place(&self, before: i64) -> *mut u8 {
         self.output.wrapping_add(before as usize * self.stride)
     }
@@ -2971,14 +2972,13 @@ fn par_threads() -> usize {
     par_worker_count()
 }
 
-/// The bytes for the results of `count` elements, one behind another.
-fn par_map_output(count: usize, out_stride: i64) -> *mut u8 {
-    let bytes = safe_len(out_stride)
+/// The bytes for the results of `count` elements, one behind another, and how many each has.
+fn par_map_output(count: usize, out_stride: i64) -> (*mut u8, usize) {
+    let (bytes, stride) = safe_len(out_stride)
         .ok()
-        .and_then(|stride| count.checked_mul(stride))
-        .and_then(|bytes| i64::try_from(bytes).ok())
+        .and_then(|stride| Some((i64::try_from(count.checked_mul(stride)?).ok()?, stride)))
         .unwrap_or_else(|| panic_abort("par_map output size overflow"));
-    align_rt_alloc(bytes)
+    (align_rt_alloc(bytes), stride)
 }
 
 /// `par_map(f)`: write one result of `out_stride` bytes for each of `count` elements into a new buffer, which the
@@ -2998,9 +2998,8 @@ pub unsafe extern "C" fn align_rt_par_map(
     kernel: ParKernel,
 ) -> *mut u8 {
     let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return core::ptr::null_mut() };
-    let output = par_map_output(count, out_stride);
-    // `par_map_output` has seen that the stride is a length.
-    ParLoop { kernel, context, output, stride: out_stride as usize, keeps: false }.run_all(count, work_weight);
+    let (output, stride) = par_map_output(count, out_stride);
+    ParLoop { kernel, context, output, stride, keeps: false }.run_all(count, work_weight);
     output
 }
 
@@ -3019,8 +3018,8 @@ pub unsafe extern "C" fn align_rt_par_map_filter(
     kernel: ParKernel,
 ) -> AlignStr {
     let Some(count) = safe_len(count).ok().filter(|&count| count != 0) else { return AlignStr { ptr: core::ptr::null(), len: 0 } };
-    let output = par_map_output(count, out_stride);
-    let len = ParLoop { kernel, context, output, stride: out_stride as usize, keeps: true }.run_all(count, work_weight);
+    let (output, stride) = par_map_output(count, out_stride);
+    let len = ParLoop { kernel, context, output, stride, keeps: true }.run_all(count, work_weight);
     AlignStr { ptr: output, len }
 }
 

@@ -3,10 +3,13 @@
 //! The elements stay where they are while their keys are sorted. Each key is joined with the place of its element. Then
 //! no two are the same, and any way to sort keeps elements of equal keys in their order. At last each element moves
 //! once.
+//!
+//! A place is a `u32` where there are fewer than 2^32 elements, and a slot or a digit is smaller still, so `as usize` loses
+//! nothing of them. Of a joined number it is followed by the mask of the place, which leaves out the key.
 
 use crate::sort_ints::{self, FEW, move_by_digits, nearly, orderly, rounds, worth_moving};
 use crate::sort_texts::{self, Text};
-use crate::{AlignStr, panic_abort};
+use crate::{AlignStr, panic_abort, safe_len};
 use std::mem::MaybeUninit;
 
 /// Elements of `size` bytes, as many as there are keys.
@@ -15,13 +18,19 @@ struct Elements {
     size: usize,
 }
 
+impl Elements {
+    fn new(data: *mut u8, size: i64) -> Self {
+        Self { data, size: safe_len(size).unwrap_or_else(|()| panic_abort("the size of a sorted element is not a length")) }
+    }
+}
+
 /// # Safety
 /// `data` holds `count` elements of `size` bytes, and `keys` as many keys. Nothing else reads or writes them during the
 /// call. The keys have no meaning after it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_sort_by_int(data: *mut u8, keys: *mut i64, size: i64, count: i64) {
     if let Some(keys) = unsafe { several(keys, count) } {
-        by_ints(Elements { data, size: size as usize }, keys);
+        by_ints(Elements::new(data, size), keys);
     }
 }
 
@@ -30,7 +39,7 @@ pub unsafe extern "C" fn align_rt_sort_by_int(data: *mut u8, keys: *mut i64, siz
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_sort_by_float(data: *mut u8, keys: *mut f64, size: i64, count: i64) {
     let Some(keys) = (unsafe { several(keys, count) }) else { return };
-    let elements = Elements { data, size: size as usize };
+    let elements = Elements::new(data, size);
     if keys.iter().any(|key| key.is_nan()) {
         let mut order = room(keys.len());
         order.extend(keys.iter().copied().zip(0usize..));
@@ -51,7 +60,7 @@ pub unsafe extern "C" fn align_rt_sort_by_float(data: *mut u8, keys: *mut f64, s
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn align_rt_sort_by_text(data: *mut u8, keys: *mut AlignStr, size: i64, count: i64) {
     let Some(keys) = (unsafe { several(keys, count) }) else { return };
-    let (elements, count) = (Elements { data, size: size as usize }, keys.len());
+    let (elements, count) = (Elements::new(data, size), keys.len());
     if keys.windows(2).all(|pair| !sort_texts::less(&pair[1], &pair[0])) {
         return;
     }
