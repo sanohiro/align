@@ -33,8 +33,9 @@ impl Drop for Digest {
     }
 }
 
-/// The context with which a thread hashes whole inputs. To make one costs more than to hash a short input. After a digest
-/// it holds no input any more: OpenSSL clears its block.
+/// The context with which a thread hashes whole inputs by SHA-1 and SHA-256. To make one costs more than to hash a short
+/// input. OpenSSL clears their block at the end of a digest (`HASH_FINAL`), so no input stays in it. It does not clear the
+/// block of SHA-512, which therefore has a context for each digest: freeing one clears it.
 struct Kept(core::cell::Cell<*mut c_void>);
 
 impl Drop for Kept {
@@ -48,16 +49,16 @@ thread_local! {
     static KEPT: Kept = const { Kept(core::cell::Cell::new(core::ptr::null_mut())) };
 }
 
-/// Write the digest of `data` by `kind`, which is null or a fetched algorithm.
-pub(crate) fn hash_whole(kind: *const c_void, data: &[u8], output: &mut [u8; crate::EVP_MAX_MD_SIZE], len: &mut c_uint) -> bool {
+/// Write the digest of `data` by `kind`, which is null or a fetched algorithm. `keep` says that it clears its block.
+pub(crate) fn hash_whole(keep: bool, kind: *const c_void, data: &[u8], output: &mut [u8; crate::EVP_MAX_MD_SIZE], len: &mut c_uint) -> bool {
     if kind.is_null() {
         return false;
     }
-    match KEPT.try_with(|kept| hash_with(kept, kind, data, output, len)) {
-        Ok(hashed) => hashed,
-        // A thread which ends has no kept context any more.
-        Err(_) => hash_with(&Kept(core::cell::Cell::new(core::ptr::null_mut())), kind, data, output, len),
+    // A thread which ends has no kept context any more.
+    if keep && let Ok(hashed) = KEPT.try_with(|kept| hash_with(kept, kind, data, output, len)) {
+        return hashed;
     }
+    hash_with(&Kept(core::cell::Cell::new(core::ptr::null_mut())), kind, data, output, len)
 }
 
 fn hash_with(kept: &Kept, kind: *const c_void, data: &[u8], output: &mut [u8; crate::EVP_MAX_MD_SIZE], len: &mut c_uint) -> bool {

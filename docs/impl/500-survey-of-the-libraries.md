@@ -52,7 +52,7 @@ None of these has a new candidate. `json.doc` had its plans, the last ones [433]
 | 6 | `log` | 130 | Left, as `pow` |
 | 7 | Random numbers | 30 | [Done](505-random-numbers-in-the-program.md): noise takes 18 % fewer cycles |
 | 8 | `put_*` and `append` of short buffers | | [Done](503-buffer-headers-in-the-frame.md): 1.1 to 1.6 times C and Rust with 16 elements are now 1.03 to 1.1. No profile had them |
-| 9 | Sorts of records by fields, 16 to 1,000 | | Left. 1.1 to 1.55 times with a comparison function. The consumers sort with `sort` and `sort_by_key`, which are faster than Rust since [plan 478](478-elements-sorted-by-keys.md), and no profile shows a sort |
+| 9 | Sorts of records by fields, 16 to 1,000 | | Left. 1.1 to 1.55 times with a comparison function. The consumers sort with `sort` and `sort_by_key`, which are faster than Rust since [plan 478](478-elements-sorted-by-keys.md), and no profile shows a sort. `sort_by_key` of 16 whole numbers takes 1.6 times as long as in Rust, seven cycles for each, but their keys are texts |
 | 10 | `builder_slices`, words of a text by a call, `push` of wide records | | The first is [done](504-parts-of-a-known-length.md): 1.5 times Rust is now 0.65. The others, 1.2 to 1.3 times, are left: none seen in a profile |
 | 11 | `time.instant`, short digests | | [Done](506-the-clock-and-short-digests.md): 25 to 11 ns and 140 to 79 ns. No profile had them |
 

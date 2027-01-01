@@ -17427,7 +17427,9 @@ fn monotonic_ns() -> i64 {
         if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0 {
             panic_abort("time.instant: the clock failed");
         }
-        time.tv_sec as i64 * 1_000_000_000 + time.tv_nsec as i64
+        #[allow(clippy::useless_conversion)] // Both are narrower on some targets.
+        let (seconds, rest) = (i64::from(time.tv_sec), i64::from(time.tv_nsec));
+        seconds * 1_000_000_000 + rest
     }
 }
 
@@ -21187,7 +21189,7 @@ pub unsafe extern "C" fn align_rt_crypto_random(b: *mut Buffer) {
 // ---------------------------------------------------------------------------------------------
 // std.crypto — sha1 / sha256 / sha512 via OpenSSL libcrypto (EVP). The keystone-library
 // strategy (crypto.md): reuse the existing engine rather than self-host a hash. All three
-// digests share one wrapper, which hashes the whole input with a context of the thread. Each
+// digests share one wrapper, which hashes the whole input, by SHA-1 and SHA-256 with a context of the thread. Each
 // algorithm is fetched by name once per process (OpenSSL >= 3.0). The driver always links `-lcrypto` (crypto.md: a universal system lib in the
 // `-lz`/`-lzstd` always-link class). A digest failure here has no valid-input case (hashing any
 // byte string succeeds) — an `rc != 1` is an engine/programming error and **aborts** (the
@@ -21270,7 +21272,7 @@ unsafe fn crypto_digest(kind: *mut c_void, expect_len: usize, data_ptr: *const u
     let mut mdlen: c_uint = 0;
     // An empty slice's `as_ptr()` is a non-null aligned dangling pointer; `count == 0` means
     // OpenSSL never reads it, so the empty-input hash is well-defined.
-    if !crypto_digest::hash_whole(kind, data, &mut md, &mut mdlen) {
+    if !crypto_digest::hash_whole(expect_len != EVP_MAX_MD_SIZE, kind, data, &mut md, &mut mdlen) {
         panic_abort("crypto: EVP digest failed");
     }
     // Defensive: the digest length must be exactly what the caller's `array<u8>` type promises, so a
@@ -46807,7 +46809,7 @@ mod tests {
         out
     }
 
-    /// The three digests take turns with one context of a thread, which also ends with it.
+    /// The three digests take turns in one thread, two of them with its context.
     #[test]
     fn digests_share_the_context_of_a_thread() {
         let hash = |kind: u8, text: &[u8]| {

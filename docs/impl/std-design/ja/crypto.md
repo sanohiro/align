@@ -56,9 +56,9 @@ AEAD の open における認証失敗は `Error.Invalid`（タグの不一致�
 
 ## New machinery required
 
-**OpenSSL libcrypto** への capability-gated FFI リンク（EVP ベースの操作を使う場合だけ `-lcrypto` をリンクする。一般には OpenSSL ≥ 3.0、Argon2id には ≥ 3.2 — Overview 参照）。EVP の上に構築するおよそ 6 個のランタイムラッパー: 共有の一括ダイジェスト（スレッドごとに1つのコンテキスト、fetchした `EVP_MD` でパラメータを差し替える）、HMAC（`EVP_MAC` の "HMAC"）、HKDF（`EVP_KDF_fetch("HKDF")` + `OSSL_PARAM` の salt/key/info）、Argon2id（`EVP_KDF_fetch("ARGON2ID")` + `OSSL_KDF_PARAM_ARGON2_*`）、そして P2 に従う全か無かの共有 AEAD seal/open ペア（`EVP_CIPHER`、AES-256-GCM / ChaCha20-Poly1305 でパラメータを差し替える）。加えて `constant_time_equal` の自前実装（分岐なし、早期 return なし）、OS の CSPRNG の上に構築する `crypto.random`。そして Argon2 のパラメータ構造体。
+**OpenSSL libcrypto** への capability-gated FFI リンク（EVP ベースの操作を使う場合だけ `-lcrypto` をリンクする。一般には OpenSSL ≥ 3.0、Argon2id には ≥ 3.2 — Overview 参照）。EVP の上に構築するおよそ 6 個のランタイムラッパー: 共有の一括ダイジェスト（SHA-1とSHA-256はスレッドごとに1つのコンテキストを使い回す、fetchした `EVP_MD` でパラメータを差し替える）、HMAC（`EVP_MAC` の "HMAC"）、HKDF（`EVP_KDF_fetch("HKDF")` + `OSSL_PARAM` の salt/key/info）、Argon2id（`EVP_KDF_fetch("ARGON2ID")` + `OSSL_KDF_PARAM_ARGON2_*`）、そして P2 に従う全か無かの共有 AEAD seal/open ペア（`EVP_CIPHER`、AES-256-GCM / ChaCha20-Poly1305 でパラメータを差し替える）。加えて `constant_time_equal` の自前実装（分岐なし、早期 return なし）、OS の CSPRNG の上に構築する `crypto.random`。そして Argon2 のパラメータ構造体。
 
-default providerの各algorithmは、最初の使用時に一度だけ名前でfetchし、プロセスの終了まで保持する。fetchしたobjectは不変で、全threadが共有する。HMACは公開keyを持つcontextも一つ保持し、それを複製するだけである。呼び出し側のkeyとdataがone-shotの呼び出しを越えて残ることはない。private keyとpublic keyの隔離されたproviderは対象外である。
+default providerの各algorithmは、最初の使用時に一度だけ名前でfetchし、プロセスの終了まで保持する。fetchしたobjectは不変で、全threadが共有する。HMACは公開keyを持つcontextも一つ保持し、それを複製するだけである。呼び出し側のkeyとdataがone-shotの呼び出しを越えて残ることはない。返したdigestは、次のdigestまでそのthreadのcontextに残る。private keyとpublic keyの隔離されたproviderは対象外である。
 
 ## Slice breakdown
 
