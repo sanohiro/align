@@ -294,14 +294,14 @@ public:
     OptimizationRemarkEmitter ORE(Caller);
     TargetLibraryInfoImpl LibImpl(Triple(Scratch.getTargetTriple()));
     TargetLibraryInfo LibInfo(LibImpl);
+    const TargetLowering *TL = MF.getSubtarget().getTargetLowering();
+    if (!TL) { Error = "missing target parameter classifier"; return false; }
     SelectionDAG DAG(TM, CodeGenOptLevel::Default);
-    DAG.init(MF, ORE, nullptr, &LibInfo, nullptr, nullptr, nullptr, Machines,
-             nullptr);
+    DAG.init(MF, ORE, nullptr, &LibInfo, &TL->getLibcallLoweringInfo(), nullptr,
+             nullptr, nullptr, Machines, nullptr);
     FunctionLoweringInfo FLI;
     FLI.set(*Caller, MF, &DAG);
     DAG.setFunctionLoweringInfo(&FLI);
-    const TargetLowering *TL = MF.getSubtarget().getTargetLowering();
-    if (!TL) { Error = "missing target parameter classifier"; return false; }
     TargetLowering::ArgListTy Args;
     for (unsigned I = 0; I < FT->getNumParams(); ++I) {
       Type *Ty = FT->getParamType(I);

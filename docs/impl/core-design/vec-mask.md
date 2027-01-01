@@ -59,7 +59,7 @@ determine whether LLVM selects vector instructions, multiple instructions or sca
 selection; retained vector IR without a provider can still scalarize later. Inspect the emitted
 object to establish final machine SIMD. [Plan 75](../75-portable-math-plan.md) owns this boundary.
 
-`expm1` and `log1p` use width-exact scalar libm calls for each lane; LLVM 22 has
+`expm1` and `log1p` use width-exact scalar libm calls for each lane; LLVM has
 no corresponding vector intrinsic. `explain-opt` reports this fallback.
 `x.expm1()` and `x.log1p()` avoid the cancellation caused by first computing
 `exp(x) - 1` or `log(1 + x)` at the receiver width. `y.atan2(x)` takes an exactly

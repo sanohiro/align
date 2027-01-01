@@ -9,7 +9,7 @@ typedef struct {
 } Slice;
 
 static inline uint64_t ashr17(uint64_t x) {
-    // This control is compiled only with clang-22 on two's-complement targets, where signed right
+    // This control is compiled only with clang on two's-complement targets, where signed right
     // shift is arithmetic. The cast therefore produces the same single LLVM `ashr` as Align.
     return (uint64_t)((int64_t)x >> 17);
 }

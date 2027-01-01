@@ -20,11 +20,11 @@ curl -fsSL https://sanohiro.github.io/align/install.sh | sudo sh
 sudo apt install alignc
 ```
 
-このセットアップスクリプトは、署名付きの Align リポジトリと公式の LLVM 22 リポジトリを追加します。2つ目のコマンドを実行するまでは、`alignc` 自体はインストールされません。対応する GitHub リリースから、アーカイブや `.deb` を直接取得することもできます。
+このセットアップスクリプトは、署名付きの Align リポジトリと公式の LLVM 23 リポジトリを追加します。2つ目のコマンドを実行するまでは、`alignc` 自体はインストールされません。対応する GitHub リリースから、アーカイブや `.deb` を直接取得することもできます。
 
 ## コンパイラをビルドする
 
-必要なのは **Rust 1.96 以上**、**LLVM 22**、ネイティブの C ツールチェーンと、OpenSSL・zstd・SQLite・**libpq 17 以上**の開発ライブラリです。Ubuntu 24.04 標準の libpq 16 では不足します。まずリポジトリを clone します。
+必要なのは **Rust 1.96 以上**、**LLVM 23**、ネイティブの C ツールチェーンと、OpenSSL・zstd・SQLite・**libpq 17 以上**の開発ライブラリです。Ubuntu 24.04 標準の libpq 16 では不足します。まずリポジトリを clone します。
 
 ```text
 git clone https://github.com/sanohiro/align
@@ -37,7 +37,7 @@ cd align
 scripts/cargo.sh build --workspace
 ```
 
-これでコンパイラは `./target/debug/alignc` に置かれます。`PATH` が通っていないため、フルパスで実行するかエイリアスを設定してください。（`--release` を付けてビルドすると `./target/release/alignc` が生成されます。コンパイラ自体の実行は速くなりますが、生成されるコードの性能は同じです。）なお、`alignc` は LLVM 22 を動的にリンクし、生成したプログラムのリンクには `cc` を呼び出すため、コンパイラの実行ファイルだけをコピーしてもネイティブツールチェーンへの依存は残ります。
+これでコンパイラは `./target/debug/alignc` に置かれます。`PATH` が通っていないため、フルパスで実行するかエイリアスを設定してください。（`--release` を付けてビルドすると `./target/release/alignc` が生成されます。コンパイラ自体の実行は速くなりますが、生成されるコードの性能は同じです。）なお、`alignc` は LLVM 23 を動的にリンクし、生成したプログラムのリンクには `cc` を呼び出すため、コンパイラの実行ファイルだけをコピーしてもネイティブツールチェーンへの依存は残ります。
 
 Ubuntu 24.04 標準の OpenSSL 3.0 を使用すれば、TLS、ハッシュ、HMAC、HKDF、AEAD などの機能を利用できます。ただし、`crypto.argon2id` のプロバイダは OpenSSL 3.2 で追加されたため、Argon2id が必要な場合は新しいバージョンの OpenSSL をインストールしてください。未対応の環境では、実行時に engine error が返されます。
 

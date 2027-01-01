@@ -33,11 +33,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       ALIGN_APT_PACKAGES: >-
-        llvm-22-dev clang-22 libclang-rt-22-dev lld-22
+        llvm-23-dev clang-23 libclang-rt-23-dev lld-23
         libpq-dev libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev
       # Fail closed on the linker per platform, same rule as ci.yml: the PGO
       # training phase links the whole examples/pkg.db corpus, so a missing
-      # lld-22 would quietly make a release build slower rather than fail.
+      # lld-23 would quietly make a release build slower rather than fail.
       ALIGNC_LINKER: ${{ startsWith(matrix.os, 'ubuntu') && 'lld' || 'system' }}
 
     steps:
@@ -100,18 +100,18 @@ jobs:
               | sudo tee /etc/apt/sources.list.d/align-pgdg.list >/dev/null
           fi
           scripts/ci-apt-llvm.sh install --uncached
-          echo "LLVM_SYS_221_PREFIX=/usr/lib/llvm-22" >> "$GITHUB_ENV"
-          echo "LLVM_CONFIG=/usr/lib/llvm-22/bin/llvm-config" >> "$GITHUB_ENV"
-          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          echo "LLVM_SYS_231_PREFIX=/usr/lib/llvm-23" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG=/usr/lib/llvm-23/bin/llvm-config" >> "$GITHUB_ENV"
+          echo "/usr/lib/llvm-23/bin" >> "$GITHUB_PATH"
 
       - name: Install LLVM and native libraries (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          brew install llvm@22 openssl@3 libpq zstd
-          LLVM_PREFIX="$(brew --prefix llvm@22)"
+          brew install llvm@23 openssl@3 libpq zstd
+          LLVM_PREFIX="$(brew --prefix llvm@23)"
           LIBPQ_PREFIX="$(brew --prefix libpq)"
-          echo "LLVM_SYS_221_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_231_PREFIX=$LLVM_PREFIX" >> "$GITHUB_ENV"
           echo "LLVM_CONFIG=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
           echo "$LLVM_PREFIX/bin" >> "$GITHUB_PATH"
           echo "$LIBPQ_PREFIX/bin" >> "$GITHUB_PATH"
@@ -399,7 +399,7 @@ jobs:
           Priority: optional
           Architecture: $DEB_ARCH
           Maintainer: sanohiro
-          Depends: llvm-22, clang-22, libclang-rt-22-dev, libpq-dev, libsqlite3-dev, libssl-dev, zlib1g-dev, libzstd-dev
+          Depends: llvm-23, clang-23, libclang-rt-23-dev, libpq-dev, libsqlite3-dev, libssl-dev, zlib1g-dev, libzstd-dev
           Description: AOT compiler for the Align programming language
            Align is a data-oriented language with predictable native performance.
            Ships alignc and align-repl, an AOT REPL that compiles and runs each
@@ -412,7 +412,7 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          ALIGN_APT_PACKAGES: llvm-22
+          ALIGN_APT_PACKAGES: llvm-23
         run: |
           scripts/ci-pgdg.sh
           scripts/ci-apt-llvm.sh install --uncached

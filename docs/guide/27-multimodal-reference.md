@@ -14,7 +14,7 @@ phoneme alignment, GPU fit and GPU release require real engine adapters.
 
 ## Run on Linux or WSL2
 
-Install LLVM 22 and FFmpeg/ffprobe. WSL2 must pass the existing child_scope kernel
+Install LLVM 23 and FFmpeg/ffprobe. WSL2 must pass the existing child_scope kernel
 feature probe. The full managed-process reference refuses unsupported kernels
 and macOS before starting its workers. Common source/model tests run on macOS.
 

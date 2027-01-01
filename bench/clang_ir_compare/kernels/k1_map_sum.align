@@ -1,5 +1,5 @@
 // K1 — map + sum reduction. Expected: vectorized reduction, `llvm.vector.reduce.add`.
-// The array VALUES are seeded from a runtime `n` (not a constant literal): LLVM 22's SCEV folds a
+// The array VALUES are seeded from a runtime `n` (not a constant literal): LLVM's SCEV folds a
 // reduction over a compile-time-constant array to a closed form (no vectorization), so opaque data
 // is required to mirror the C twin's opaque pointer parameter. See ../README.md.
 fn dbl(x: i64) -> i64 = x * 2

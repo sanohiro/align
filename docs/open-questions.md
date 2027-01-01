@@ -17,6 +17,12 @@ current callable surface use `draft.md` / `language-spec.md`; for current subsys
 
 **Socket endpoints (Plan268).** UDP receive returns the sender and stored byte count. Numeric local and peer endpoints own their host strings. A TCP listener or UDP socket may request a kernel-assigned port and read it through `local_addr()`.
 
+### LLVM 23 (SETTLED 2027-01-01)
+
+LLVM 23 is the minimum toolchain and the only version which the compiler is built with, tested with and shipped with. There is no
+path for an older one. The `rustc` which builds the compiler may have an older LLVM inside, never a newer one, because its bitcode of
+the runtime is read by LLVM 23. [Plan 490](impl/490-llvm-23.md) has the changes and the measurements.
+
 ### HTTP/2 client
 
 `cl.request_http2(req)` selects one whole response over verified HTTPS. It requires ALPN `h2`
@@ -1386,7 +1392,7 @@ float return the exact receiver type. Width-exact platform libm implements the
 operation without an exp-minus-one or log-of-rounded-one-plus-input rewrite.
 Both preserve signed zero, have defined IEEE exceptional result classes and
 remain Pure Copy without Align allocation. There is no global ULP or bit-identity
-promise. LLVM22's absent intrinsics require compiler-generated scalar calls for
+promise. LLVM's absent intrinsics require compiler-generated scalar calls for
 vectors; the shared visibility record reports this provenance. Standard spelling
 `log1p` replaces the previously unshipped `logp1` reservation without an alias.
 Other E2 functions and SIMD providers remain separate capabilities. E1's existing

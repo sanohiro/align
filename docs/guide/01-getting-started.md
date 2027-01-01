@@ -20,11 +20,11 @@ curl -fsSL https://sanohiro.github.io/align/install.sh | sudo sh
 sudo apt install alignc
 ```
 
-The setup script adds both the signed Align repository and the official LLVM 22 repository. It does not install `alignc` until you run the second command. Release archives and `.deb` files are also available directly from the corresponding GitHub release.
+The setup script adds both the signed Align repository and the official LLVM 23 repository. It does not install `alignc` until you run the second command. Release archives and `.deb` files are also available directly from the corresponding GitHub release.
 
 ## Building the compiler
 
-You need **Rust 1.96+**, **LLVM 22**, a native C toolchain, and the development libraries for OpenSSL, zstd, SQLite and **libpq 17+**. Ubuntu 24.04's default libpq 16 is too old. Clone the repository first:
+You need **Rust 1.96+**, **LLVM 23**, a native C toolchain, and the development libraries for OpenSSL, zstd, SQLite and **libpq 17+**. Ubuntu 24.04's default libpq 16 is too old. Clone the repository first:
 
 ```text
 git clone https://github.com/sanohiro/align
@@ -37,7 +37,7 @@ Follow the platform-specific [source setup](../../README.md#build-from-source), 
 scripts/cargo.sh build --workspace
 ```
 
-The compiler is now at `./target/debug/alignc`. It is not on `PATH`; either call it by path or add an alias. (A `--release` build produces `./target/release/alignc` — the compiler itself runs faster, the generated code is the same.) `alignc` dynamically uses LLVM 22 and invokes `cc` to link the programs it builds, so installing the executable alone does not remove those native toolchain requirements.
+The compiler is now at `./target/debug/alignc`. It is not on `PATH`; either call it by path or add an alias. (A `--release` build produces `./target/release/alignc` — the compiler itself runs faster, the generated code is the same.) `alignc` dynamically uses LLVM 23 and invokes `cc` to link the programs it builds, so installing the executable alone does not remove those native toolchain requirements.
 
 Ubuntu 24.04's default OpenSSL 3.0 is sufficient for TLS, hashes, HMAC, HKDF, and AEAD. The `crypto.argon2id` provider was added in OpenSSL 3.2; install a newer OpenSSL when you need that operation, otherwise it reports an engine error at runtime.
 

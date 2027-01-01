@@ -1,16 +1,14 @@
-# Pin llvm-sys to dynamic linking against libLLVM-22.so.
-# Unlike the Debian llvm-19 era (shared-only — it shipped no static components such as
-# libPolly.a, so dynamic linking was mandatory), the apt.llvm.org llvm-22 packages DO
-# ship the static archives and Polly is no longer a separate `--libs` component, so a
-# static build would work. We deliberately keep dynamic linking anyway: it links smaller,
-# matches the rustc-side LLVM, and avoids re-deriving the archive set on every host.
-# (llvm-config-22 --shared-mode still reports `shared`.)
+# Pin llvm-sys to dynamic linking against libLLVM-23.so.
+# The apt.llvm.org llvm-23 packages ship the static archives too, so a static build would
+# work. We deliberately keep dynamic linking anyway: it links smaller, and avoids
+# re-deriving the archive set on every host.
+# (llvm-config-23 --shared-mode still reports `shared`.)
 [env]
-LLVM_SYS_221_PREFER_DYNAMIC = "1"
+LLVM_SYS_231_PREFER_DYNAMIC = "1"
 
-# LLVM 22, which is in rustc 1.96 too, unrolls loops for processors of Apple with several totals. Where a loop
+# LLVM 22, which is in rustc 1.96, unrolls loops for processors of Apple with several totals. Where a loop
 # subtracts from its total, it takes them from each other at the end, where their sum is wanted
-# (https://github.com/llvm/llvm-project/issues/201065, corrected in LLVM 23). `alignc` gives the same option to its own
-# LLVM (`keep_one_total`). RUSTFLAGS in the environment replaces this list, so it has to repeat the option.
+# (https://github.com/llvm/llvm-project/issues/201065). LLVM 23, which `alignc` uses for programs, is correct, so the
+# option can go with a rustc which has it. RUSTFLAGS in the environment replaces this list, so it has to repeat the option.
 [target.aarch64-apple-darwin]
 rustflags = ["-Cllvm-args=-unroll-add-parallel-reductions=false"]

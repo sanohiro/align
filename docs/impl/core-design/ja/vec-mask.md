@@ -50,7 +50,7 @@ provider のない retained vector IR は後段でも scalarize され得るた�
 machine SIMD は出力 object の検査で確かめる。[Plan 75](../../75-portable-math-plan.md) がこの境界を定める。
 
 `expm1` と `log1p` は、各レーンの幅に一致するスカラー libm 関数を呼ぶ。
-LLVM 22 に対応するベクタ intrinsic はなく、このフォールバックは `explain-opt` に表示される。
+LLVM に対応するベクタ intrinsic はなく、このフォールバックは `explain-opt` に表示される。
 `x.expm1()` と `x.log1p()` は、レシーバの精度で先に `exp(x) - 1` や `log(1 + x)` を
 計算すると生じる桁落ちを避ける。`y.atan2(x)` の引数はレシーバと同じベクタ型で、
 スカラーのブロードキャストは行わない。結果は [-pi, pi] のラジアン値になる。

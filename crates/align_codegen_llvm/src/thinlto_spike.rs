@@ -126,10 +126,10 @@ mod tests {
     // Q1 (collapse): ThinLTOCodeGenerator C API on summary-LESS bitcode.
     // ------------------------------------------------------------------
     #[test]
-    #[ignore = "spike: requires clang-22 + LLVM C++ shim"]
+    #[ignore = "spike: requires clang-23 + LLVM C++ shim"]
     #[cfg(unix)]
     fn collapse_thinltocodegen_rejects_summaryless() {
-        assert!(have_tool("clang-22"), "clang-22 required");
+        assert!(have_tool("clang-23"), "clang-23 required");
         let dir = scratch();
         let ac = dir.join("a.c");
         let bc = dir.join("b.c");
@@ -138,7 +138,7 @@ mod tests {
         let abc = dir.join("a.plain.bc");
         let bbc = dir.join("b.plain.bc");
         for (src, out) in [(&ac, &abc), (&bc, &bbc)] {
-            let ok = Command::new("clang-22")
+            let ok = Command::new("clang-23")
                 .args(["-O2", "-emit-llvm", "-c"])
                 .arg(src)
                 .arg("-o")
@@ -210,7 +210,7 @@ mod tests {
     // Entry #1 emits a real summary section.
     // ------------------------------------------------------------------
     #[test]
-    #[ignore = "spike: requires LLVM C++ shim + llvm-bcanalyzer-22"]
+    #[ignore = "spike: requires LLVM C++ shim + llvm-bcanalyzer-23"]
     fn entry1_emits_summary_bearing_bitcode() {
         let dir = scratch();
         let ctx = Context::create();
@@ -219,8 +219,8 @@ mod tests {
         emit_prelink(&m, "modA", &out);
         assert!(out.exists() && std::fs::metadata(&out).unwrap().len() > 0);
 
-        if have_tool("llvm-bcanalyzer-22") {
-            let dump = Command::new("llvm-bcanalyzer-22").arg("--dump").arg(&out).output().unwrap();
+        if have_tool("llvm-bcanalyzer-23") {
+            let dump = Command::new("llvm-bcanalyzer-23").arg("--dump").arg(&out).output().unwrap();
             let text = String::from_utf8_lossy(&dump.stdout);
             assert!(text.contains("GLOBALVAL_SUMMARY_BLOCK"), "entry1 output has NO summary block:\n{text}");
             eprintln!("[entry1] summary-bearing bitcode confirmed.");

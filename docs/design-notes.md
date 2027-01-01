@@ -73,7 +73,7 @@ surface, special values and inspection contract.
 Cancellation-sensitive `expm1` and `log1p` preserve their own operation identity;
 rewriting them as `exp(x)-1` or `log(1+x)` would lose small inputs before the
 final result. Width-exact system libm supplies both methods on supported targets.
-LLVM22 has no corresponding vector intrinsic, so explicit vectors use visible
+LLVM has no corresponding vector intrinsic, so explicit vectors use visible
 lane-wise scalar calls. E1 retains its existing vector-intrinsic contract;
 shipping this useful pair does not require every reserved E2 operation or a new
 SIMD provider. Native effects must not be erased by invented LLVM attributes,

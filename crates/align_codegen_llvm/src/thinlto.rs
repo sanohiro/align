@@ -442,7 +442,7 @@ fn portable_tuning_reaches_local_and_imported_bodies() -> Result<(), Box<dyn std
         .map_err(|e| e.to_string())?;
     for (index, source) in modules.iter().enumerate() {
         let ctx = Context::create();
-        let buf = MemoryBuffer::create_from_memory_range_copy(source.to_bytes_with_nul(), &ids[index]);
+        let buf = MemoryBuffer::create_from_memory_range_copy(source.to_bytes(), &ids[index]);
         let module = ctx.create_module_from_ir(buf)?;
         module.set_triple(&tm.get_triple());
         module.set_data_layout(&tm.get_target_data().get_data_layout());

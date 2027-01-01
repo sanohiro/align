@@ -131,7 +131,7 @@ Apple ターゲットでは、deployment target は生成する成果物の最�
 ```text
 alignc build app.align --profile fast --pgo-instrument
 ./app                                      # 表示された .profraw file を書く
-llvm-profdata-22 merge default.profraw -o app.profdata
+llvm-profdata-23 merge default.profraw -o app.profdata
 alignc build app.align --profile fast --pgo-use app.profdata
 ```
 
@@ -153,7 +153,7 @@ UTF-8 の絶対パスで実行可能な通常ファイルを指定してくだ�
 リンカー探索、シンボル削除、サイズ調査には通常のツールチェーン設定が必要です。
 実行ファイルの内容認証や、検証後のファイル差し替え防止は行いません。
 
-`alignc` は既定ではシステムの C ドライバ経由でリンクします。ELF ターゲットでは、利用可能なら LLVM の `ld.lld` を使うよう選択したドライバに指示します。Debian/Ubuntu では `lld-22` という別パッケージなので、`llvm-22-dev` だけでは入りません。環境変数 `ALIGNC_LINKER` で選択を固定できます。
+`alignc` は既定ではシステムの C ドライバ経由でリンクします。ELF ターゲットでは、利用可能なら LLVM の `ld.lld` を使うよう選択したドライバに指示します。Debian/Ubuntu では `lld-23` という別パッケージなので、`llvm-23-dev` だけでは入りません。環境変数 `ALIGNC_LINKER` で選択を固定できます。
 
 ```text
 ALIGNC_LINKER=lld       ELF: ld.lld を使う。見つからなければ明示的に失敗

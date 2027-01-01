@@ -39,7 +39,7 @@ key_fingerprint=6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
 mkdir -p "$bin" "$prefix/bin" \
   "$fakeroot/etc/apt/apt.conf.d" "$fakeroot/etc/apt/sources.list.d"
 printf 'ID=ubuntu\nVERSION_CODENAME=noble\n' > "$fakeroot/etc/os-release"
-printf '#!/bin/sh\necho 22.1.8\n' > "$prefix/bin/llvm-config"
+printf '#!/bin/sh\necho 23.1.8\n' > "$prefix/bin/llvm-config"
 chmod +x "$prefix/bin/llvm-config"
 
 cat > "$bin/sudo" <<'STUB'
@@ -75,7 +75,7 @@ case "$1" in
   --configure) exit 0 ;;
 esac
 if [[ "${STUB_DPKG_FAIL:-0}" == 1 && "$1" == "--install" ]]; then
-  echo "stub dpkg: conflicting packages - not installing python3-lldb-22" >&2
+  echo "stub dpkg: conflicting packages - not installing python3-lldb-23" >&2
   exit 1
 fi
 exit 0
@@ -125,13 +125,13 @@ suite=""
 [[ -f "$STUB_SOURCES" ]] && suite="$(awk '{ print $(NF-1) }' "$STUB_SOURCES")"
 printf '%s:\n' "$2"
 if [[ "$suite" == "${STUB_GOOD_SUITE:-}" ]]; then
-  printf '  Installed: (none)\n  Candidate: 1:22.1.8-1\n  Version table:\n'
-  printf '     1:22.1.8-1 500\n'
+  printf '  Installed: (none)\n  Candidate: 1:23.1.8-1\n  Version table:\n'
+  printf '     1:23.1.8-1 500\n'
   printf '        500 https://apt.llvm.org/noble %s/main amd64 Packages\n' "$suite"
 else
   # Installed locally (a restored set unpacked it), served by nobody.
-  printf '  Installed: 1:22.1.8-1\n  Candidate: 1:22.1.8-1\n  Version table:\n'
-  printf ' *** 1:22.1.8-1 100\n'
+  printf '  Installed: 1:23.1.8-1\n  Candidate: 1:23.1.8-1\n  Version table:\n'
+  printf ' *** 1:23.1.8-1 100\n'
   printf '        100 /var/lib/dpkg/status\n'
 fi
 STUB
@@ -157,8 +157,8 @@ done
 [[ "${STUB_APT_INSTALL_RC:-0}" != 0 ]] && exit "${STUB_APT_INSTALL_RC}"
 if [[ "${STUB_APT_RESOLVES:-1}" == 1 ]]; then
   mkdir -p "$STUB_ARCHIVES"
-  printf 'resolved-a' > "$STUB_ARCHIVES/llvm-22-dev_1.deb"
-  printf 'resolved-b' > "$STUB_ARCHIVES/clang-22_1.deb"
+  printf 'resolved-a' > "$STUB_ARCHIVES/llvm-23-dev_1.deb"
+  printf 'resolved-b' > "$STUB_ARCHIVES/clang-23_1.deb"
 fi
 exit 0
 STUB
@@ -194,11 +194,11 @@ grep -Fq "$key_fingerprint" "$under_test" || {
 }
 
 export RUNNER_OS=Linux RUNNER_ARCH=X64 ImageVersion=20260803.1.0
-export ALIGN_APT_PACKAGES="llvm-22-dev clang-22"
+export ALIGN_APT_PACKAGES="llvm-23-dev clang-23"
 export STUB_SOURCES="$sources"
 export STUB_LOG="$apt_log"
 export STUB_GPG_FPR="$key_fingerprint"
-export STUB_GOOD_SUITE=llvm-toolchain-noble-22
+export STUB_GOOD_SUITE=llvm-toolchain-noble-23
 
 failures=0
 output=""
@@ -213,16 +213,16 @@ fail() {
 seed_archives() { # $1=directory $2=manifest shape
   rm -rf "$1"
   mkdir -p "$1"
-  printf 'aaa' > "$1/llvm-22-dev_1.deb"
-  printf 'bbb' > "$1/clang-22_1.deb"
+  printf 'aaa' > "$1/llvm-23-dev_1.deb"
+  printf 'bbb' > "$1/clang-23_1.deb"
   case "$2" in
     good) (cd "$1" && sha256sum ./*.deb > SHA256SUMS) ;;
     none) ;;
     empty) rm -f "$1"/*.deb ;;
-    truncated) (cd "$1" && sha256sum ./llvm-22-dev_1.deb > SHA256SUMS) ;;
+    truncated) (cd "$1" && sha256sum ./llvm-23-dev_1.deb > SHA256SUMS) ;;
     corrupt)
       (cd "$1" && sha256sum ./*.deb > SHA256SUMS)
-      printf 'XXX' > "$1/clang-22_1.deb"
+      printf 'XXX' > "$1/clang-23_1.deb"
       ;;
   esac
 }
@@ -244,15 +244,15 @@ run_install() {
   mkdir -p "$run_dir"
   rm -f "$sources" "$keyring"
   : > "$apt_log"
-  seed_archives "$run_dir/apt-archives-llvm-22" "$manifest"
+  seed_archives "$run_dir/apt-archives-llvm-23" "$manifest"
 
   # bash 3.2 treats an empty array as unbound under `set -u`.
   local status=0
-  output="$(env RUNNER_TEMP="$run_dir" STUB_ARCHIVES="$run_dir/apt-archives-llvm-22" \
+  output="$(env RUNNER_TEMP="$run_dir" STUB_ARCHIVES="$run_dir/apt-archives-llvm-23" \
     ${environment[@]+"${environment[@]}"} \
     /bin/bash "$script" install "$@" 2>&1)" || status=$?
   [[ "$status" == "$want" ]] || fail "$label: exit $status, expected $want"
-  archives_dir="$run_dir/apt-archives-llvm-22"
+  archives_dir="$run_dir/apt-archives-llvm-23"
 }
 
 expect_output() {
@@ -276,17 +276,17 @@ refute_apt() {
 # the one assertion that keeps that class closed by machinery.
 run_install "authoritative install" empty 0
 expect_apt "the cache-miss authoritative install omits --no-remove" \
-  'call=install -y --no-remove llvm-22-dev clang-22'
+  'call=install -y --no-remove llvm-23-dev clang-23'
 run_install "uncached install --no-remove" none 0 -- --uncached
 expect_apt "the uncached authoritative install omits --no-remove" \
-  'call=install -y --no-remove llvm-22-dev clang-22'
+  'call=install -y --no-remove llvm-23-dev clang-23'
 run_install "repair install --no-remove" good 0 STUB_DPKG_FAIL=1 --
 expect_apt "the repair path's authoritative install omits --no-remove" \
   'call=install -y --no-remove '
 
 # --- cache hit: no apt, no repository, no network ---------------------------
 run_install "clean hit" good 0
-expect_output "a clean hit is not reported" 'installed the cached LLVM 22 package set \(2 archives\)'
+expect_output "a clean hit is not reported" 'installed the cached LLVM 23 package set \(2 archives\)'
 refute_apt "a clean hit still ran apt-get" '.'
 [[ -f "$sources" ]] && fail "a clean hit added the apt.llvm.org repository"
 
@@ -308,11 +308,11 @@ expect_apt "the repository was not added before the first repair" \
 expect_apt "the removal-allowing repair did not follow" \
   'repo=yes call=--fix-broken --yes install'
 expect_apt "the authoritative install did not run after the repair" \
-  'call=install -y --no-remove llvm-22-dev clang-22'
+  'call=install -y --no-remove llvm-23-dev clang-23'
 run_install "recovery survives failing repairs" good 0 \
   STUB_DPKG_FAIL=1 STUB_APT_UPDATE_RC=100 STUB_APT_FIX_NOREMOVE_RC=100 STUB_APT_FIX_RC=100 --
 expect_apt "a failing repair blocked the authoritative install" \
-  'call=install -y --no-remove llvm-22-dev clang-22'
+  'call=install -y --no-remove llvm-23-dev clang-23'
 
 # --- empty resolve: fatal only when an entry would be saved from it ---------
 run_install "empty resolve on a miss" empty 1 STUB_APT_RESOLVES=0 --
@@ -339,13 +339,13 @@ run_install "unconfigured package" good 1 STUB_PKG_MISSING=1 --
 expect_output "an unconfigured package does not fail closed" 'are not fully installed'
 
 # --- repository provenance --------------------------------------------------
-# An already-installed llvm-22-dev answers `Candidate:` out of dpkg's status
+# An already-installed llvm-23-dev answers `Candidate:` out of dpkg's status
 # file. Accepting that would skip the suite fallback and then fail in apt.
 run_install "versioned suite unavailable" none 0 STUB_GOOD_SUITE=llvm-toolchain-noble --
 expect_output "the unversioned suite was not tried" 'apt.llvm.org llvm-toolchain-noble offers'
 run_install "no suite serves the package" none 1 STUB_GOOD_SUITE=none --
 expect_output "a locally installed version was accepted as a candidate" \
-  'no llvm-22-dev candidate on apt.llvm.org'
+  'no llvm-23-dev candidate on apt.llvm.org'
 [[ -f "$sources" ]] && fail "a failed repository add left its sources list behind"
 
 # --- signing key ------------------------------------------------------------
@@ -357,16 +357,16 @@ expect_output "a failed key download was not reported" 'cannot download the apt.
 # --- miss then hit ----------------------------------------------------------
 round_trip="$tmp_dir/round-trip"
 rm -rf "$round_trip"
-mkdir -p "$round_trip/apt-archives-llvm-22"
+mkdir -p "$round_trip/apt-archives-llvm-23"
 rm -f "$sources"
 : > "$apt_log"
-env RUNNER_TEMP="$round_trip" STUB_ARCHIVES="$round_trip/apt-archives-llvm-22" \
+env RUNNER_TEMP="$round_trip" STUB_ARCHIVES="$round_trip/apt-archives-llvm-23" \
   /bin/bash "$script" install >/dev/null 2>&1 || fail "round trip: the miss failed"
 : > "$apt_log"
-output="$(env RUNNER_TEMP="$round_trip" STUB_ARCHIVES="$round_trip/apt-archives-llvm-22" \
+output="$(env RUNNER_TEMP="$round_trip" STUB_ARCHIVES="$round_trip/apt-archives-llvm-23" \
   /bin/bash "$script" install 2>&1)" || fail "round trip: the hit failed"
 expect_output "the manifest a miss wrote was not accepted by the next run" \
-  'installed the cached LLVM 22 package set \(2 archives\)'
+  'installed the cached LLVM 23 package set \(2 archives\)'
 refute_apt "the second run still ran apt-get" '.'
 
 # --- cache key --------------------------------------------------------------
@@ -374,9 +374,9 @@ output=""
 key_of() {
   env RUNNER_TEMP="$tmp_dir/key" "$@" /bin/bash "$under_test" key
 }
-db_list="llvm-22-dev clang-22 libclang-rt-22-dev lld-22 libpq-dev postgresql-client-17 libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev make perl"
-reversed_list="perl make libzstd-dev zlib1g-dev libssl-dev libsqlite3-dev postgresql-client-17 libpq-dev lld-22 libclang-rt-22-dev clang-22 llvm-22-dev"
-lint_list="llvm-22-dev clang-22 libclang-rt-22-dev lld-22 libpq-dev libssl-dev zlib1g-dev libzstd-dev make perl"
+db_list="llvm-23-dev clang-23 libclang-rt-23-dev lld-23 libpq-dev postgresql-client-17 libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev make perl"
+reversed_list="perl make libzstd-dev zlib1g-dev libssl-dev libsqlite3-dev postgresql-client-17 libpq-dev lld-23 libclang-rt-23-dev clang-23 llvm-23-dev"
+lint_list="llvm-23-dev clang-23 libclang-rt-23-dev lld-23 libpq-dev libssl-dev zlib1g-dev libzstd-dev make perl"
 db_key="$(key_of ALIGN_APT_PACKAGES="$db_list")"
 reversed_key="$(key_of ALIGN_APT_PACKAGES="$reversed_list")"
 lint_key="$(key_of ALIGN_APT_PACKAGES="$lint_list")"
@@ -389,8 +389,8 @@ grep -q -- "-${generation:-g?}-" <<< "$db_key" \
 [[ "$db_key" == "$reversed_key" ]] || fail "reordering the package list churned the cache key"
 [[ "$db_key" != "$lint_key" ]] || fail "the two job package lists share one cache entry"
 # set -f keeps a glob-hostile entry literal instead of expanding it in cwd.
-glob_key="$(key_of ALIGN_APT_PACKAGES="llvm-22-dev *")"
-glob_digest="$(printf '%s' '* llvm-22-dev ' | sha256sum | cut -c1-16)"
+glob_key="$(key_of ALIGN_APT_PACKAGES="llvm-23-dev *")"
+glob_digest="$(printf '%s' '* llvm-23-dev ' | sha256sum | cut -c1-16)"
 grep -q "$glob_digest" <<< "$glob_key" || fail "a glob in the package list was expanded: $glob_key"
 
 # --- argument handling ------------------------------------------------------
@@ -398,7 +398,7 @@ expect_exit() { # $1=label $2=expected exit; rest: arguments
   local label="$1" want="$2"
   shift 2
   local status=0
-  env RUNNER_TEMP="$tmp_dir/key" ALIGN_APT_PACKAGES="llvm-22-dev" \
+  env RUNNER_TEMP="$tmp_dir/key" ALIGN_APT_PACKAGES="llvm-23-dev" \
     /bin/bash "$under_test" "$@" >/dev/null 2>&1 || status=$?
   [[ "$status" == "$want" ]] || fail "$label: exit $status, expected $want"
 }
@@ -407,7 +407,7 @@ expect_exit "unknown mode" 2 bogus
 expect_exit "unknown install flag" 2 install --cached
 expect_exit "extra install argument" 2 install --uncached extra
 expect_exit "argument after key" 2 key --uncached
-env -u ImageVersion RUNNER_TEMP="$tmp_dir/key" ALIGN_APT_PACKAGES="llvm-22-dev" \
+env -u ImageVersion RUNNER_TEMP="$tmp_dir/key" ALIGN_APT_PACKAGES="llvm-23-dev" \
   /bin/bash "$under_test" key >/dev/null 2>&1 \
   && fail "a missing ImageVersion produced a cache key"
 env RUNNER_TEMP="$tmp_dir/key" ALIGN_APT_PACKAGES="" \

@@ -321,7 +321,7 @@ fn cancellation_math_reports_compiler_scalarization_in_every_profile() {
                 assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
                 let output=String::from_utf8_lossy(&out.stdout);
                 for (line,operation) in [(2,"expm1"),(3,"log1p")] {
-                    let expected=format!("vector math `{operation}` was scalarized before instruction selection — LLVM 22 has no vector intrinsic; emitted lane-wise libm calls; no vector math provider is configured");
+                    let expected=format!("vector math `{operation}` was scalarized before instruction selection — LLVM has no vector intrinsic; emitted lane-wise libm calls; no vector math provider is configured");
                     assert_eq!(output.lines().filter(|row|row.contains(&expected)&&row.contains(&format!(":{line}:"))).count(),1,"{profile}/{verbose}: {output}");
                 }
                 assert!(!output.contains("remains vector IR"),"{output}");
@@ -492,7 +492,7 @@ fn trigonometry_reports_intrinsic_disposition_in_every_profile() {
                         );
                     }
                     assert!(
-                        !output.contains("LLVM 22 has no vector intrinsic"),
+                        !output.contains("LLVM has no vector intrinsic"),
                         "{output}"
                     );
                     assert!(!output.contains("became machine SIMD"), "{output}");

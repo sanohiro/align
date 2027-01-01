@@ -127,13 +127,8 @@ mod tests {
     use inkwell::values::InstructionOpcode;
 
     fn parse<'ctx>(ctx: &'ctx Context, source: &str) -> Result<Module<'ctx>, String> {
-        ctx.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(
-            std::ffi::CString::new(source)
-                .map_err(|error| error.to_string())?
-                .as_bytes_with_nul(),
-            "return-owner",
-        ))
-        .map_err(|error| error.to_string())
+        ctx.create_module_from_ir(MemoryBuffer::create_from_memory_range_copy(source.as_bytes(), "return-owner"))
+            .map_err(|error| error.to_string())
     }
 
     fn target() -> Result<TargetMachine, String> {

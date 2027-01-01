@@ -7,7 +7,7 @@ class Align < Formula
   version "{{VERSION}}"
   license any_of: ["MIT", "Apache-2.0"]
 
-  depends_on "llvm@22"
+  depends_on "llvm@23"
   depends_on :macos
   depends_on "libpq"
   depends_on "openssl@3"

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 mode="${1:-native}"
-CLANG="${CLANG:-clang-22}"
+CLANG="${CLANG:-clang-23}"
 arch="$(uname -m)"
 case "$mode" in
   native)
@@ -111,5 +111,5 @@ rustc --edition=2021 harness.rs -o "$tmp/deep-pipeline" \
   -C opt-level=2 -C codegen-units=1 -C target-cpu="$rust_cpu" \
   -C link-arg="$tmp/kernels.o" -C link-arg="$tmp/controls.o"
 
-echo "target: $mode (Align/clang O2, LLVM 22)"
+echo "target: $mode (Align/clang O2, LLVM 23)"
 "$tmp/deep-pipeline"

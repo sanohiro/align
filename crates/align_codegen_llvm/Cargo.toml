@@ -10,13 +10,12 @@ align_sema = { path = "../align_sema" }
 align_ast = { path = "../align_ast" }
 align_hash = { path = "../align_hash" }
 align_interface = { path = "../align_interface" }
-inkwell = { version = "0.9", features = ["llvm22-1"] }
-# Add prefer-dynamic to the llvm-sys (221.x) that inkwell uses, forcing dynamic
-# linking against libLLVM-22.so. The apt.llvm.org llvm-22 packages DO ship the static
-# archives (Polly is no longer a separate `--libs` component in LLVM 22), so a static
-# build is now possible — but we keep dynamic linking: it is smaller to link, matches the
-# rustc-side toolchain, and avoids re-litigating the archive set. See .cargo/config.toml.
-llvm-sys = { version = "221", features = ["prefer-dynamic"] }
+inkwell = { version = "0.11", features = ["llvm23-1"] }
+# Add prefer-dynamic to the llvm-sys (231.x) that inkwell uses, forcing dynamic
+# linking against libLLVM-23.so. The apt.llvm.org llvm-23 packages ship the static archives
+# too, but dynamic linking is smaller and avoids re-litigating the archive set. See
+# .cargo/config.toml.
+llvm-sys = { version = "231", features = ["prefer-dynamic"] }
 libc = "0.2"
 
 [build-dependencies]
@@ -24,8 +23,8 @@ cc = "1"
 
 [features]
 # ThinLTO S0 feasibility spike. OFF by default: enabling it makes build.rs
-# compile the C++ shim (cpp/thinlto_shim.cpp), which requires the LLVM 22 C++
-# headers (llvm-22-dev, already a workspace prerequisite) and llvm-config-22 on
+# compile the C++ shim (cpp/thinlto_shim.cpp), which requires the LLVM 23 C++
+# headers (llvm-23-dev, already a workspace prerequisite) and llvm-config-23 on
 # PATH. Normal builds are unaffected.
 thinlto-spike = []
 

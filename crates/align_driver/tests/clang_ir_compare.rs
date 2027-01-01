@@ -3,10 +3,10 @@
 //! This does NOT assert Align == clang (shape differences are *findings*, recorded in that dir's
 //! README, not failures). It only proves the harness itself RUNS end to end when its tools are
 //! present: it invokes `run.sh` with the freshly-built `alignc` (so no nested `cargo build`) and
-//! `clang-22`, and checks it produced the comparison table and its own MATCH/DIVERGE summary.
+//! `clang-23`, and checks it produced the comparison table and its own MATCH/DIVERGE summary.
 //!
-//! Gating: x86-64 host (the pinned CPU tiers are x86) + LLVM backend + `clang-22` present. Anywhere
-//! one is missing the test skips cleanly — a machine without clang-22 is not a failure.
+//! Gating: x86-64 host (the pinned CPU tiers are x86) + LLVM backend + `clang-23` present. Anywhere
+//! one is missing the test skips cleanly — a machine without clang-23 is not a failure.
 
 mod common;
 use common::*;
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn clang22_available() -> bool {
-    Command::new("clang-22")
+    Command::new("clang-23")
         .arg("--version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -409,7 +409,7 @@ map body. Strides and element layouts are compile-time constants. LLVM can then:
 - see input as read-only while leaving input/context aliasing conservative unless proven;
 - pay one scheduler callback per coarse range instead of one indirect call per element.
 
-Use LLVM 22's semantic `captures(none)` spelling on pointer parameters that the kernel does not
+Use LLVM's semantic `captures(none)` spelling on pointer parameters that the kernel does not
 retain. The fresh output may additionally be `noalias` + `writeonly`; input and context may be
 `readonly`, but input must not be `noalias` because a Copy capture can contain a view of the same
 storage.

@@ -5,7 +5,7 @@
 //! that CPU's ISA extensions (AVX2 etc.) — leaving the vectorizer's `<4 x i64>` to be scalarized or
 //! narrowed at the backend. This suite settles it **empirically** at the machine-code level.
 //!
-//! Verdict (probed 2026-07-11, LLVM 19; re-verified 2026-07-12, LLVM 22): the empty feature string
+//! Verdict (probed 2026-07-11, LLVM 19; re-verified 2027-01-01, LLVM 23): the empty feature string
 //! is CORRECT. LLVM derives the ISA feature set from the CPU name itself (`getFeaturesForCPU`), so
 //! `x86-64-v3` enables AVX2 and the backend selects `ymm` / `vpaddq`; `x86-64-v2` stays on SSE
 //! (`xmm` / `paddq`, no `ymm`). No fix
@@ -41,7 +41,7 @@ fn ready() -> bool {
 
 /// A vectorizable int reduction over a runtime-length prefix whose element *values* are also seeded
 /// from a runtime value (`n := args.len()`), so both the trip count and the data are opaque. On
-/// LLVM 22 a runtime length alone is not enough — SCEV constant-folds a reduction over a
+/// LLVM 23 a runtime length alone is not enough — SCEV constant-folds a reduction over a
 /// compile-time-constant array to a closed form, so no `vpaddq` reduction would be emitted (see
 /// `vectorize_shapes.rs` module header, finding 1). Mirrors the `vectorize_shapes` reduction kernel
 /// so the two suites pin the same lowering from two lenses.

@@ -16,7 +16,7 @@ for roadmap M13 Slices 3a and 3b. Context: `07-roadmap.md` M13; adoption boundar
   DILocations and MIR carries **no source spans** (spans are dropped at HIR→MIR). Source
   anchoring is therefore a hard prerequisite of useful remarks, and the single real plumbing
   cost in the slice.
-- inkwell 0.9 / llvm-sys 191 expose **no remark-streamer or structured-remark C API**
+- inkwell and llvm-sys expose **no remark-streamer or structured-remark C API**
   (`setupLLVMOptimizationRemarks` is C++-only; nothing in the C API writes remark YAML during
   `LLVMRunPasses`). The only working capture path is the diagnostic handler (Mechanism A below),
   which yields a **flat** `"<file>:<line>:<col>: <message>"` string per remark — no structured
@@ -141,10 +141,10 @@ diagnostic voice (`file:line:col: message`, lowercase, terse, backticked code, r
 - **Honesty rule (load-bearing):** the message asserts only what the remark justifies. Concrete
   mappable cause → that cause, with an Align remedy only when the remark justifies it.
   Vague cause (`cost model`) → say only that; **never** upgrade a
-  cost-model decline into an aliasing story; no fabricated suggestions. LLVM22's
+  cost-model decline into an aliasing story; no fabricated suggestions. LLVM's
   standalone vectorization-profitability refusal uses the same CostModel diagnostic
   as its prefixed refusal; interleaving and SLP refusals are separate observations
-  ([Plan211](211-vectorization-cost-diagnostics.md)). Known LLVM22 memory-ordering,
+  ([Plan211](211-vectorization-cost-diagnostics.md)). Known LLVM memory-ordering,
   access-bound and call refusals remain distinct; they imply neither aliasing nor
   absence of a vector implementation. Unknown reasons use the neutral diagnostic,
   even when they contain a recognized keyword
@@ -716,7 +716,7 @@ explicit-vector E1, Plan234 or Plan235 operation, the optimized inspection path 
 selected optimized LLVM shape as eliminated or merged, retained vector IR, or
 scalarized before instruction selection. A scalarized row uses an LLVM reason when one is
 available. For Plan234 `expm1`/`log1p`, retained scalar calls instead carry the
-exact compiler reason `LLVM 22 has no vector intrinsic; emitted lane-wise libm calls`.
+exact compiler reason `LLVM has no vector intrinsic; emitted lane-wise libm calls`.
 Optimizer remarks cannot erase that provenance, and reconstruction shuffles
 cannot count as vector math. Provider absence is a separate stable fact: when no provider is
 configured, the report says final instruction selection may still scalarize a

@@ -27,7 +27,7 @@ fn target() -> BuildTarget {
 }
 
 fn clang22_available() -> bool {
-    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang-22".to_string());
+    let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang-23".to_string());
     Command::new(clang)
         .arg("--version")
         .stdout(std::process::Stdio::null())

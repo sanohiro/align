@@ -121,7 +121,7 @@ The instructions of the real programs are the same as before these fixes, within
 
 ## Left
 
-- The sums of rows, and sums of vectors: LLVM 22 may not use more than one total ([plan 481](481-loops-which-subtract.md)).
+- The sums of rows take 0.46 cycles and C 0.19, also with [LLVM 23](490-llvm-23.md), which may use more than one total again. Not looked at.
 - `xs[at[i]]` cannot be known in front.
 - The older pass still copies loops with a call in each round, where a check costs little.
 - Checks outside of loops which can never fail stay in MIR. LLVM finds most of them.

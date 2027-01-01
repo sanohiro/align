@@ -941,7 +941,7 @@ positive overflow is +∞. `log1p` maps +∞ to +∞, -1 to -∞ and values belo
 to target underflow behavior. Both are Pure Copy operations with no Align
 allocation and never abort. The same absence of a global ULP or bit-identity
 promise applies. They call width-exact native `expm1f`/`expm1` and
-`log1pf`/`log1p`; LLVM22 has no corresponding intrinsic. Vector lowering emits
+`log1pf`/`log1p`; LLVM has no corresponding intrinsic. Vector lowering emits
 one scalar call per lane in ascending order and `explain-opt` reports that
 compiler fallback. No `logp1` alias is provided. [Plan234](impl/234-cancellation-sensitive-math.md)
 owns the exact native identity and inspection contract.

@@ -7,8 +7,8 @@ cd "$repo_root"
 
 if [[ -n "${LLVM_CONFIG:-}" && -x "${LLVM_CONFIG}" ]]; then
   llvm_nm="$(dirname "$LLVM_CONFIG")/llvm-nm"
-elif command -v llvm-nm-22 >/dev/null 2>&1; then
-  llvm_nm="$(command -v llvm-nm-22)"
+elif command -v llvm-nm-23 >/dev/null 2>&1; then
+  llvm_nm="$(command -v llvm-nm-23)"
 elif command -v llvm-nm >/dev/null 2>&1; then
   llvm_nm="$(command -v llvm-nm)"
 elif [[ -x /opt/homebrew/opt/llvm/bin/llvm-nm ]]; then
@@ -49,8 +49,8 @@ fi
 # Compile the isolated C export for the same native target as rustc above.
 if [[ -n "${LLVM_CONFIG:-}" ]]; then
   clang="$("$LLVM_CONFIG" --bindir)/clang"
-elif command -v clang-22 >/dev/null 2>&1; then
-  clang=clang-22
+elif command -v clang-23 >/dev/null 2>&1; then
+  clang=clang-23
 else
   clang="$(dirname "$llvm_nm")/clang"
 fi
@@ -116,7 +116,7 @@ perl -ne '
     return @parts;
   }
   chomp;
-  # Parameter attributes such as LLVM 22 `captures(address, read_provenance)` contain nested
+  # Parameter attributes such as `captures(address, read_provenance)` contain nested
   # parentheses and commas. Match through the final signature-closing parenthesis on the line;
   # the previous non-greedy form stopped inside `captures(...)` and parsed `read_provenance` as a
   # parameter after rustc began emitting that attribute on runtime definitions.

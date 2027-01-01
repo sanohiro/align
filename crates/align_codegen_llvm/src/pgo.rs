@@ -1,6 +1,6 @@
 //! Instrument-PGO driver-facing surface (production).
 //!
-//! A safe Rust wrapper over the one C++ shim entry the llvm-sys 221 C API cannot
+//! A safe Rust wrapper over the one C++ shim entry the llvm-sys 231 C API cannot
 //! reach (`align_pgo_run_pipeline` in `cpp/thinlto_shim.cpp`): constructing a
 //! `PassBuilder` with a populated `std::optional<PGOOptions>` and running the
 //! per-module default pipeline — exactly clang's `-fprofile-generate` /
@@ -334,7 +334,7 @@ fn main() -> i32 {\n\
     }
 
     fn profile_runtime_archive() -> Option<PathBuf> {
-        let out = Command::new("clang-22")
+        let out = Command::new("clang-23")
             .arg("-print-file-name=libclang_rt.profile-x86_64.a")
             .output()
             .ok()?;
@@ -362,7 +362,7 @@ fn main() -> i32 {\n\
 
     // -- 3 (IR-shape): GEN module has counters + llvm.used pinning. -----------
     #[test]
-    #[ignore = "requires the PGO shim + cc + clang-22 profile rt"]
+    #[ignore = "requires the PGO shim + cc + clang-23 profile rt"]
     fn gen_ir_shape_has_counters() {
         let program = to_mir(BRANCHY);
         let ctx = Context::create();
@@ -412,14 +412,14 @@ fn main() -> i32 {\n\
 
     // -- 1 (end-to-end GEN): a real Align binary writes a .profraw at exit. ----
     #[test]
-    #[ignore = "requires the PGO shim + cc + clang-22 profile rt"]
+    #[ignore = "requires the PGO shim + cc + clang-23 profile rt"]
     fn gen_program_writes_profraw_end_to_end() {
         let dir = scratch();
         let obj = dir.join("branchy.gen.o");
         emit_gen_object(&obj);
 
         let Some(profrt) = profile_runtime_archive() else {
-            eprintln!("[e2e] clang-22 profile runtime archive not found; skipping.");
+            eprintln!("[e2e] clang-23 profile runtime archive not found; skipping.");
             return;
         };
         let runtime = runtime_archive();
@@ -453,14 +453,14 @@ fn main() -> i32 {\n\
 
     // -- 1+2 (full round trip): gen -> run -> merge -> use -> branch_weights. --
     #[test]
-    #[ignore = "requires the PGO shim + cc + clang-22 + llvm-profdata-22"]
+    #[ignore = "requires the PGO shim + cc + clang-23 + llvm-profdata-23"]
     fn use_pipeline_applies_branch_weights_no_mismatch() {
-        if !have_tool("llvm-profdata-22") {
-            eprintln!("[use] llvm-profdata-22 not found; skipping.");
+        if !have_tool("llvm-profdata-23") {
+            eprintln!("[use] llvm-profdata-23 not found; skipping.");
             return;
         }
         let Some(profrt) = profile_runtime_archive() else {
-            eprintln!("[use] clang-22 profile runtime archive not found; skipping.");
+            eprintln!("[use] clang-23 profile runtime archive not found; skipping.");
             return;
         };
         let dir = scratch();
@@ -497,7 +497,7 @@ fn main() -> i32 {\n\
 
         let profdata = dir.join("branchy.profdata");
         assert!(
-            Command::new("llvm-profdata-22")
+            Command::new("llvm-profdata-23")
                 .args(["merge", "-o"])
                 .arg(&profdata)
                 .arg(&profraw)

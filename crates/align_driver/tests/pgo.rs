@@ -13,8 +13,8 @@
 //!
 //! Tool-gated: the instrument link needs clang's profile runtime archive; the round trip
 //! needs `llvm-profdata`. All tools are resolved through the product's own version-matched
-//! resolver (`align_driver::llvm_tool` / `common::llvm_readobj`, honoring `LLVM_SYS_221_PREFIX`
-//! → `<tool>-22` → `<tool>`), never hardcoded names. Tests skip (pass) when a required tool is
+//! resolver (`align_driver::llvm_tool` / `common::llvm_readobj`, honoring `LLVM_SYS_231_PREFIX`
+//! → `<tool>-23` → `<tool>`), never hardcoded names. Tests skip (pass) when a required tool is
 //! absent, matching the repo's existing external-tool gates.
 
 mod common;

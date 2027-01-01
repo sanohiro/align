@@ -3017,13 +3017,13 @@ release_apt_packages="$(
     in_packages { exit }
   ' "$release_workflow"
 )"
-expected_release_apt_packages='llvm-22-dev clang-22 libclang-rt-22-dev lld-22 libpq-dev libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev'
+expected_release_apt_packages='llvm-23-dev clang-23 libclang-rt-23-dev lld-23 libpq-dev libsqlite3-dev libssl-dev zlib1g-dev libzstd-dev'
 if [[ "$release_apt_packages" != "$expected_release_apt_packages" ]]; then
   echo "the release runner dependency mapping changed: $release_apt_packages" >&2
   exit 1
 fi
 debian_dependencies="$(sed -n 's/^          Depends: //p' "$release_workflow")"
-expected_debian_dependencies='llvm-22, clang-22, libclang-rt-22-dev, libpq-dev, libsqlite3-dev, libssl-dev, zlib1g-dev, libzstd-dev'
+expected_debian_dependencies='llvm-23, clang-23, libclang-rt-23-dev, libpq-dev, libsqlite3-dev, libssl-dev, zlib1g-dev, libzstd-dev'
 if [[ "$debian_dependencies" != "$expected_debian_dependencies" ]]; then
   echo "the Debian compiler package dependency mapping changed: $debian_dependencies" >&2
   exit 1
@@ -3055,7 +3055,7 @@ formula_dependencies="$(
   sed -n 's/^  depends_on "\([^"]*\)"$/\1/p' "$formula_template" \
     | LC_ALL=C sort | paste -sd, -
 )"
-if [[ "$formula_dependencies" != "libpq,llvm@22,openssl@3,zstd" ]]; then
+if [[ "$formula_dependencies" != "libpq,llvm@23,openssl@3,zstd" ]]; then
   echo "the Homebrew dependency mapping changed: $formula_dependencies" >&2
   exit 1
 fi

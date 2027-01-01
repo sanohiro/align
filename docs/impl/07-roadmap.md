@@ -2634,6 +2634,10 @@ Emitting the modern `captures(none)` attribute directly makes the printer emit
 emit-llvm` output to `llvm-as` and asserts it assembles). The textual `emit-llvm | llvm-as-22` dev
 path is no longer broken; the M14 bitcode/ThinLTO boundary no longer inherits this as a caveat.
 
+**LLVM 22 → 23, 2027-01-01.** inkwell 0.11 (`llvm23-1`), llvm-sys 231. LLVM 23 is the minimum toolchain now, for building the compiler,
+for CI and for the packages. [Plan 490](490-llvm-23.md) has what changed and what it measured. The records below keep the versions
+with which they were made.
+
 ## Post-upgrade wave (M14 candidates, in order — bitcode compatibility dictates the sequence)
 
 Original candidate order: ThinLTO → runtime-as-bitcode → instrument PGO → sample PGO / BOLT.

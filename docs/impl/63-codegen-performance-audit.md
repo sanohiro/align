@@ -75,8 +75,8 @@ pipeline string while leaving TargetMachine level or function attributes fixed.
 | dev | `default<O0>` | None | no size attributes | off |
 | release | `default<O2>` | Default | no size attributes | on |
 | fast | `default<O3>` | Aggressive | no size attributes | on |
-| small | `default<Os>` | Default | `optsize` | off |
-| tiny | `default<Oz>` | Default | `optsize`, `minsize` | off |
+| small | `default<O2>` | Default | `optsize` | off |
+| tiny | `default<O2>` | Default | `optsize`, `minsize` | off |
 
 Raw IR is the verified module after construction, any requested runtime-bitcode
 merge/normalization and profile size-attribute application, before the optimizer
