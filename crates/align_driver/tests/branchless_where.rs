@@ -800,3 +800,96 @@ fn a_filtered_array_calls_what_somebody_can_notice() {
     assert_eq!(String::from_utf8_lossy(&result.stdout), "1\n2\n3\n2\n1\n2\n20\n3\n30\n1\n10\n20\n30\n-1\n45\n");
     assert!(String::from_utf8_lossy(&result.stderr).contains("division by zero"), "{result:?}");
 }
+
+/// Plan 497. Bytes are filtered in blocks of 64, and what is behind them one by one.
+#[test]
+fn filtered_bytes_are_the_kept_ones_in_their_order() {
+    if !backend_available() {
+        return;
+    }
+    let source = r#"Pair { of: i32, by: i32 }
+fn at(i: i64) -> i64 = ((i + 11) * 6364136223846793005 >> 33) & 255
+fn bytes(n: i64) -> array<u8> {
+  mut b: array_builder<u8> := array_builder(n)
+  mut i := 0
+  loop {
+    if i == n { break }
+    b.push(at(i) as u8)
+    i = i + 1
+  }
+  return b.build()
+}
+fn word(c: u8) -> bool = (c >= 97 as u8 && c <= 122 as u8) || (c >= 65 as u8 && c <= 90 as u8) || c == 95 as u8
+fn sum_to(hash: i64, x: u8) -> i64 = hash * 31 + x as i64
+// What a loop with branches finds, each one changed by `mask`.
+fn kept(xs: slice<u8>, k: i64, mask: i64) -> i64 {
+  mut hash := 1
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    if (xs[i] as i64) < k { hash = sum_to(hash, ((xs[i] as i64) ^ mask) as u8) }
+    i = i + 1
+  }
+  return hash
+}
+fn words(xs: slice<u8>) -> i64 {
+  mut hash := 1
+  mut i := 0
+  loop {
+    if i == xs.len() { break }
+    if word(xs[i]) { hash = sum_to(hash, xs[i]) }
+    i = i + 1
+  }
+  return hash
+}
+fn check(n: i64, k: i64) -> i64 {
+  xs := bytes(n)
+  want := kept(xs, k, 0)
+  mut bad := 0
+  if xs.where(fn x { (x as i64) < k }).to_array().reduce(1, sum_to) != want { bad = bad + 1 }
+  if bytes(n).where(fn x { (x as i64) < k }).to_array().reduce(1, sum_to) != want { bad = bad + 2 }
+  if xs.where(word).to_array().reduce(1, sum_to) != words(xs) { bad = bad + 4 }
+  if xs.where(fn x { (x as i64) < k }).map(fn x { x ^ 85 as u8 }).to_array().reduce(1, sum_to) != kept(xs, k, 85) { bad = bad + 8 }
+  if xs.map(fn x { x as i32 }).to_array().where(fn x { x < k as i32 }).map(fn x { x as u8 }).to_array().reduce(1, sum_to) != want { bad = bad + 16 }
+  if xs.map(fn x { x as f32 }).to_array().where(fn x { x < k as f32 }).map(fn x { x as u8 }).to_array().reduce(1, sum_to) != want { bad = bad + 32 }
+  signed := xs.map(fn x { (x as i64 - 128) as i8 }).to_array()
+  if signed.where(fn x { x as i64 + 128 < k }).to_array().map(fn x { (x as i64 + 128) as u8 }).to_array().reduce(1, sum_to) != want { bad = bad + 64 }
+  if xs.where(fn x { x < 200 as u8 || x == 205 as u8 }).where(fn x { (x as i64) < k }).to_array().reduce(1, sum_to)
+    != kept(xs.where(fn x { x < 200 as u8 || x == 205 as u8 }).to_array(), k, 0) { bad = bad + 128 }
+  if xs.where(fn x { (x as i64) < k }).par_map(fn x { x ^ 15 as u8 }).to_array().reduce(1, sum_to) != kept(xs, k, 15) { bad = bad + 256 }
+  if xs.where(fn x { (x as i64) < k }).sort().reduce(1, sum_to) != kept(xs.sort(), k, 0) { bad = bad + 512 }
+  arena {
+    here := xs.where(fn x { (x as i64) < k }).to_array()
+    if here.reduce(1, sum_to) != want { bad = bad + 1024 }
+  }
+  pairs := xs.map(fn x { Pair { of: x as i32, by: 2 } }).to_array()
+  if pairs.of.where(fn x { x < k as i32 }).map(fn x { x as u8 }).to_array().reduce(1, sum_to) != want { bad = bad + 2048 }
+  if n > 7 && xs[7..n].where(fn x { (x as i64) < k }).to_array().reduce(1, sum_to) != kept(xs[7..n], k, 0) { bad = bad + 4096 }
+  return bad
+}
+fn main() -> i32 {
+  mut n := 0
+  mut bad := 0
+  loop {
+    if n > 200 { break }
+    ks := [0, 3, 128, 250, 256]
+    mut j := 0
+    loop {
+      if j == ks.len() { break }
+      found := check(n, ks[j])
+      if found != 0 && bad == 0 {
+        print(n)
+        print(ks[j])
+        bad = found
+      }
+      j = j + 1
+    }
+    n = n + 1
+  }
+  print(bad)
+  return 0
+}
+"#;
+    let result = build_and_run("filtered-bytes", source);
+    assert_eq!(String::from_utf8_lossy(&result.stdout), "0\n", "{}", String::from_utf8_lossy(&result.stderr));
+}

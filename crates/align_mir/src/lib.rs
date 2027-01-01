@@ -32,6 +32,7 @@ mod counted_builder;
 mod early_exit;
 mod higher_order_choice;
 mod imports;
+mod keep;
 mod lanes;
 pub mod regex_loop;
 mod text_batch;
@@ -16528,6 +16529,10 @@ fn lower_array_collect(
     let straight = appends
         || !matches!(kind, CollectKind::Scan { .. })
             && computed::is_straight(&b.ctx.unobserved_callables, stages, last, false);
+    let blocks = appends
+        && !matches!(kind, CollectKind::Scan { .. })
+        && struct_view.is_none() && zip.is_none() && virtual_chunks.is_none()
+        && keep::has_blocks(source.ty, elem, &bound, computed::is_straight(&b.ctx.unobserved_callables, stages, last, true));
     let given = if let CollectKind::Map { out, .. } = &kind { out.clone() } else { None };
     let kind = match kind {
         CollectKind::Collect => PreparedCollectKind::Collect,
@@ -16678,10 +16683,16 @@ fn lower_array_collect(
         | PreparedCollectKind::AdditiveScanSum(_) => None,
     };
 
-    let header = b.new_block();
+    // Plan 497: whole blocks first, and what is behind them one by one. The elements are the same code in both.
+    for blocks in if blocks { vec![Some(keep::Blocks::new(b, elem, out_ptr, acc, iv)), None] } else { vec![None] } {
+    // The blocks have a header and an end of their own.
+    let header = if blocks.is_none() { b.new_block() } else { b.cur };
     let body = b.new_block();
-    let cont = b.new_block();
+    let cont = if blocks.is_none() { b.new_block() } else { body };
     let exit = b.new_block();
+    let index = if let Some(blocks) = &blocks {
+        blocks.begin(b, &bound, body, exit)
+    } else {
     if short && !matches!(bound, Operand::Const(Const::Int(..=LEFT_TO_LLVM, _))) {
         b.unrolled.push(header);
     }
@@ -16702,7 +16713,8 @@ fn lower_array_collect(
     b.cur = body;
     let idx = b.fresh_value(i64_ty());
     b.push(Stmt::Let(idx, Rvalue::Load(iv)));
-    let index = Operand::Value(idx);
+    Operand::Value(idx)
+    };
 
     let mut cur: Option<Operand> = if let Some(chunks) = &virtual_chunks {
         Some(lower_virtual_chunk(b, chunks, &index))
@@ -16836,7 +16848,7 @@ fn lower_array_collect(
         }
     };
     if let PreparedCollectKind::AdditiveScanSum(scan) = &kind {
-        scan.accumulate(b, bound, index, cur);
+        scan.accumulate(b, bound.clone(), index, cur);
     } else {
         let value = match (&kind, scan_acc) {
             (PreparedCollectKind::Map { func, captures }, _) => {
@@ -16861,6 +16873,11 @@ fn lower_array_collect(
             }
             _ => cur,
         };
+        if let Some(blocks) = &blocks {
+            blocks.end(b, value, kept.expect("a filter asks"), body);
+            b.cur = exit;
+            continue;
+        }
         let out_idx = b.fresh_value(i64_ty());
         b.push(Stmt::Let(out_idx, Rvalue::Load(acc)));
         b.push(Stmt::PtrStore(
@@ -16883,9 +16900,10 @@ fn lower_array_collect(
     ));
     b.push(Stmt::Store(iv, Operand::Value(inc)));
     b.terminate(Term::Goto(header));
+    b.cur = exit;
+    }
 
     // exit: build the owned array { out_ptr, out_idx }.
-    b.cur = exit;
     let len = b.fresh_value(i64_ty());
     b.push(Stmt::Let(len, Rvalue::Load(acc)));
     if given.is_some() {

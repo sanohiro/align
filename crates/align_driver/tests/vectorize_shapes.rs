@@ -458,6 +458,42 @@ fn fn_body(ir: &str, name: &str) -> String {
 }
 
 /// Plan 485. A short loop which only appends numbers does four elements in each round, and each such loop has a name of its own.
+/// Plan 497. The loop over a block has vectors, and the kept bytes are moved together by the runtime.
+#[test]
+fn bytes_are_filtered_in_blocks() {
+    if !backend_available() {
+        return;
+    }
+    for (source, value, wanted) in [
+        ("slice<u8>", "xs.where(word).to_array()", true),
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 }).map(fn x { x ^ 32 as u8 }).sort()", true),
+        ("slice<u8>", "xs.where(fn x { x as i64 * 3 > 200 }).to_array()", true),
+        ("slice<i32>", "xs.where(fn x { x > 2 }).map(fn x { x as u8 }).to_array()", true),
+        // Comparing is most of the work.
+        ("slice<i64>", "xs.where(fn x { x > 2 }).map(fn x { x as u8 }).to_array()", false),
+        // Wider elements gain nothing from moving together.
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 }).map(fn x { x as i32 }).to_array()", false),
+        // No vectors: one waits for the other, a record, a division, a table, a loop.
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 }).scan(0 as u8, fn a, x { a + x }).to_array()", false),
+        ("slice<Pair>", "xs.where(fn p { p.a > 2 as u8 }).map(fn p { p.a }).to_array()", false),
+        ("slice<u8>", "xs.where(fn x { x > 2 as u8 && 9 as u8 / x > 1 as u8 }).to_array()", false),
+        ("slice<u8>", "xs.where(fn x { xs[x as i64] > 2 as u8 }).to_array()", false),
+        ("slice<u8>", "xs.where(turns).to_array()", false),
+        // There is no whole block.
+        ("[u8; 40]", "xs.where(word).to_array()", false),
+    ] {
+        let src = format!(
+            "pub Pair {{ a: u8, b: u8 }}\nfn word(c: u8) -> bool = (c >= 97 as u8 && c <= 122 as u8) || c == 95 as u8\n\
+             fn turns(x: u8) -> bool {{\n  mut i := x\n  loop {{\n    if i < 9 as u8 {{ break }}\n    i = i - 7 as u8\n  }}\n  return i == 3 as u8\n}}\n\
+             pub fn run(xs: {source}) -> i64 = {value}.len()\nfn main() -> i32 = 0\n"
+        );
+        let optimized = compile_ir("keep-bytes", &src, "generic", true, &["run"]);
+        let body = fn_body(&optimized, "run");
+        assert_eq!(body.contains("@align_rt_keep_bytes("), wanted, "{value}\n{body}");
+        assert!(!wanted || body.contains("icmp") && body.contains("<16 x i8>"), "{value}\n{body}");
+    }
+}
+
 #[test]
 fn a_loop_which_appends_numbers_is_unrolled() {
     if !backend_available() {

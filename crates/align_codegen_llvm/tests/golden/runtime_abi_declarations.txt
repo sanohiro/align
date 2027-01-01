@@ -366,6 +366,7 @@ key|JsonEncodeScalarArray|json_encode_scalar_array|IndirectStorage|declare void 
 key|JsonEncodeStructArray|json_encode_struct_array|IndirectStorage|declare void @align_rt_json_encode_struct_array(ptr, ptr, i64, ptr, i64, i64) #2
 key|JsonEncodeUnion|json_encode_union|IndirectStorage|declare void @align_rt_json_encode_union(ptr, ptr, ptr) #2
 key|JsonScanNext|json_scan_next|IndirectStorage|declare i32 @align_rt_json_scan_next(ptr, i64, ptr, ptr, i64, ptr, i64, ptr, i64, i64) #2
+key|KeepBytes|keep_bytes|IndirectStorage|declare i64 @align_rt_keep_bytes(ptr captures(none), i64, ptr captures(none), ptr captures(none), i64) #2
 key|LenMismatchFail|len_mismatch_fail|FailNoReturn|declare void @align_rt_len_mismatch_fail(i64, i64) #1
 key|LogEnabled|log_enabled|HostState|declare i32 @align_rt_log_enabled(ptr, i32) #2
 key|LogFlush|log_flush|HostState|declare i32 @align_rt_log_flush(ptr) #2
