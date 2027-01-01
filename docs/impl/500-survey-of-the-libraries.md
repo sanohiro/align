@@ -23,6 +23,23 @@ normal build puts some functions into their callers.
 `--version`, reading a model, the sampler and the selection of tests end before a sample is taken. `put_*`, half of the pictures in the
 [last survey](468-survey-of-generated-code.md#real-programs), is now inside the loops and no function of its own.
 
+### More programs
+
+The list above has no request of an API, no grammar and no JSON, although `json` is the library with the most uses in the consumers: 407 `encode`, 269
+`decode`, 225 `encode_bounded` and 187 `doc`. So the checks of align-llm which need no GPU were looked at too, after plan 502. Short ones ran 60 or
+3,000 times in one process.
+
+| Program of align-llm | Where the time goes |
+| --- | --- |
+| `strict_tools_tokens_smoke`, which tokens a grammar allows | All in the program: `restore` 37 %, `trial` 21 %, `step` 20 %. Its copies are vectors and its checks are in front of the loops |
+| `responses_strict_tools_smoke`, making a grammar | All in the program: a comparison byte by byte of each pattern 59 %, a search for a class 25 % |
+| `responses_protocol_smoke`, reading requests | `strict_lexical` of the program 71 %, test code 14 %, moves 4 %, clean runs of JSON strings 3 %, UTF-8 1 % |
+| `prompt_product_wire_smoke`, documents | `json.doc` 26 %, `get` 9 %, end of the arena 8 %, `==` and `memcmp` 6 %, the program about 12 % |
+| `prompt_model_smoke` | The test writes a million times one byte |
+
+None of these has a new candidate. `json.doc` had its plans, the last ones [433](433-small-json-documents.md) and
+[441](441-json-text-in-one-pass.md).
+
 ## Candidates in order
 
 | | Candidate | Estimated, millions of cycles | What is known |
@@ -46,5 +63,6 @@ the others.
 | What | Why |
 | --- | --- |
 | CRC of align-media | The program computes it itself, four bits at a time. Neither `core` nor `std` has a CRC. A new function is a decision about the libraries, not an optimization |
+| `strict_lexical` of align-llm | It reads each document byte by byte before `json.doc`, because the parser once took raw control bytes in strings and numbers such as `01`. [The specification](../../draft.md) refuses both, and so does the compiler: tried in values, keys, arrays and records, by `json.doc` and by `json.decode`. Without this function the reading of a request would take about 70 % less. `apps/auth` has dropped the same check in bb6946de |
 | `sync` of WAV files | The program asks for it |
 | `open` and `read` of the indexer | It reads its sources again for each pass |
